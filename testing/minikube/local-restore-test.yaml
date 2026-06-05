@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mock-app-restore-pvc
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: restore-job-test
+  namespace: default
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - name: restore-volume
+          persistentVolumeClaim:
+            claimName: mock-app-restore-pvc
+        - name: nfs-volume
+          persistentVolumeClaim:
+            claimName: global-nfs-pvc
+      containers:
+        - name: restic-restore
+          image: restic/restic:latest
+          volumeMounts:
+            - name: restore-volume
+              mountPath: /target
+            - name: nfs-volume
+              mountPath: /mnt/restic-nfs
+          env:
+            - name: RESTIC_REPOSITORY
+              value: "/mnt/restic-nfs/repos/default-mock-app-pvc"
+            - name: RESTIC_PASSWORD
+              value: "minikube-local-test-secret"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              echo "Restoring latest data..."
+              restic restore latest --target /target
+              sync
+              echo "Restore finished!"
