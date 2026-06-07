@@ -39,7 +39,10 @@ spec:
             - name: RESTIC_REPOSITORY
               value: "/mnt/restic-nfs/repos/default-mock-app-pvc"
             - name: RESTIC_PASSWORD
-              value: "minikube-local-test-secret"
+              valueFrom:
+                secretKeyRef:
+                  name: restic-repo-passwords
+                  key: default-password
           command: ["/bin/sh", "-c"]
           args:
             - |

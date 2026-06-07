@@ -38,12 +38,12 @@ require_cmd() {
 }
 
 render_manifest() {
-  if command -v jsonnet >/dev/null 2>&1; then
-    jsonnet --ext-str imageTag="${image_tag}" "${script_dir}/deploy.jsonnet" > "${rendered_manifest}"
-    return 0
+  if ! command -v jsonnet >/dev/null 2>&1; then
+    printf 'Missing required command: jsonnet\n' >&2
+    exit 1
   fi
 
-  sed -E 's|"image": "[^"]+"|"image": "'"${image_ref}"'"|' "${script_dir}/deploy.json" > "${rendered_manifest}"
+  jsonnet --ext-str imageTag="${image_tag}" "${script_dir}/deploy.jsonnet" > "${rendered_manifest}"
 }
 
 wait_for_jsonpath() {
@@ -192,6 +192,20 @@ wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.bac
 if [[ "${run_restore_test}" == "1" ]]; then
   run_restore_validation
 fi
+
+log "Cleaning up Kubernetes test resources"
+kubectl delete -f "${script_dir}/restore-validator.yaml" --ignore-not-found
+kubectl delete -f "${script_dir}/local-restore-test.yaml" --ignore-not-found
+kubectl delete -f "${rendered_manifest}" --ignore-not-found
+kubectl delete -f "${script_dir}/mock-app.yaml" --ignore-not-found
+kubectl delete -f "${script_dir}/restic-secret.yaml" --ignore-not-found
+kubectl delete -f "${script_dir}/local-nfs-simulation.yaml" --ignore-not-found
+kubectl delete -f "${script_dir}/csi-hostpath-snapshotclass.yaml" --ignore-not-found
+
+# Delete any leftover jobs/PVCs/snapshots created during the backup run
+kubectl delete jobs -n "${namespace}" -l "backup.restic.io/orchestrated-by=${job_name}" --ignore-not-found
+kubectl delete pvc -n "${namespace}" -l "backup.restic.io/orchestrated-by=${job_name}" --ignore-not-found
+kubectl delete volumesnapshot -n "${namespace}" -l "backup.restic.io/orchestrated-by=${job_name}" --ignore-not-found
 
 log "Minikube test run completed successfully"
 printf 'Job name: %s\n' "${job_name}"
