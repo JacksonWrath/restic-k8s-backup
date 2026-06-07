@@ -11,7 +11,9 @@ spec:
       command: ["/bin/sh", "-c"]
       args:
         - |
-          find /target -maxdepth 3 -type f -print -exec sha256sum {} \;
+          while true; do
+            sleep 3600
+          done
       volumeMounts:
         - name: restored
           mountPath: /target

@@ -29,6 +29,9 @@ spec:
         - |
           echo "Writing test files..."
           mkdir -p /data/logs /data/configs
+          if [ ! -f /data/configs/restore-check.txt ]; then
+            echo "restic-k8s-backup-restore-check" > /data/configs/restore-check.txt
+          fi
           while true; do
             echo "$(date): Active workload log line" >> /data/logs/app.log
             echo "config-version: $(date +%s)" > /data/configs/settings.conf

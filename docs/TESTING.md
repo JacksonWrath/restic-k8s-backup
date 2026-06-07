@@ -4,6 +4,33 @@ This document provides a step-by-step validation guide for testing the **restic-
 
 ---
 
+## Single-Command E2E Run
+
+For the common happy-path validation, use the script below:
+
+```bash
+./testing/minikube/run-e2e.sh
+```
+
+What it does:
+- Starts or reuses a `minikube` cluster with the CSI snapshot addons enabled
+- Applies the test fixtures under `testing/minikube/`
+- Builds `homelab/backup-orchestrator:local` and loads it into minikube
+- Renders and applies the backup CronJob from Jsonnet
+- Triggers a one-off backup job and verifies the success annotations
+- Runs the restore validation job and compares restored file hashes with the source PVC
+
+The script works with its built-in defaults. If `jsonnet` is installed it renders `testing/minikube/deploy.jsonnet`; otherwise it falls back to the checked-in `testing/minikube/deploy.json` and rewrites the image reference automatically, so no manifest edits are required before running it.
+
+Useful overrides:
+- `MINIKUBE_PROFILE=my-profile ./testing/minikube/run-e2e.sh`
+- `IMAGE_TAG=dev ./testing/minikube/run-e2e.sh`
+- `RUN_RESTORE_TEST=0 ./testing/minikube/run-e2e.sh`
+
+The detailed sections below are still useful when you want to run or debug the same flow manually.
+
+---
+
 ## 1. Minikube CSI Setup
 
 Minikube's default hostpath storage driver does not support snapshots or cloning. We must enable the **CSI Hostpath Driver** to support these operations.
