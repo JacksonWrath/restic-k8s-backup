@@ -1,0 +1,167 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func (o *Orchestrator) settingsFromPVC(pvc *corev1.PersistentVolumeClaim) (PVCSettings, error) {
+	settings := PVCSettings{
+		SnapshotClass: o.config.DefaultSnapshotClass,
+		KeepDaily:     o.config.DefaultKeepDaily,
+		KeepWeekly:    o.config.DefaultKeepWeekly,
+	}
+
+	if pvc.Annotations == nil {
+		return settings, nil
+	}
+	if value := strings.TrimSpace(pvc.Annotations[snapshotClassAnnotation]); value != "" {
+		settings.SnapshotClass = value
+	}
+	if value := strings.TrimSpace(pvc.Annotations[keepDailyAnnotation]); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return settings, fmt.Errorf("invalid %s: %q", keepDailyAnnotation, value)
+		}
+		settings.KeepDaily = parsed
+	}
+	if value := strings.TrimSpace(pvc.Annotations[keepWeeklyAnnotation]); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return settings, fmt.Errorf("invalid %s: %q", keepWeeklyAnnotation, value)
+		}
+		settings.KeepWeekly = parsed
+	}
+	return settings, nil
+}
+
+func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
+	if strings.TrimSpace(o.config.ResticSecretName) == "" {
+		return "", fmt.Errorf("restic secret name must be provided")
+	}
+	if strings.TrimSpace(o.config.ResticSecretKey) == "" {
+		return "", fmt.Errorf("restic secret key must be provided")
+	}
+
+	secret, err := o.k8sClient.CoreV1().Secrets(o.config.Namespace).Get(ctx, o.config.ResticSecretName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("required restic secret %s/%s not found: %w", o.config.Namespace, o.config.ResticSecretName, err)
+	}
+	value, ok := secret.Data[o.config.ResticSecretKey]
+	if !ok {
+		return "", fmt.Errorf("required restic secret %s/%s is missing key %q", o.config.Namespace, o.config.ResticSecretName, o.config.ResticSecretKey)
+	}
+	if len(value) == 0 {
+		return "", fmt.Errorf("required restic secret %s/%s key %q is empty", o.config.Namespace, o.config.ResticSecretName, o.config.ResticSecretKey)
+	}
+	return string(value), nil
+}
+
+func (o *Orchestrator) labelsFor(sourcePVC, stage, snapshotName, cloneName string) map[string]string {
+	labels := map[string]string{
+		sourcePVCLabel:      sourcePVC,
+		stageLabel:          stage,
+		orchestratedByLabel: o.orchestratedByValue(),
+	}
+	if snapshotName != "" {
+		labels[snapshotNameLabel] = snapshotName
+	}
+	if cloneName != "" {
+		labels[clonePVCNameLabel] = cloneName
+	}
+	return labels
+}
+
+func (o *Orchestrator) orchestratedByValue() string {
+	if o.config.CurrentJobName != "" {
+		return o.config.CurrentJobName
+	}
+	return "backup-orchestrator"
+}
+
+func (o *Orchestrator) resourceName(prefix, pvcName string) string {
+	name := fmt.Sprintf("%s-%s-%d", prefix, pvcName, time.Now().Unix())
+	if len(name) <= 63 {
+		return name
+	}
+	trimmedPVC := pvcName
+	excess := len(name) - 63
+	if excess < len(trimmedPVC) {
+		trimmedPVC = trimmedPVC[:len(trimmedPVC)-excess]
+	} else {
+		trimmedPVC = trimmedPVC[:1]
+	}
+	return fmt.Sprintf("%s-%s-%d", prefix, strings.Trim(trimmedPVC, "-"), time.Now().Unix())
+}
+
+func jobCompletion(status batchv1.JobStatus) (bool, bool) {
+	for _, cond := range status.Conditions {
+		switch {
+		case cond.Type == batchv1.JobComplete && cond.Status == corev1.ConditionTrue:
+			return true, true
+		case cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue:
+			return true, false
+		}
+	}
+	if status.Succeeded > 0 {
+		return true, true
+	}
+	if status.Failed > 0 {
+		return true, false
+	}
+	return false, false
+}
+
+func pollWithContext(ctx context.Context, interval time.Duration, fn func() (bool, error)) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		done, err := fn()
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func pollValueWithContext[T any](ctx context.Context, interval time.Duration, fn func() (T, bool, error)) (T, error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var zero T
+	for {
+		value, done, err := fn()
+		if err != nil {
+			return zero, err
+		}
+		if done {
+			return value, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func stringPtr(v string) *string {
+	return &v
+}
