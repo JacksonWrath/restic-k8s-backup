@@ -1,29 +1,16 @@
+local k = import 'k.libsonnet';
+
 local kube = {
-  ServiceAccount(name, ns): {
-    apiVersion: 'v1',
-    kind: 'ServiceAccount',
-    metadata: { name: name, namespace: ns },
-  },
-  ClusterRole(name, rules): {
-    apiVersion: 'rbac.authorization.k8s.io/v1',
-    kind: 'ClusterRole',
-    metadata: { name: name },
-    rules: rules,
-  },
-  ClusterRoleBinding(name, roleRef, subjects): {
-    apiVersion: 'rbac.authorization.k8s.io/v1',
-    kind: 'ClusterRoleBinding',
-    metadata: { name: name },
+  ServiceAccount(name, ns): k.core.v1.serviceAccount.new(name) + k.core.v1.serviceAccount.mixin.metadata.withNamespace(ns),
+  ClusterRole(name, rules): k.rbac.v1.clusterRole.new(name) + k.rbac.v1.clusterRole.withRules(rules),
+  ClusterRoleBinding(name, roleRef, subjects): k.rbac.v1.clusterRoleBinding.new(name) + k.rbac.v1.clusterRoleBinding.withSubjects(subjects) {
     roleRef: roleRef,
-    subjects: subjects,
   },
-  CronJob(name, ns, spec): {
-    apiVersion: 'batch/v1',
-    kind: 'CronJob',
-    metadata: { name: name, namespace: ns },
-    spec: spec,
+  CronJob(name, ns, spec): k.batch.v1.cronJob.new(name, spec.schedule) + k.batch.v1.cronJob.mixin.metadata.withNamespace(ns) {
+    spec+: spec,
   },
 };
+
 
 // Default configuration settings for the backup orchestrator deployment.
 // Callers can override these fields by passing a custom config object to backupOrchestrator().

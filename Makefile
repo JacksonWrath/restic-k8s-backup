@@ -20,7 +20,7 @@ unit-test:
 	$(GOENV) $(GO) test ./...
 
 e2e:
-	./testing/minikube/run-e2e.sh
+	./jsonnet/environments/minikube/run-e2e.sh
 
 test: build unit-test e2e
 

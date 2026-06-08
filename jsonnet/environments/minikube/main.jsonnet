@@ -1,4 +1,4 @@
-local backup = import '../../jsonnet/backup.libsonnet';
+local backup = import '../../backup.libsonnet';
 local imageTag = std.extVar('imageTag');
 local restoreVerificationInterval = std.extVar('restoreVerificationInterval');
 local forceVerificationFailure = std.extVar('forceVerificationFailure');
@@ -17,7 +17,7 @@ local orchestratorRestartPolicy =
 local orchestratorBackoffLimit =
   if forceVerificationFailure == 'true' then 0 else 6;
 
-local resources = backup.backupOrchestrator({
+backup.backupOrchestrator({
   namespace: 'default',
   targetNamespace: 'default',
   nfsPvcName: 'global-nfs-pvc',
@@ -31,15 +31,4 @@ local resources = backup.backupOrchestrator({
   orchestratorRestartPolicy: orchestratorRestartPolicy,
   orchestratorBackoffLimit: orchestratorBackoffLimit,
   extraEnv: extraEnv,
-});
-
-{
-  apiVersion: 'v1',
-  kind: 'List',
-  items: [
-    resources.serviceAccount,
-    resources.clusterRole,
-    resources.clusterRoleBinding,
-    resources.cronJob,
-  ],
-}
+})

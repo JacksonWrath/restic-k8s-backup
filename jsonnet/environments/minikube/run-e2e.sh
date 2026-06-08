@@ -3,7 +3,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "${script_dir}/../.." && pwd)"
+repo_root="$(cd "${script_dir}/../../.." && pwd)"
 
 profile="${MINIKUBE_PROFILE:-minikube}"
 driver="${MINIKUBE_DRIVER:-docker}"
@@ -18,18 +18,7 @@ job_timeout="${JOB_TIMEOUT:-10m}"
 run_restore_test="${RUN_RESTORE_TEST:-1}"
 restore_verification_interval="${RESTORE_VERIFICATION_INTERVAL:-1s}"
 
-rendered_manifest="${RENDERED_MANIFEST_PATH:-$(mktemp "${TMPDIR:-/tmp}/restic-k8s-backup-minikube-XXXXXX.json")}"
-failure_manifest="${FAILURE_MANIFEST_PATH:-$(mktemp "${TMPDIR:-/tmp}/restic-k8s-backup-minikube-failure-XXXXXX.json")}"
-
-cleanup() {
-  if [[ -z "${RENDERED_MANIFEST_PATH:-}" ]]; then
-    rm -f "${rendered_manifest}"
-  fi
-  if [[ -z "${FAILURE_MANIFEST_PATH:-}" ]]; then
-    rm -f "${failure_manifest}"
-  fi
-}
-trap cleanup EXIT
+# No temporary manifest files required since we use Tanka
 
 log() {
   printf '\n[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
@@ -57,21 +46,7 @@ ensure_minikube_running() {
   minikube start --profile="${profile}" --driver="${driver}" --cpus="${cpus}" --memory="${memory}"
 }
 
-render_manifest() {
-  local output_path="$1"
-  local force_verification_failure="${2:-false}"
-
-  if ! command -v jsonnet >/dev/null 2>&1; then
-    printf 'Missing required command: jsonnet\n' >&2
-    exit 1
-  fi
-
-  jsonnet \
-    --ext-str imageTag="${image_tag}" \
-    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
-    --ext-str forceVerificationFailure="${force_verification_failure}" \
-    "${script_dir}/deploy.jsonnet" > "${output_path}"
-}
+# No render_manifest function needed; Tanka handles deployment directly
 
 wait_for_jsonpath() {
   local description="$1"
@@ -256,7 +231,11 @@ run_orchestrator_failure_validation() {
 
   log "Running orchestrator restore verification failure validation"
   delete_restore_validation_resources
-  kubectl apply -f "${failure_manifest}"
+  tk apply "${script_dir}" \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="true" \
+    --auto-approve=always
   kubectl annotate pvc -n "${namespace}" mock-app-pvc \
     backup.restic.io/last-restore-validation-timestamp- >/dev/null 2>&1 || true
 
@@ -294,12 +273,18 @@ run_orchestrator_failure_validation() {
   log "Orchestrator restore verification failure validation passed"
 }
 
-for cmd in minikube kubectl docker; do
+for cmd in minikube kubectl docker tk jb; do
   require_cmd "${cmd}"
 done
 
 ensure_minikube_running
 kubectl config use-context "${profile}" >/dev/null
+
+log "Installing Jsonnet dependencies"
+(cd "${script_dir}/../.." && jb install)
+
+log "Configuring Tanka environment for profile ${profile}"
+tk env set "${script_dir}" --server-from-context="${profile}"
 
 log "Enabling snapshot support"
 minikube addons enable volumesnapshots --profile="${profile}"
@@ -326,10 +311,12 @@ docker build -t "${image_ref}" "${repo_root}"
 log "Loading image into minikube"
 minikube image load --profile="${profile}" "${image_ref}"
 
-log "Rendering deployment manifest"
-render_manifest "${rendered_manifest}" "false"
-render_manifest "${failure_manifest}" "true"
-kubectl apply -f "${rendered_manifest}"
+log "Deploying orchestrator via Tanka"
+tk apply "${script_dir}" \
+  --ext-str imageTag="${image_tag}" \
+  --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+  --ext-str forceVerificationFailure="false" \
+  --auto-approve=always
 
 log "Resetting previous run markers"
 kubectl annotate pvc -n "${namespace}" mock-app-pvc \
@@ -376,8 +363,15 @@ kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --wait=false
 kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
 kubectl delete -f "${script_dir}/restore-validator.yaml" --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/local-restore-test.yaml" --ignore-not-found --wait=false
-kubectl delete -f "${rendered_manifest}" --ignore-not-found --wait=false
-kubectl delete -f "${failure_manifest}" --ignore-not-found --wait=false
+TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show "${script_dir}" \
+  --ext-str imageTag="${image_tag}" \
+  --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+  --ext-str forceVerificationFailure="false" | kubectl delete -f - --ignore-not-found --wait=false
+
+TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show "${script_dir}" \
+  --ext-str imageTag="${image_tag}" \
+  --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+  --ext-str forceVerificationFailure="true" | kubectl delete -f - --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/mock-app.yaml" --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/restic-secret.yaml" --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/local-nfs-simulation.yaml" --ignore-not-found --wait=false
