@@ -47,7 +47,7 @@ The orchestrator accepts command-line parameters to customize the execution cont
 
 ## 3. Deployment Manifests (Jsonnet)
 
-Manifest creation is handled declaratively using Jsonnet. The library in [jsonnet/backup.jsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet/backup.jsonnet) exposes a parameterizable function `backupOrchestrator` which generates:
+Manifest creation is handled declaratively using Jsonnet. The library in [jsonnet/backup.libsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet/backup.libsonnet) exposes a function `backupOrchestrator` which accepts a single configuration object (containing fields such as `namespace`, `targetNamespace`, `snapshotClass`, etc., merged with default values) and generates:
 - The **ServiceAccount** and associated **ClusterRole** / **ClusterRoleBinding** detailing least-privilege API permissions required (PVCs, Secrets, Pod logs, Jobs, VolumeSnapshots).
 - The **CronJob** resource that executes the orchestrator container on the specified schedule, feeding in the customized flags and tracking execution runs via the Downward API `JOB_NAME` environment variable.
 

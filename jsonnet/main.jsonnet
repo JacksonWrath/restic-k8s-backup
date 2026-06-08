@@ -1,4 +1,4 @@
-local backup = import 'backup.jsonnet';
+local backup = import 'backup.libsonnet';
 
 local resources = backup.backupOrchestrator();
 {
