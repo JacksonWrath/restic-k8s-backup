@@ -133,3 +133,42 @@ func (o *Orchestrator) waitForPVCBound(ctx context.Context, namespace, pvcName s
 		return pvc.Status.Phase == corev1.ClaimBound, nil
 	})
 }
+
+func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, snapshotName, cloneName, restorePVCName string) error {
+	o.logger.Info("creating verification restore PVC", "namespace", sourcePVC.Namespace, "pvc", sourcePVC.Name, "restorePVC", restorePVCName)
+	if o.config.DryRun {
+		return nil
+	}
+
+	storageClass := sourcePVC.Spec.StorageClassName
+	mode := corev1.PersistentVolumeFilesystem
+	if sourcePVC.Spec.VolumeMode != nil {
+		mode = *sourcePVC.Spec.VolumeMode
+	}
+
+	restorePVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        restorePVCName,
+			Namespace:   sourcePVC.Namespace,
+			Labels:      o.labelsFor(sourcePVC.Name, "verify-restore", snapshotName, cloneName),
+			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: sourcePVC.Spec.AccessModes,
+			Resources:   sourcePVC.Spec.Resources,
+			VolumeMode:  &mode,
+		},
+	}
+	if storageClass != nil {
+		restorePVC.Spec.StorageClassName = storageClass
+	}
+
+	_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(sourcePVC.Namespace).Create(ctx, restorePVC, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create verification restore PVC %s: %w", restorePVCName, err)
+	}
+	return nil
+}

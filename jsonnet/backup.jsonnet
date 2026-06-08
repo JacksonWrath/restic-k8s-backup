@@ -35,6 +35,10 @@ local kube = {
     resticSecretKey='password',
     schedule='0 2 * * *',
     maxConcurrentJobs=3,
+    restoreVerificationInterval='',
+    orchestratorRestartPolicy='OnFailure',
+    orchestratorBackoffLimit=6,
+    extraEnv=[],
     image='homelab/backup-orchestrator:latest',
     resticImage='restic/restic:latest',
     clusterName='kubernetes'
@@ -84,13 +88,14 @@ local kube = {
       failedJobsHistoryLimit: 1,
       jobTemplate: {
         spec: {
+          backoffLimit: orchestratorBackoffLimit,
           template: {
             metadata: {
               labels: { app: name },
             },
             spec: {
               serviceAccountName: name,
-              restartPolicy: 'OnFailure',
+              restartPolicy: orchestratorRestartPolicy,
               containers: [
                 {
                   name: name,
@@ -104,7 +109,14 @@ local kube = {
                         },
                       },
                     },
-                  ],
+                  ] + (
+                    if restoreVerificationInterval != '' then [
+                      {
+                        name: 'RESTORE_VERIFICATION_INTERVAL',
+                        value: restoreVerificationInterval,
+                      },
+                    ] else []
+                  ) + extraEnv,
                   args: [
                     '--namespace=' + targetNamespace,
                     '--nfs-pvc-name=' + nfsPvcName,

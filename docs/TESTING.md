@@ -17,8 +17,10 @@ make e2e
 2. **Mock Environment**: Deploys the mock NFS simulation, repository credentials, and a stateful test application.
 3. **Build & Deploy**: Builds the orchestrator container locally and loads it into the minikube registry.
 4. **Execution**: Compiles the backup CronJob from Jsonnet, triggers a manual backup run, and verifies that the orchestrator successfully creates snapshots/clones, runs backups, and updates the source PVC annotations.
-5. **Restore & Validation**: Deploys a mock restore Job, restores data onto a new PVC, launches a verification Pod, and verifies the sha256 checksum of data files.
-6. **Cleanup**: Automatically cleans up all Kubernetes test resources upon completion.
+5. **Built-in Restore Verification**: Forces a short `RESTORE_VERIFICATION_INTERVAL`, verifies that the orchestrator restores into a temporary PVC, validates the contents, and stamps `backup.restic.io/last-restore-validation-timestamp`.
+6. **Restore & Validation**: Deploys a mock restore Job, restores data onto a new PVC, launches a verification Pod, and verifies the sha256 checksum of data files.
+7. **Negative Restore Validation**: Runs a second orchestrator Job in a test-only failure mode that mutates the snapshot clone before built-in restore verification, then verifies that the orchestrator Job itself fails, reports the verification failure in logs, and preserves the verification artifacts for inspection.
+8. **Cleanup**: Automatically cleans up all Kubernetes test resources upon completion.
 
 ---
 
@@ -52,7 +54,8 @@ Trigger a one-off backup Job from the orchestrator CronJob and watch the lifecyc
 1. A `VolumeSnapshot` is created and transitions to `Ready`.
 2. A temporary Clone PVC is provisioned from the snapshot.
 3. A Restic Job runs, mounts the clone, initializes/backs up to the NFS target, and forgets/prunes according to the retention settings.
-4. Ephemeral resources are cleaned up, and the source PVC receives completion annotations (`last-backup-run`, `last-backup-timestamp`, `last-backup-status: "Succeeded"`).
+4. When `RESTORE_VERIFICATION_INTERVAL` is set, the orchestrator provisions a temporary restore PVC, restores `latest`, compares the restored files to the clone, and stamps `last-restore-validation-timestamp`.
+5. Ephemeral resources are cleaned up, and the source PVC receives completion annotations (`last-backup-run`, `last-backup-timestamp`, `last-backup-status: "Succeeded"`).
 
 ### Test Scenario 2: Signal Termination & Resumption
 Verify that killing the orchestrator pod mid-run does not disrupt running backups.

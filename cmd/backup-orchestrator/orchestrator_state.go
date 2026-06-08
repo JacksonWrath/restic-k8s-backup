@@ -16,9 +16,56 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 
 	selector := sourcePVCLabel + "=" + pvc.Name
 
-	jobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	verifyJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector + "," + stageLabel + "=verify",
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list Jobs: %w", err)
+	}
+	if len(verifyJobs.Items) > 0 {
+		sort.Slice(verifyJobs.Items, func(i, j int) bool {
+			return verifyJobs.Items[i].CreationTimestamp.Time.After(verifyJobs.Items[j].CreationTimestamp.Time)
+		})
+		job := verifyJobs.Items[0]
+		completed, succeeded := jobCompletion(job.Status)
+		state := StateVerificationJobActive
+		if completed {
+			state = StateVerificationJobCompleted
+		}
+		return &PipelineState{
+			State:                      state,
+			SnapshotName:               job.Labels[snapshotNameLabel],
+			ClonePvcName:               job.Labels[clonePVCNameLabel],
+			VerificationRestorePvcName: job.Labels[restorePVCNameLabel],
+			VerificationJobName:        job.Name,
+			VerificationJobSucceeded:   succeeded,
+		}, nil
+	}
+
+	restorePVCs, err := o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector + "," + stageLabel + "=verify-restore",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list verification restore PVCs: %w", err)
+	}
+	if len(restorePVCs.Items) > 0 {
+		sort.Slice(restorePVCs.Items, func(i, j int) bool {
+			return restorePVCs.Items[i].CreationTimestamp.Time.After(restorePVCs.Items[j].CreationTimestamp.Time)
+		})
+		restorePVC := restorePVCs.Items[0]
+		return &PipelineState{
+			State:                      StateVerificationRestoreOnly,
+			SnapshotName:               restorePVC.Labels[snapshotNameLabel],
+			ClonePvcName:               restorePVC.Labels[clonePVCNameLabel],
+			VerificationRestorePvcName: restorePVC.Name,
+		}, nil
+	}
+
+	jobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector + "," + stageLabel + "=backup",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list backup Jobs: %w", err)
 	}
 	if len(jobs.Items) > 0 {
 		sort.Slice(jobs.Items, func(i, j int) bool {
@@ -26,16 +73,16 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		})
 		job := jobs.Items[0]
 		completed, succeeded := jobCompletion(job.Status)
-		state := StateJobActive
+		state := StateBackupJobActive
 		if completed {
-			state = StateJobCompleted
+			state = StateBackupJobCompleted
 		}
 		return &PipelineState{
-			State:        state,
-			SnapshotName: job.Labels[snapshotNameLabel],
-			ClonePvcName: job.Labels[clonePVCNameLabel],
-			JobName:      job.Name,
-			JobSucceeded: succeeded,
+			State:              state,
+			SnapshotName:       job.Labels[snapshotNameLabel],
+			ClonePvcName:       job.Labels[clonePVCNameLabel],
+			BackupJobName:      job.Name,
+			BackupJobSucceeded: succeeded,
 		}, nil
 	}
 

@@ -39,6 +39,10 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
+### Environment Variables
+- `JOB_NAME`: Populated from the parent Kubernetes Job via the Downward API so the orchestrator can detect work already completed in the current run.
+- `RESTORE_VERIFICATION_INTERVAL`: Optional Go duration string (for example `24h` or `168h`). When set, the orchestrator periodically verifies restic recoverability by restoring the most recent backup into a temporary PVC and comparing it with the snapshot clone before cleanup.
+
 ---
 
 ## 3. Deployment Manifests (Jsonnet)
@@ -56,6 +60,15 @@ Restic requires an encryption password to access repositories. You must provisio
 
 ### Automatic Initialization
 When a backup Job is created, it checks whether a restic repository already exists under the corresponding subfolder on the NFS target. If missing, it initializes the repository (`restic init`) before backing up data.
+
+### Periodic Restore Verification
+When `RESTORE_VERIFICATION_INTERVAL` is configured and a PVC's `backup.restic.io/last-restore-validation-timestamp` annotation is missing or older than the configured interval, the orchestrator extends the normal backup flow:
+1. Keep the snapshot and clone PVC alive after the backup job succeeds.
+2. Create a second temporary PVC with the same shape as the source PVC.
+3. Launch a verification Job that restores `latest` from restic into that PVC and runs `diff -qr` against the snapshot clone.
+4. Only after the comparison succeeds, delete the backup Job, verification Job, clone PVC, verification PVC, and VolumeSnapshot, then stamp the source PVC with both backup success metadata and a fresh `backup.restic.io/last-restore-validation-timestamp`.
+
+If the verification step fails, the orchestrator still reports the overall PVC run as failed, but it now preserves the verification Job, temporary restore PVC, clone PVC, and VolumeSnapshot so you can inspect the failed restore and compare data in-cluster.
 
 ---
 

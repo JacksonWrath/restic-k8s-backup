@@ -34,6 +34,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		state *PipelineState
 	}
 
+	type runStats struct {
+		succeeded int
+		failed    int
+		skipped   int
+	}
+
 	var runningItems []workItem
 	var queuedItems []workItem
 
@@ -46,7 +52,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 		o.logger.Info("detected pipeline state", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name, "state", state.State)
 		item := workItem{pvc: pvcCopy, state: state}
-		if state.State == StateJobActive {
+		if state.State == StateBackupJobActive || state.State == StateVerificationJobActive {
 			runningItems = append(runningItems, item)
 			continue
 		}
@@ -55,6 +61,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	var runErrs error
 	var errMu sync.Mutex
+	stats := runStats{}
 	var wg sync.WaitGroup
 
 	for _, item := range runningItems {
@@ -63,10 +70,20 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			if err := o.reconcilePVC(ctx, &item.pvc, item.state); err != nil {
+				o.logger.Error("PVC reconciliation failed", "namespace", item.pvc.Namespace, "pvc", item.pvc.Name, "error", err)
 				errMu.Lock()
+				stats.failed++
 				runErrs = errors.Join(runErrs, err)
 				errMu.Unlock()
+				return
 			}
+			errMu.Lock()
+			if item.state.State == StateSkipped {
+				stats.skipped++
+			} else {
+				stats.succeeded++
+			}
+			errMu.Unlock()
 		}()
 	}
 
@@ -88,14 +105,25 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 				return
 			}
 			if err := o.reconcilePVC(ctx, &item.pvc, item.state); err != nil {
+				o.logger.Error("PVC reconciliation failed", "namespace", item.pvc.Namespace, "pvc", item.pvc.Name, "error", err)
 				errMu.Lock()
+				stats.failed++
 				runErrs = errors.Join(runErrs, err)
 				errMu.Unlock()
+				return
 			}
+			errMu.Lock()
+			if item.state.State == StateSkipped {
+				stats.skipped++
+			} else {
+				stats.succeeded++
+			}
+			errMu.Unlock()
 		}()
 	}
 
 	wg.Wait()
+	o.logger.Info("backup reconciliation summary", "namespace", o.config.Namespace, "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "total", len(pvcs.Items))
 	if runErrs != nil {
 		return runErrs
 	}
@@ -137,30 +165,98 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.ClonePvcName); err != nil {
 			return err
 		}
-		state.JobName = o.resourceName("backup-job", pvc.Name)
-		if err := o.runResticJob(ctx, pvc, settings, state.SnapshotName, state.ClonePvcName, state.JobName); err != nil {
+		state.BackupJobName = o.resourceName("backup-job", pvc.Name)
+		if err := o.runResticJob(ctx, pvc, settings, state.SnapshotName, state.ClonePvcName, state.BackupJobName); err != nil {
 			return err
 		}
-		state.State = StateJobActive
+		state.State = StateBackupJobActive
 	}
 
-	if state.State == StateJobActive {
-		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.JobName)
+	if state.State == StateBackupJobActive {
+		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.BackupJobName)
 		if err != nil {
 			return err
 		}
-		state.JobSucceeded = jobSucceeded
-		state.State = StateJobCompleted
+		state.BackupJobSucceeded = jobSucceeded
+		state.State = StateBackupJobCompleted
 	}
 
-	if state.State == StateJobCompleted {
-		if state.JobSucceeded {
-			if err := o.stampSourcePVCSucceeded(ctx, pvc); err != nil {
+	if state.State == StateBackupJobCompleted {
+		if !state.BackupJobSucceeded {
+			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.BackupJobName)
+			o.logger.Error("backup Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName, "detail", failureDetail)
+			if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {
+				return err
+			}
+			return fmt.Errorf("backup job %s failed for PVC %s: %s", state.BackupJobName, pvc.Name, failureDetail)
+		}
+
+		verifyDue, err := o.verificationDue(pvc)
+		if err != nil {
+			return err
+		}
+
+		if verifyDue {
+			state.VerificationRestorePvcName = o.resourceName("verify-restore", pvc.Name)
+			if err := o.createVerificationRestorePVC(ctx, pvc, state.SnapshotName, state.ClonePvcName, state.VerificationRestorePvcName); err != nil {
+				return err
+			}
+			state.State = StateVerificationRestoreOnly
+		} else {
+			if err := o.stampSourcePVCSucceeded(ctx, pvc, false); err != nil {
+				o.logger.Warn("failed to stamp source PVC success annotations", "namespace", pvc.Namespace, "pvc", pvc.Name, "error", err)
+			}
+			return o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{})
+		}
+	}
+
+	if state.State == StateVerificationRestoreOnly {
+		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.VerificationRestorePvcName); err != nil {
+			return err
+		}
+		state.VerificationJobName = o.resourceName("verify-job", pvc.Name)
+		if err := o.runRestoreVerificationJob(ctx, pvc, state.SnapshotName, state.ClonePvcName, state.VerificationRestorePvcName, state.VerificationJobName); err != nil {
+			return err
+		}
+		state.State = StateVerificationJobActive
+	}
+
+	if state.State == StateVerificationJobActive {
+		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.VerificationJobName)
+		if err != nil {
+			return err
+		}
+		state.VerificationJobSucceeded = jobSucceeded
+		state.State = StateVerificationJobCompleted
+	}
+
+	if state.State == StateVerificationJobCompleted {
+		if state.VerificationJobSucceeded {
+			if err := o.stampSourcePVCSucceeded(ctx, pvc, true); err != nil {
 				o.logger.Warn("failed to stamp source PVC success annotations", "namespace", pvc.Namespace, "pvc", pvc.Name, "error", err)
 			}
 		}
-		if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state); err != nil {
+		failureDetail := ""
+		if !state.VerificationJobSucceeded {
+			failureDetail = o.describeJobFailure(ctx, pvc.Namespace, state.VerificationJobName)
+			o.logger.Error(
+				"restore verification failed",
+				"namespace", pvc.Namespace,
+				"pvc", pvc.Name,
+				"verificationJob", state.VerificationJobName,
+				"verificationRestorePVC", state.VerificationRestorePvcName,
+				"clonePVC", state.ClonePvcName,
+				"snapshot", state.SnapshotName,
+				"detail", failureDetail,
+			)
+		}
+		if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{
+			PreserveVerificationArtifacts: !state.VerificationJobSucceeded,
+		}); err != nil {
 			return err
+		}
+		if !state.VerificationJobSucceeded {
+			return fmt.Errorf("restore verification job %s failed for PVC %s: %s", state.VerificationJobName, pvc.Name, failureDetail)
 		}
 	}
 

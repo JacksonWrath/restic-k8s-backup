@@ -74,6 +74,25 @@ func parseFlags() BackupConfig {
 	flag.Parse()
 
 	cfg.CurrentJobName = strings.TrimSpace(os.Getenv("JOB_NAME"))
+	if value := strings.TrimSpace(os.Getenv("RESTORE_VERIFICATION_INTERVAL")); value != "" {
+		duration, err := time.ParseDuration(value)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid RESTORE_VERIFICATION_INTERVAL %q: %v\n", value, err)
+			os.Exit(2)
+		}
+		cfg.RestoreVerifyInterval = duration
+	}
+	if value := strings.TrimSpace(os.Getenv("RESTORE_VERIFICATION_TEST_MUTATE_SNAPSHOT")); value != "" {
+		switch strings.ToLower(value) {
+		case "1", "true", "yes", "on":
+			cfg.TestMutateVerificationSnapshot = true
+		case "0", "false", "no", "off":
+			cfg.TestMutateVerificationSnapshot = false
+		default:
+			fmt.Fprintf(os.Stderr, "invalid RESTORE_VERIFICATION_TEST_MUTATE_SNAPSHOT %q\n", value)
+			os.Exit(2)
+		}
+	}
 	return cfg
 }
 

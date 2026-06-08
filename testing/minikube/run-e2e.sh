@@ -16,12 +16,17 @@ image_ref="${image_repo}:${image_tag}"
 job_prefix="${JOB_PREFIX:-manual-test-run}"
 job_timeout="${JOB_TIMEOUT:-10m}"
 run_restore_test="${RUN_RESTORE_TEST:-1}"
+restore_verification_interval="${RESTORE_VERIFICATION_INTERVAL:-1s}"
 
 rendered_manifest="${RENDERED_MANIFEST_PATH:-$(mktemp "${TMPDIR:-/tmp}/restic-k8s-backup-minikube-XXXXXX.json")}"
+failure_manifest="${FAILURE_MANIFEST_PATH:-$(mktemp "${TMPDIR:-/tmp}/restic-k8s-backup-minikube-failure-XXXXXX.json")}"
 
 cleanup() {
   if [[ -z "${RENDERED_MANIFEST_PATH:-}" ]]; then
     rm -f "${rendered_manifest}"
+  fi
+  if [[ -z "${FAILURE_MANIFEST_PATH:-}" ]]; then
+    rm -f "${failure_manifest}"
   fi
 }
 trap cleanup EXIT
@@ -37,13 +42,35 @@ require_cmd() {
   fi
 }
 
+ensure_minikube_running() {
+  local status_output
+  status_output="$(minikube status --profile="${profile}" 2>/dev/null || true)"
+
+  if grep -q 'host: Running' <<<"${status_output}" &&
+    grep -q 'kubelet: Running' <<<"${status_output}" &&
+    grep -q 'apiserver: Running' <<<"${status_output}"; then
+    log "Minikube profile ${profile} already running; skipping start"
+    return 0
+  fi
+
+  log "Starting minikube profile ${profile}"
+  minikube start --profile="${profile}" --driver="${driver}" --cpus="${cpus}" --memory="${memory}"
+}
+
 render_manifest() {
+  local output_path="$1"
+  local force_verification_failure="${2:-false}"
+
   if ! command -v jsonnet >/dev/null 2>&1; then
     printf 'Missing required command: jsonnet\n' >&2
     exit 1
   fi
 
-  jsonnet --ext-str imageTag="${image_tag}" "${script_dir}/deploy.jsonnet" > "${rendered_manifest}"
+  jsonnet \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="${force_verification_failure}" \
+    "${script_dir}/deploy.jsonnet" > "${output_path}"
 }
 
 wait_for_jsonpath() {
@@ -92,17 +119,107 @@ wait_for_job_pod() {
   done
 }
 
+start_job_log_stream() {
+  local job_name="$1"
+
+  (
+    if ! wait_for_job_pod "${job_name}" 300; then
+      exit 0
+    fi
+
+    printf '\n===== Live logs: job/%s =====\n' "${job_name}" >&2
+    kubectl logs -n "${namespace}" -f "job/${job_name}" --all-containers=true >&2 || true
+  ) &
+
+  printf '%s\n' "$!"
+}
+
+stop_job_log_stream() {
+  local stream_pid="${1:-}"
+  if [[ -z "${stream_pid}" ]]; then
+    return
+  fi
+
+  kill "${stream_pid}" >/dev/null 2>&1 || true
+  wait "${stream_pid}" >/dev/null 2>&1 || true
+}
+
+dump_job_debug() {
+  local job_name="$1"
+
+  printf '\n===== Debug: job/%s =====\n' "${job_name}" >&2
+  kubectl get job -n "${namespace}" "${job_name}" -o wide >&2 || true
+  kubectl describe job -n "${namespace}" "${job_name}" >&2 || true
+
+  local pods
+  pods="$(kubectl get pods -n "${namespace}" -l "job-name=${job_name}" -o name 2>/dev/null || true)"
+  if [[ -z "${pods}" ]]; then
+    printf 'No pods found for job/%s\n' "${job_name}" >&2
+    return
+  fi
+
+  while IFS= read -r pod_ref; do
+    [[ -z "${pod_ref}" ]] && continue
+    printf '\n----- %s -----\n' "${pod_ref}" >&2
+    kubectl get -n "${namespace}" "${pod_ref}" -o wide >&2 || true
+    kubectl describe -n "${namespace}" "${pod_ref}" >&2 || true
+    kubectl logs -n "${namespace}" "${pod_ref}" --all-containers=true >&2 || true
+    kubectl logs -n "${namespace}" "${pod_ref}" --all-containers=true --previous >&2 || true
+  done <<<"${pods}"
+}
+
+dump_labelled_resource_debug() {
+  local kind="$1"
+  local selector="$2"
+
+  printf '\n===== Debug: %s selector=%s =====\n' "${kind}" "${selector}" >&2
+  kubectl get "${kind}" -n "${namespace}" -l "${selector}" -o wide >&2 || true
+}
+
+wait_for_job_condition() {
+  local job_name="$1"
+  local condition="$2"
+  local timeout="${3:-${job_timeout}}"
+  local stream_pid=""
+
+  stream_pid="$(start_job_log_stream "${job_name}")"
+
+  if ! kubectl wait -n "${namespace}" --for="condition=${condition}" --timeout="${timeout}" "job/${job_name}"; then
+    stop_job_log_stream "${stream_pid}"
+    printf 'Timed out waiting for job/%s condition=%s\n' "${job_name}" "${condition}" >&2
+    dump_job_debug "${job_name}"
+    return 1
+  fi
+
+  stop_job_log_stream "${stream_pid}"
+}
+
+reset_test_resources() {
+  log "Resetting leftover test resources"
+  delete_restore_validation_resources
+  kubectl delete jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
+  kubectl delete pvc -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
+  kubectl delete volumesnapshot -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
+  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --wait=false
+  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
+}
+
+delete_restore_validation_resources() {
+  kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
+  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --wait=false
+  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --grace-period=0 --force
+  kubectl delete pvc mock-app-restore-pvc -n "${namespace}" --ignore-not-found
+}
+
 run_restore_validation() {
   local sentinel_path="/data/configs/restore-check.txt"
   local restored_sentinel_path="/target/data/configs/restore-check.txt"
 
   log "Running restore validation"
-  kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
-  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found
-  kubectl delete pvc mock-app-restore-pvc -n "${namespace}" --ignore-not-found
+  delete_restore_validation_resources
 
   kubectl apply -f "${script_dir}/local-restore-test.yaml"
-  kubectl wait -n "${namespace}" --for=condition=complete --timeout="${job_timeout}" job/restore-job-test
+  wait_for_job_condition "restore-job-test" "complete"
   kubectl logs -n "${namespace}" job/restore-job-test
 
   kubectl apply -f "${script_dir}/restore-validator.yaml"
@@ -134,12 +251,54 @@ run_restore_validation() {
   log "Restore validation passed"
 }
 
+run_orchestrator_failure_validation() {
+  local failure_job_name="${job_prefix}-verify-fail-$(date '+%Y%m%d%H%M%S')"
+
+  log "Running orchestrator restore verification failure validation"
+  delete_restore_validation_resources
+  kubectl apply -f "${failure_manifest}"
+  kubectl annotate pvc -n "${namespace}" mock-app-pvc \
+    backup.restic.io/last-restore-validation-timestamp- >/dev/null 2>&1 || true
+
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${failure_job_name}"
+  wait_for_job_pod "${failure_job_name}"
+
+  if ! wait_for_job_condition "${failure_job_name}" "failed"; then
+    printf 'Timed out waiting for orchestrator job %s to fail during restore verification.\n' "${failure_job_name}" >&2
+    dump_labelled_resource_debug "jobs" 'backup.restic.io/stage=verify,backup.restic.io/source-pvc=mock-app-pvc'
+    dump_labelled_resource_debug "pods" 'backup.restic.io/source-pvc=mock-app-pvc'
+    dump_labelled_resource_debug "pvc" 'backup.restic.io/source-pvc=mock-app-pvc'
+    dump_labelled_resource_debug "volumesnapshot" 'backup.restic.io/source-pvc=mock-app-pvc'
+    exit 1
+  fi
+  local failure_logs
+  failure_logs="$(kubectl logs -n "${namespace}" "job/${failure_job_name}" -c backup-orchestrator)"
+  printf '%s\n' "${failure_logs}"
+
+  if ! grep -q "restore verification failed" <<<"${failure_logs}"; then
+    printf 'Expected orchestrator logs to contain restore verification failure details.\n' >&2
+    dump_job_debug "${failure_job_name}"
+    exit 1
+  fi
+  if ! grep -q "backup run failed" <<<"${failure_logs}"; then
+    printf 'Expected orchestrator logs to report overall job failure.\n' >&2
+    dump_job_debug "${failure_job_name}"
+    exit 1
+  fi
+
+  kubectl get job -n "${namespace}" -l 'backup.restic.io/stage=verify,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
+  kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=verify-restore,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
+  kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=clone,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
+  kubectl get volumesnapshot -n "${namespace}" -l 'backup.restic.io/stage=snapshot,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
+
+  log "Orchestrator restore verification failure validation passed"
+}
+
 for cmd in minikube kubectl docker; do
   require_cmd "${cmd}"
 done
 
-log "Starting minikube profile ${profile}"
-minikube start --profile="${profile}" --driver="${driver}" --cpus="${cpus}" --memory="${memory}"
+ensure_minikube_running
 kubectl config use-context "${profile}" >/dev/null
 
 log "Enabling snapshot support"
@@ -151,10 +310,10 @@ kubectl wait --for=condition=Established --timeout=180s crd/volumesnapshots.snap
 wait_for_jsonpath "storageclass/csi-hostpath-sc" '{.metadata.name}' 'csi-hostpath-sc'
 
 log "Applying test fixtures"
+reset_test_resources
 kubectl apply -f "${script_dir}/csi-hostpath-snapshotclass.yaml"
 kubectl apply -f "${script_dir}/local-nfs-simulation.yaml"
 kubectl apply -f "${script_dir}/restic-secret.yaml"
-kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --wait=true
 kubectl apply -f "${script_dir}/mock-app.yaml"
 
 kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s pvc/global-nfs-pvc
@@ -168,19 +327,27 @@ log "Loading image into minikube"
 minikube image load --profile="${profile}" "${image_ref}"
 
 log "Rendering deployment manifest"
-render_manifest
+render_manifest "${rendered_manifest}" "false"
+render_manifest "${failure_manifest}" "true"
 kubectl apply -f "${rendered_manifest}"
 
 log "Resetting previous run markers"
 kubectl annotate pvc -n "${namespace}" mock-app-pvc \
   backup.restic.io/last-backup-run- \
-  backup.restic.io/last-backup-status- >/dev/null 2>&1 || true
+  backup.restic.io/last-backup-status- \
+  backup.restic.io/last-restore-validation-timestamp- >/dev/null 2>&1 || true
 
 job_name="${job_prefix}-$(date '+%Y%m%d%H%M%S')"
 log "Creating one-off backup job ${job_name}"
 kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${job_name}"
 wait_for_job_pod "${job_name}"
-kubectl wait -n "${namespace}" --for=condition=complete --timeout="${job_timeout}" "job/${job_name}"
+if ! wait_for_job_condition "${job_name}" "complete"; then
+  dump_labelled_resource_debug "jobs" 'backup.restic.io/source-pvc=mock-app-pvc'
+  dump_labelled_resource_debug "pods" 'backup.restic.io/source-pvc=mock-app-pvc'
+  dump_labelled_resource_debug "pvc" 'backup.restic.io/source-pvc=mock-app-pvc'
+  dump_labelled_resource_debug "volumesnapshot" 'backup.restic.io/source-pvc=mock-app-pvc'
+  exit 1
+fi
 
 log "Backup job logs"
 kubectl logs -n "${namespace}" "job/${job_name}" -c backup-orchestrator
@@ -188,24 +355,33 @@ kubectl logs -n "${namespace}" "job/${job_name}" -c backup-orchestrator
 log "Verifying backup annotations"
 wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-run}' "${job_name}"
 wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+validation_timestamp="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-restore-validation-timestamp}')"
+if [[ -z "${validation_timestamp}" ]]; then
+  printf 'Expected restore verification timestamp annotation to be set.\n' >&2
+  exit 1
+fi
 
 if [[ "${run_restore_test}" == "1" ]]; then
   run_restore_validation
+  run_orchestrator_failure_validation
 fi
 
 log "Cleaning up Kubernetes test resources"
-kubectl delete -f "${script_dir}/restore-validator.yaml" --ignore-not-found
-kubectl delete -f "${script_dir}/local-restore-test.yaml" --ignore-not-found
-kubectl delete -f "${rendered_manifest}" --ignore-not-found
-kubectl delete -f "${script_dir}/mock-app.yaml" --ignore-not-found
-kubectl delete -f "${script_dir}/restic-secret.yaml" --ignore-not-found
-kubectl delete -f "${script_dir}/local-nfs-simulation.yaml" --ignore-not-found
-kubectl delete -f "${script_dir}/csi-hostpath-snapshotclass.yaml" --ignore-not-found
-
-# Delete any leftover jobs/PVCs/snapshots created during the backup run
-kubectl delete jobs -n "${namespace}" -l "backup.restic.io/orchestrated-by=${job_name}" --ignore-not-found
-kubectl delete pvc -n "${namespace}" -l "backup.restic.io/orchestrated-by=${job_name}" --ignore-not-found
-kubectl delete volumesnapshot -n "${namespace}" -l "backup.restic.io/orchestrated-by=${job_name}" --ignore-not-found
+delete_restore_validation_resources
+kubectl delete jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false
+kubectl delete pods -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false
+kubectl delete pvc -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false
+kubectl delete volumesnapshot -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false
+kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --wait=false
+kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
+kubectl delete -f "${script_dir}/restore-validator.yaml" --ignore-not-found --wait=false
+kubectl delete -f "${script_dir}/local-restore-test.yaml" --ignore-not-found --wait=false
+kubectl delete -f "${rendered_manifest}" --ignore-not-found --wait=false
+kubectl delete -f "${failure_manifest}" --ignore-not-found --wait=false
+kubectl delete -f "${script_dir}/mock-app.yaml" --ignore-not-found --wait=false
+kubectl delete -f "${script_dir}/restic-secret.yaml" --ignore-not-found --wait=false
+kubectl delete -f "${script_dir}/local-nfs-simulation.yaml" --ignore-not-found --wait=false
+kubectl delete -f "${script_dir}/csi-hostpath-snapshotclass.yaml" --ignore-not-found --wait=false
 
 log "Minikube test run completed successfully"
 printf 'Job name: %s\n' "${job_name}"

@@ -42,6 +42,27 @@ func (o *Orchestrator) settingsFromPVC(pvc *corev1.PersistentVolumeClaim) (PVCSe
 	return settings, nil
 }
 
+func (o *Orchestrator) verificationDue(pvc *corev1.PersistentVolumeClaim) (bool, error) {
+	if o.config.RestoreVerifyInterval <= 0 {
+		return false, nil
+	}
+	if pvc.Annotations == nil {
+		return true, nil
+	}
+
+	raw := strings.TrimSpace(pvc.Annotations[lastRestoreValidationAt])
+	if raw == "" {
+		return true, nil
+	}
+
+	lastValidated, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s: %q", lastRestoreValidationAt, raw)
+	}
+
+	return time.Since(lastValidated) >= o.config.RestoreVerifyInterval, nil
+}
+
 func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
 	if strings.TrimSpace(o.config.ResticSecretName) == "" {
 		return "", fmt.Errorf("restic secret name must be provided")

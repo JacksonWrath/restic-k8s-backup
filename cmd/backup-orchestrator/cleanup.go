@@ -9,8 +9,21 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace string, state *PipelineState) error {
-	o.logger.Info("cleaning up completed pipeline resources", "namespace", namespace, "job", state.JobName, "clonePVC", state.ClonePvcName, "snapshot", state.SnapshotName)
+type cleanupOptions struct {
+	PreserveVerificationArtifacts bool
+}
+
+func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace string, state *PipelineState, opts cleanupOptions) error {
+	o.logger.Info(
+		"cleaning up completed pipeline resources",
+		"namespace", namespace,
+		"backupJob", state.BackupJobName,
+		"verificationJob", state.VerificationJobName,
+		"clonePVC", state.ClonePvcName,
+		"verificationRestorePVC", state.VerificationRestorePvcName,
+		"snapshot", state.SnapshotName,
+		"preserveVerificationArtifacts", opts.PreserveVerificationArtifacts,
+	)
 	if o.config.DryRun {
 		return nil
 	}
@@ -18,26 +31,59 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	if state.JobName != "" {
-		if err := o.deleteJobPods(cleanupCtx, namespace, state.JobName); err != nil {
+	if state.VerificationJobName != "" {
+		if opts.PreserveVerificationArtifacts {
+			o.logger.Warn("preserving failed verification Job for inspection", "namespace", namespace, "job", state.VerificationJobName)
+		} else {
+			if err := o.deleteJobPods(cleanupCtx, namespace, state.VerificationJobName); err != nil {
+				return err
+			}
+
+			background := metav1.DeletePropagationBackground
+			if err := o.k8sClient.BatchV1().Jobs(namespace).Delete(cleanupCtx, state.VerificationJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete verification Job %s: %w", state.VerificationJobName, err)
+			}
+		}
+	}
+
+	if state.BackupJobName != "" {
+		if err := o.deleteJobPods(cleanupCtx, namespace, state.BackupJobName); err != nil {
 			return err
 		}
 
 		background := metav1.DeletePropagationBackground
-		if err := o.k8sClient.BatchV1().Jobs(namespace).Delete(cleanupCtx, state.JobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete Job %s: %w", state.JobName, err)
+		if err := o.k8sClient.BatchV1().Jobs(namespace).Delete(cleanupCtx, state.BackupJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete backup Job %s: %w", state.BackupJobName, err)
+		}
+	}
+
+	if state.VerificationRestorePvcName != "" {
+		if opts.PreserveVerificationArtifacts {
+			o.logger.Warn("preserving failed verification restore PVC for inspection", "namespace", namespace, "pvc", state.VerificationRestorePvcName)
+		} else {
+			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.VerificationRestorePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete verification restore PVC %s: %w", state.VerificationRestorePvcName, err)
+			}
 		}
 	}
 
 	if state.ClonePvcName != "" {
-		if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.ClonePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete clone PVC %s: %w", state.ClonePvcName, err)
+		if opts.PreserveVerificationArtifacts {
+			o.logger.Warn("preserving failed verification clone PVC for inspection", "namespace", namespace, "pvc", state.ClonePvcName)
+		} else {
+			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.ClonePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete clone PVC %s: %w", state.ClonePvcName, err)
+			}
 		}
 	}
 
 	if state.SnapshotName != "" {
-		if err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(namespace).Delete(cleanupCtx, state.SnapshotName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete VolumeSnapshot %s: %w", state.SnapshotName, err)
+		if opts.PreserveVerificationArtifacts {
+			o.logger.Warn("preserving failed verification VolumeSnapshot for inspection", "namespace", namespace, "snapshot", state.SnapshotName)
+		} else {
+			if err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(namespace).Delete(cleanupCtx, state.SnapshotName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete VolumeSnapshot %s: %w", state.SnapshotName, err)
+			}
 		}
 	}
 
