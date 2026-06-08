@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -17,17 +19,22 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	o.resticPassword = password
 
-	pvcs, err := o.k8sClient.CoreV1().PersistentVolumeClaims(o.config.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: backupEnabledLabel + "=true",
-	})
+	pvcs, err := o.listBackupPVCs(ctx)
 	if err != nil {
-		return fmt.Errorf("list backup PVCs: %w", err)
+		return err
 	}
 
 	if len(pvcs.Items) == 0 {
-		o.logger.Info("no PVCs matched backup selector", "namespace", o.config.Namespace)
+		o.logger.Info("no PVCs matched backup selector", "scope", o.scanScope())
 		return nil
 	}
+
+	sort.Slice(pvcs.Items, func(i, j int) bool {
+		if pvcs.Items[i].Namespace == pvcs.Items[j].Namespace {
+			return pvcs.Items[i].Name < pvcs.Items[j].Name
+		}
+		return pvcs.Items[i].Namespace < pvcs.Items[j].Namespace
+	})
 
 	type workItem struct {
 		pvc   corev1.PersistentVolumeClaim
@@ -123,12 +130,61 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 
 	wg.Wait()
-	o.logger.Info("backup reconciliation summary", "namespace", o.config.Namespace, "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "total", len(pvcs.Items))
+	o.logger.Info("backup reconciliation summary", "scope", o.scanScope(), "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "total", len(pvcs.Items))
 	if runErrs != nil {
 		return runErrs
 	}
 
 	return nil
+}
+
+func (o *Orchestrator) listBackupPVCs(ctx context.Context) (*corev1.PersistentVolumeClaimList, error) {
+	namespaces, err := o.listTargetNamespaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &corev1.PersistentVolumeClaimList{}
+	for _, namespace := range namespaces {
+		pvcs, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: backupEnabledLabel + "=true",
+		})
+		if err != nil {
+			if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+				o.logger.Info("skipping namespace without PVC list access", "namespace", namespace, "error", err)
+				continue
+			}
+			return nil, fmt.Errorf("list backup PVCs in namespace %s: %w", namespace, err)
+		}
+		result.Items = append(result.Items, pvcs.Items...)
+	}
+
+	return result, nil
+}
+
+func (o *Orchestrator) listTargetNamespaces(ctx context.Context) ([]string, error) {
+	if o.config.Namespace != "" {
+		return []string{o.config.Namespace}, nil
+	}
+
+	namespaces, err := o.k8sClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list namespaces for PVC scan: %w", err)
+	}
+
+	items := make([]string, 0, len(namespaces.Items))
+	for _, namespace := range namespaces.Items {
+		items = append(items, namespace.Name)
+	}
+	sort.Strings(items)
+	return items, nil
+}
+
+func (o *Orchestrator) scanScope() string {
+	if o.config.Namespace != "" {
+		return o.config.Namespace
+	}
+	return "all-namespaces"
 }
 
 func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state *PipelineState) error {

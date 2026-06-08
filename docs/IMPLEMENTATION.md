@@ -28,7 +28,8 @@ The orchestrator is written in Go and utilizes the official `client-go` SDK. It 
 
 ### CLI Parameters
 The orchestrator accepts command-line parameters to customize the execution context:
-- `--namespace`: Target namespace to query for PVCs (defaults to `default`).
+- `--namespace`: Target namespace to query for PVCs. Leave empty to scan all namespaces the orchestrator can access.
+- `--restic-secret-namespace`: Namespace containing the shared restic password `Secret`. When deployed through Jsonnet, this is set to the controller namespace.
 - `--nfs-pvc-name`: Name of the shared NFS PVC for restic repository storage (defaults to `global-nfs-pvc`).
 - `--default-snapshot-class`: Default VolumeSnapshotClass to use for provisioning snapshots (defaults to `rook-ceph-block`).
 - `--restic-secret-name` and `--restic-secret-key`: Secret name and key containing the repository password.

@@ -36,6 +36,7 @@ var volumeSnapshotGVR = schema.GroupVersionResource{
 
 type BackupConfig struct {
 	Namespace                      string
+	ResticSecretNamespace          string
 	NfsPvcName                     string
 	DefaultSnapshotClass           string
 	ResticSecretName               string

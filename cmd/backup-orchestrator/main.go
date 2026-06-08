@@ -59,7 +59,8 @@ func main() {
 func parseFlags() BackupConfig {
 	var cfg BackupConfig
 
-	flag.StringVar(&cfg.Namespace, "namespace", "default", "Namespace containing PVCs to back up.")
+	flag.StringVar(&cfg.Namespace, "namespace", "", "Namespace containing PVCs to back up. Leave empty to scan all namespaces.")
+	flag.StringVar(&cfg.ResticSecretNamespace, "restic-secret-namespace", "", "Namespace containing the shared restic password Secret. Defaults to the controller namespace when available.")
 	flag.StringVar(&cfg.NfsPvcName, "nfs-pvc-name", "global-nfs-pvc", "PVC name that exposes the shared NFS restic storage.")
 	flag.StringVar(&cfg.DefaultSnapshotClass, "default-snapshot-class", "rook-ceph-block", "Default VolumeSnapshotClass to use when PVC annotations do not override it.")
 	flag.StringVar(&cfg.ResticSecretName, "restic-secret-name", "restic-repository-password", "Precreated Secret in the orchestrator namespace containing the shared restic password.")
@@ -73,7 +74,18 @@ func parseFlags() BackupConfig {
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flag.Parse()
 
+	cfg.Namespace = strings.TrimSpace(cfg.Namespace)
+	cfg.ResticSecretNamespace = strings.TrimSpace(cfg.ResticSecretNamespace)
 	cfg.CurrentJobName = strings.TrimSpace(os.Getenv("JOB_NAME"))
+	if cfg.ResticSecretNamespace == "" {
+		cfg.ResticSecretNamespace = strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	}
+	if cfg.ResticSecretNamespace == "" && cfg.Namespace != "" {
+		cfg.ResticSecretNamespace = cfg.Namespace
+	}
+	if cfg.ResticSecretNamespace == "" {
+		cfg.ResticSecretNamespace = "default"
+	}
 	if value := strings.TrimSpace(os.Getenv("RESTORE_VERIFICATION_INTERVAL")); value != "" {
 		duration, err := time.ParseDuration(value)
 		if err != nil {

@@ -19,7 +19,7 @@ local orchestratorBackoffLimit =
 
 backup.backupOrchestrator({
   namespace: 'default',
-  targetNamespace: 'default',
+  targetNamespace: '',
   nfsPvcName: 'global-nfs-pvc',
   snapshotClass: 'csi-hostpath-snapclass',
   resticSecretName: 'restic-repo-passwords',

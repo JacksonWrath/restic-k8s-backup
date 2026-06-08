@@ -71,16 +71,16 @@ func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("restic secret key must be provided")
 	}
 
-	secret, err := o.k8sClient.CoreV1().Secrets(o.config.Namespace).Get(ctx, o.config.ResticSecretName, metav1.GetOptions{})
+	secret, err := o.k8sClient.CoreV1().Secrets(o.config.ResticSecretNamespace).Get(ctx, o.config.ResticSecretName, metav1.GetOptions{})
 	if err != nil {
-		return "", fmt.Errorf("required restic secret %s/%s not found: %w", o.config.Namespace, o.config.ResticSecretName, err)
+		return "", fmt.Errorf("required restic secret %s/%s not found: %w", o.config.ResticSecretNamespace, o.config.ResticSecretName, err)
 	}
 	value, ok := secret.Data[o.config.ResticSecretKey]
 	if !ok {
-		return "", fmt.Errorf("required restic secret %s/%s is missing key %q", o.config.Namespace, o.config.ResticSecretName, o.config.ResticSecretKey)
+		return "", fmt.Errorf("required restic secret %s/%s is missing key %q", o.config.ResticSecretNamespace, o.config.ResticSecretName, o.config.ResticSecretKey)
 	}
 	if len(value) == 0 {
-		return "", fmt.Errorf("required restic secret %s/%s key %q is empty", o.config.Namespace, o.config.ResticSecretName, o.config.ResticSecretKey)
+		return "", fmt.Errorf("required restic secret %s/%s key %q is empty", o.config.ResticSecretNamespace, o.config.ResticSecretName, o.config.ResticSecretKey)
 	}
 	return string(value), nil
 }

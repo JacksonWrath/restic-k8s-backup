@@ -21,7 +21,8 @@ local defaults = {
 
   // The Kubernetes namespace containing the PersistentVolumeClaims (PVCs) annotated
   // with "backup.restic.io/enabled=true" that the orchestrator will scan and back up.
-  targetNamespace: 'default',
+  // Leave empty to scan every namespace the ServiceAccount can access.
+  targetNamespace: '',
 
   // The name of the PersistentVolumeClaim that exposes the shared NFS storage
   // where restic repository directories are stored. Both the backup and verification
@@ -32,8 +33,8 @@ local defaults = {
   // PVCs. This can be overridden per PVC using the "backup.restic.io/snapshot-class" annotation.
   snapshotClass: 'rook-ceph-block',
 
-  // The name of the Kubernetes Secret (stored in targetNamespace) containing the
-  // encryption password for the restic repository.
+  // The name of the Kubernetes Secret (stored alongside the orchestrator controller)
+  // containing the encryption password for the restic repository.
   resticSecretName: 'restic-repository-password',
 
   // The key inside the restic Secret containing the password bytes.
@@ -84,6 +85,11 @@ local defaults = {
         apiGroups: [''],
         resources: ['persistentvolumeclaims'],
         verbs: ['get', 'list', 'create', 'patch', 'update', 'delete'],
+      },
+      {
+        apiGroups: [''],
+        resources: ['namespaces'],
+        verbs: ['get', 'list'],
       },
       {
         apiGroups: [''],
@@ -141,6 +147,14 @@ local defaults = {
                         },
                       },
                     },
+                    {
+                      name: 'POD_NAMESPACE',
+                      valueFrom: {
+                        fieldRef: {
+                          fieldPath: 'metadata.namespace',
+                        },
+                      },
+                    },
                   ] + (
                     if c.restoreVerificationInterval != '' then [
                       {
@@ -151,6 +165,7 @@ local defaults = {
                   ) + c.extraEnv,
                   args: [
                     '--namespace=' + c.targetNamespace,
+                    '--restic-secret-namespace=' + c.namespace,
                     '--nfs-pvc-name=' + c.nfsPvcName,
                     '--default-snapshot-class=' + c.snapshotClass,
                     '--restic-secret-name=' + c.resticSecretName,
