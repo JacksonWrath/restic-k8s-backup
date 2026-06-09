@@ -71,13 +71,38 @@ When `RESTORE_VERIFICATION_INTERVAL` is configured and a PVC's `backup.restic.io
 
 If the verification step fails, the orchestrator still reports the overall PVC run as failed, but it now preserves the verification Job, temporary restore PVC, clone PVC, and VolumeSnapshot so you can inspect the failed restore and compare data in-cluster.
 
+### Safety Check and Auto-Restoration
+To prevent data loss on cluster recreate:
+1. When a targeted PVC lacks backup annotations, the orchestrator sets `CHECK_EMPTY_SAFETY=true` on the Backup Job.
+2. The Backup Job checks if a restic repository already exists for the PVC on the NFS share, and inspects if the clone volume is empty (ignoring `lost+found`).
+3. If the repository exists:
+   - If the PVC is empty, the job exits with **exit code 10**. The orchestrator cleans up the backup resources and triggers an automatic Restore Job for the `latest` snapshot.
+   - If the PVC is not empty, the job exits with **exit code 11**. The orchestrator cleans up and fails, preventing overwrites.
+4. You can pass `--restore-only` CLI parameter (or `restoreOnly: true` in tanka) to make the orchestrator run in restore-only mode, only processing these restores and skipping regular backups.
+
 ---
 
 ## 5. Restore Walkthrough
 
-Restoring data is a manual operation designed to prevent accidental data loss.
+Restoration can be handled automatically, declaratively via annotations, or manually via raw restic CLI commands.
 
-### General Steps:
+### Declarative Restore (Recommended)
+1. **Prepare Workloads**: Scale down the workloads mounting the target PVC (e.g. scale Deployment replicas to `0`) to release file locks.
+2. **Trigger Restore**: Annotate the target PVC with a restore trigger:
+   ```bash
+   # Restore latest snapshot
+   kubectl annotate pvc app-data-pvc backup.restic.io/restore-trigger="latest"
+   # Or a specific snapshot ID
+   kubectl annotate pvc app-data-pvc backup.restic.io/restore-trigger="3a0c598b"
+   ```
+3. **Execute**: Run the orchestrator. If you only want to process restores and avoid running backups, trigger it in restore-only mode:
+   ```bash
+   backup-orchestrator --restore-only
+   ```
+4. **Finalization**: The orchestrator launches the Restore Job, restores the data, tags the snapshot in restic with `restored-at:<timestamp>`, removes the `restore-trigger` annotation from the PVC, and writes success annotations.
+5. **Resume Workloads**: Scale your workloads back up.
+
+### Manual CLI Restore (Fallback)
 1. **Create a Restore PVC**: Define and apply a target `PersistentVolumeClaim` (e.g., `app-restore-pvc`) with equivalent size to mount the restored data.
 2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the global NFS PVC. Specify:
    - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/repos/<namespace>-<pvc-name>`).

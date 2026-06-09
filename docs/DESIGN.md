@@ -247,3 +247,33 @@ To prevent a cluster-wide backup wave from overwhelming Rook-Ceph storage pools 
 - **Dynamic Queueing**: Targeted PVCs are queued. The orchestrator dispatches pipeline executions up to the allowed maximum concurrency. 
 - **Non-blocking Re-attachment**: If the orchestrator is resumed and finds multiple running Jobs that exceed the current concurrency limit (for example, if `--max-concurrent-jobs` was lowered in the CronJob config), the orchestrator will attach to and wait for the *already running* Jobs to prevent terminating active backups. However, it will not spin up any *new* jobs until active concurrency falls below the configured threshold.
 
+---
+
+## 7. Restoration and Disaster Recovery
+
+The orchestrator integrates disaster recovery mechanisms and declarative manual restoration to manage volume lifecycle operations natively.
+
+### Safety Lock & Automatic Restoration (Disaster Recovery)
+When a Kubernetes cluster is completely recreated, stateful workloads and their PersistentVolumeClaims (PVCs) are provisioned empty and without their historical annotations. If the orchestrator executes blindly, it runs a backup of the empty volume over the existing NFS restic repository, which can eventually prune valid historical snapshots.
+
+To protect data, the orchestrator implements a safety check during the initial backup phase:
+1. **Targeting**: The orchestrator detects a PVC that has no backup annotations.
+2. **Pre-flight Check**: It creates a VolumeSnapshot and Clone PVC, and launches a Backup Job with the environment variable `CHECK_EMPTY_SAFETY=true`.
+3. **Execution**: The runner job performs the check:
+   - Checks if a restic repository already exists for this PVC.
+   - Checks if the mounted clone volume is empty (ignoring `lost+found`).
+   - If the repo exists:
+     - **PVC is Empty (Auto-Restore)**: The runner job exits with **exit code 10**. The orchestrator intercepts this code, cleans up the backup resources (snapshot, clone), and spawns a **Restore Job** to automatically recover the `latest` snapshot.
+     - **PVC is Not Empty (Safety Block)**: The runner job exits with **exit code 11**. The orchestrator intercepts this, aborts the run, cleans up backup resources, and logs a critical error alerting the user. This prevents overwriting valid history.
+
+### Declarative Manual Restore
+Users can manually trigger a restore of a PVC's backup at any time:
+1. **Trigger**: Workloads mounting the PVC are scaled down, and the PVC is annotated with `backup.restic.io/restore-trigger: "latest"` or a specific restic snapshot ID (e.g. `3a0c598b`).
+2. **Restore Execution**: The orchestrator detects the annotation, bypasses the backup pipeline, and creates a Restore Job that mounts the target PVC (Read-Write) and NFS.
+3. **Completion**:
+   - The job restores data, tags the snapshot in restic with `restored-at:<timestamp>`, and outputs the resolved snapshot ID.
+   - The orchestrator deletes the Restore Job, removes the trigger annotation, and updates the PVC annotations (`last-restore-timestamp`, `last-restore-snapshot`, `last-backup-timestamp`, `last-backup-status`, and `last-backup-run`) to align state.
+
+### Restore-Only Mode
+Using the `--restore-only` CLI flag (or `restoreOnly: true` Jsonnet config), you can run the orchestrator in a mode that skips regular backups and only processes pending manual restore triggers or auto-restores. This is particularly useful for cluster bootstrapping or emergency restores.
+

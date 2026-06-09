@@ -10,11 +10,36 @@ import (
 )
 
 func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (*PipelineState, error) {
-	if o.config.CurrentJobName != "" && pvc.Annotations != nil && pvc.Annotations[lastBackupRunAnnotation] == o.config.CurrentJobName {
+	hasRestoreTrigger := pvc.Annotations != nil && pvc.Annotations[restoreTriggerAnnotation] != ""
+	if !o.config.RestoreOnly && !hasRestoreTrigger && o.config.CurrentJobName != "" && pvc.Annotations != nil && pvc.Annotations[lastBackupRunAnnotation] == o.config.CurrentJobName {
 		return &PipelineState{State: StateSkipped}, nil
 	}
 
 	selector := sourcePVCLabel + "=" + pvc.Name
+
+	restoreJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector + "," + stageLabel + "=restore",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list restore Jobs: %w", err)
+	}
+	if len(restoreJobs.Items) > 0 {
+		sort.Slice(restoreJobs.Items, func(i, j int) bool {
+			return restoreJobs.Items[i].CreationTimestamp.Time.After(restoreJobs.Items[j].CreationTimestamp.Time)
+		})
+		job := restoreJobs.Items[0]
+		completed, succeeded := jobCompletion(job.Status)
+		state := StateRestoreJobActive
+		if completed {
+			state = StateRestoreJobCompleted
+		}
+		return &PipelineState{
+			State:              state,
+			SnapshotName:       job.Labels[snapshotNameLabel],
+			BackupJobName:      job.Name,
+			BackupJobSucceeded: succeeded,
+		}, nil
+	}
 
 	verifyJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: selector + "," + stageLabel + "=verify",

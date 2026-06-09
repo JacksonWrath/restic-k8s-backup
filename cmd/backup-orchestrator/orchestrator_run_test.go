@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -94,5 +95,54 @@ func TestListTargetNamespacesSingleNamespace(t *testing.T) {
 
 	if len(namespaces) != 1 || namespaces[0] != "app-space" {
 		t.Fatalf("expected only app-space, got %v", namespaces)
+	}
+}
+
+func TestRestoreScript(t *testing.T) {
+	t.Parallel()
+
+	o := &Orchestrator{}
+	scriptLatest := o.restoreScript("latest")
+	if !strings.Contains(scriptLatest, "SNAPSHOT_ID=\"latest\"") {
+		t.Errorf("expected script to contain SNAPSHOT_ID=\"latest\", got:\n%s", scriptLatest)
+	}
+	if !strings.Contains(scriptLatest, "snapshots --latest 1 --json") {
+		t.Errorf("expected script to resolve latest snapshot, got:\n%s", scriptLatest)
+	}
+
+	scriptSpecific := o.restoreScript("abc123xyz")
+	if !strings.Contains(scriptSpecific, "SNAPSHOT_ID=\"abc123xyz\"") {
+		t.Errorf("expected script to contain specific SNAPSHOT_ID, got:\n%s", scriptSpecific)
+	}
+	if !strings.Contains(scriptSpecific, "restore \"$SNAPSHOT_ID\" --target /target") {
+		t.Errorf("expected script to run restore with resolved SNAPSHOT_ID, got:\n%s", scriptSpecific)
+	}
+}
+
+func TestResticScriptSafetyCheck(t *testing.T) {
+	t.Parallel()
+
+	o := &Orchestrator{
+		config: BackupConfig{
+			ClusterName: "test-cluster",
+		},
+	}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pvc",
+			Namespace: "test-ns",
+		},
+	}
+	settings := PVCSettings{
+		KeepDaily:  7,
+		KeepWeekly: 4,
+	}
+
+	script := o.resticScript(pvc, settings)
+	if !strings.Contains(script, "CHECK_EMPTY_SAFETY") {
+		t.Errorf("expected script to contain CHECK_EMPTY_SAFETY logic, got:\n%s", script)
+	}
+	if !strings.Contains(script, "exit 10") || !strings.Contains(script, "exit 11") {
+		t.Errorf("expected script to contain empty/non-empty exit codes, got:\n%s", script)
 	}
 }

@@ -2,6 +2,7 @@ local backup = import '../../backup.libsonnet';
 local imageTag = std.extVar('imageTag');
 local restoreVerificationInterval = std.extVar('restoreVerificationInterval');
 local forceVerificationFailure = std.extVar('forceVerificationFailure');
+local restoreOnly = std.extVar('restoreOnly') == 'true';
 
 local extraEnv =
   if forceVerificationFailure == 'true' then [
@@ -31,4 +32,5 @@ backup.backupOrchestrator({
   orchestratorRestartPolicy: orchestratorRestartPolicy,
   orchestratorBackoffLimit: orchestratorBackoffLimit,
   extraEnv: extraEnv,
+  restoreOnly: restoreOnly,
 })

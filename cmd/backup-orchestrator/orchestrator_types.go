@@ -26,6 +26,9 @@ const (
 	snapshotClassAnnotation    = "backup.restic.io/snapshot-class"
 	keepDailyAnnotation        = "backup.restic.io/retention-keep-daily"
 	keepWeeklyAnnotation       = "backup.restic.io/retention-keep-weekly"
+	restoreTriggerAnnotation       = "backup.restic.io/restore-trigger"
+	lastRestoreTimestampAnnotation = "backup.restic.io/last-restore-timestamp"
+	lastRestoreSnapshotAnnotation  = "backup.restic.io/last-restore-snapshot"
 )
 
 var volumeSnapshotGVR = schema.GroupVersionResource{
@@ -51,6 +54,7 @@ type BackupConfig struct {
 	LogLevel                       string
 	DryRun                         bool
 	CurrentJobName                 string
+	RestoreOnly                    bool
 }
 
 type BackupState string
@@ -65,6 +69,8 @@ const (
 	StateVerificationRestoreOnly  BackupState = "VerificationRestoreOnly"
 	StateVerificationJobActive    BackupState = "VerificationJobActive"
 	StateVerificationJobCompleted BackupState = "VerificationJobCompleted"
+	StateRestoreJobActive          BackupState = "RestoreJobActive"
+	StateRestoreJobCompleted       BackupState = "RestoreJobCompleted"
 )
 
 type PipelineState struct {

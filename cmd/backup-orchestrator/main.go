@@ -72,6 +72,7 @@ func parseFlags() BackupConfig {
 	flag.IntVar(&cfg.MaxConcurrentJobs, "max-concurrent-jobs", 3, "Maximum number of new pipelines to run concurrently.")
 	flag.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error.")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
+	flag.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
 	flag.Parse()
 
 	cfg.Namespace = strings.TrimSpace(cfg.Namespace)

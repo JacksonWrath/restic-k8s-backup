@@ -33,7 +33,7 @@ The orchestrator utilizes the **Snapshot-and-Clone** pattern to back up live per
 
 ## What it *Doesn't* Do
 
-- **Manifest / k8s state backup** -- After having to rebuild this cluster twice, I strictly define my cluster state in another repo, and expect that the entire cluster could be recreated from that repo.
+- **Manifest / k8s state backup** -- After having to rebuild my home cluster twice, I strictly define my cluster state in another repo, and expect that the entire cluster could be recreated from that repo.
 - **Application-consistent snapshots** -- Not worth the complexity of making this work, because most of my apps are not HA nor natively support some sort of pause signal. Nothing is busy enough that most snapshots would be invalid; I can just restore the previous week's snapshot.
 
 ---
@@ -121,13 +121,14 @@ The orchestrator deployment manifests are declared using **Jsonnet** (compatible
 
 ### Sane Custom Settings (Overrides)
 
-When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you can override key properties. Below is a list of parameters you might want to customize:
+When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you can override key properties. Below is a list of parameters you might choose to customize:
 
 | Parameter | Default Value | Description / Recommended Overrides |
 |---|---|---|
 | `schedule` | `'0 2 * * *'` | The CronJob schedule. Default runs daily at 2:00 AM. For active environments, consider setting it to `'0 */12 * * *'` (every 12 hours). |
 | `maxConcurrentJobs` | `3` | Maximum concurrent backup pipelines. For resource-constrained clusters, set this to `1` or `2` to limit CPU/Memory/NFS-IO stress. |
 | `restoreVerificationInterval` | `""` (Disabled) | Enable periodic automated recovery testing. Set to a Go duration string like `'168h'` (weekly validation) or `'24h'` (daily validation) to automatically run recovery validation. |
+| `restoreOnly` | `false` | If set to `true`, the orchestrator CronJob runs in restore-only mode, processing pending manual restore triggers and auto-restores while skipping regular backups. |
 | `targetNamespace` | `""` | Namespace to scan for annotated PVCs. If left empty, the orchestrator scans all namespaces it has RBAC permissions to access. |
 | `clusterName` | `'kubernetes'` | A name used to tag Restic snapshots, helping differentiate backups if multiple clusters backup to the same NFS share. |
 | `namespace` | `'backup-system'` | The Kubernetes namespace where the orchestrator controller (CronJob, Secret reference) is deployed. |
@@ -137,16 +138,59 @@ When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you 
 
 ---
 
+## Manually Triggering Runs
+
+If you want to trigger the orchestrator immediately without waiting for the CronJob schedule, Kubernetes provides a native mechanism to spawn a one-off `Job` from the `CronJob` template:
+
+### 1. Triggering a Backup Run Immediately
+To trigger a backup scan across all PVCs immediately:
+```bash
+kubectl create job --from=cronjob/backup-orchestrator manual-backup-run -n backup-system
+```
+This creates a one-off Job named `manual-backup-run` using the CronJob's Pod template and executes it immediately.
+
+### 2. Triggering a Restore Run Immediately
+If you have annotated one or more PVCs with a restore trigger (e.g. `backup.restic.io/restore-trigger: "latest"`) and want to process the restores immediately without executing backups on other PVCs:
+1. Set the Tanka config parameter `restoreOnly: true` in your environment definition and deploy it. This updates the CronJob manifest to run with the `--restore-only` flag.
+2. Trigger the run:
+   ```bash
+   kubectl create job --from=cronjob/backup-orchestrator manual-restore-run -n backup-system
+   ```
+3. Set `restoreOnly: false` and re-deploy to revert back to standard scheduling.
+
+---
+
 ## Restore Walkthrough
 
-Restoring data is currently a manual process. I'm still thinking about how I want this to work, but the restic repos are just that, and don't need anything special about this app to be restored.
+Restoration can be handled automatically by the orchestrator (during disaster recovery), triggered declaratively via annotations, or executed manually as a fallback.
 
-1. **Create a target PVC**: Provision a temporary or replacement PVC of the same size to receive the restored data
-2. **Launch a Restore Job**: Deploy a one-off Kubernetes Job that mounts both your restore PVC (to `/target` in read-write) and the `global-nfs-pvc`.
-3. **Execute Restic**: Inject the encryption password secret and execute:
+### 1. Automatic Disaster Recovery (Safety Lock Auto-Restore)
+If your entire cluster is lost and rebuilt:
+1. Re-apply your PersistentVolumeClaims (PVCs) matching the original names and namespaces. They will start empty and lack backup annotations.
+2. The orchestrator will discover the PVCs and execute a pre-backup safety check:
+   - If a restic repository exists for the PVC and the PVC is empty, the orchestrator **automatically triggers a restore** of the `latest` snapshot.
+   - If the repository exists but the PVC is NOT empty (to prevent overwriting new data), the orchestrator blocks the run and fails the job with a safety lock error.
+
+### 2. Declarative Restore (Manual Trigger)
+To manually trigger a restore of a PVC's data via the orchestrator:
+1. Scale down any application workloads mounting the target PVC (e.g. scale deployment replicas to `0`) to release write locks.
+2. Annotate the target PVC with a restore trigger specifying `"latest"` or a specific snapshot ID:
+   ```bash
+   kubectl annotate pvc mock-app-pvc backup.restic.io/restore-trigger="latest"
+   # Or a specific snapshot ID:
+   kubectl annotate pvc mock-app-pvc backup.restic.io/restore-trigger="3a0c598b"
+   ```
+3. Run the orchestrator. It will immediately transition the PVC to the restore pipeline, deploy a Restore Job, restore the files, tag the snapshot as restored, clear the trigger annotation, and update the PVC annotations.
+4. Scale your application workloads back up.
+
+### 3. Manual CLI Restore (Fallback)
+If you need to restore files completely outside the orchestrator:
+1. Provision a target PVC (e.g., `app-restore-pvc`) to receive the restored data.
+2. Deploy a temporary Kubernetes Job mounting the target PVC (to `/target` in Read-Write) and the NFS PVC (`global-nfs-pvc`).
+3. Run the restic restore command inside the job:
    ```bash
    restic -r /mnt/restic-nfs/repos/<namespace>-<pvc-name> restore latest --target /target
    ```
-4. **Deploy Application**: Point your application manifests to mount the newly restored PVC.
+4. Point your application manifests to mount the newly restored PVC.
 
-Refer to [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for more details.
+Refer to [docs/DESIGN.md](docs/DESIGN.md) and [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for more details.

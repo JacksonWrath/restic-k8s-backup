@@ -177,6 +177,7 @@ reset_test_resources() {
   kubectl delete volumesnapshot -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
   kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --wait=false
   kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
+  minikube ssh --profile="${profile}" "sudo rm -rf /tmp/restic-nfs-test" || true
 }
 
 delete_restore_validation_resources() {
@@ -235,6 +236,7 @@ run_orchestrator_failure_validation() {
     --ext-str imageTag="${image_tag}" \
     --ext-str restoreVerificationInterval="${restore_verification_interval}" \
     --ext-str forceVerificationFailure="true" \
+    --ext-str restoreOnly="false" \
     --auto-approve=always
   kubectl annotate pvc -n "${namespace}" mock-app-pvc \
     backup.restic.io/last-restore-validation-timestamp- >/dev/null 2>&1 || true
@@ -271,6 +273,150 @@ run_orchestrator_failure_validation() {
   kubectl get volumesnapshot -n "${namespace}" -l 'backup.restic.io/stage=snapshot,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
 
   log "Orchestrator restore verification failure validation passed"
+}
+
+run_auto_restore_validation() {
+  log "Running auto-restore validation on empty PVC"
+  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
+  kubectl delete pvc mock-app-pvc -n "${namespace}" --ignore-not-found
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mock-app-pvc
+  namespace: default
+  labels:
+    backup.restic.io/enabled: "true"
+  annotations:
+    backup.restic.io/snapshot-class: "csi-hostpath-snapclass"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+
+  kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s pvc/mock-app-pvc
+
+  local auto_restore_job_name="${job_prefix}-auto-restore-$(date '+%Y%m%d%H%M%S')"
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${auto_restore_job_name}"
+  wait_for_job_pod "${auto_restore_job_name}"
+
+  if ! wait_for_job_condition "${auto_restore_job_name}" "complete"; then
+    printf 'Timed out waiting for auto-restore job %s to complete.\n' "${auto_restore_job_name}" >&2
+    dump_job_debug "${auto_restore_job_name}"
+    exit 1
+  fi
+
+  local logs
+  logs="$(kubectl logs -n "${namespace}" "job/${auto_restore_job_name}" -c backup-orchestrator)"
+  printf '%s\n' "${logs}"
+
+  if ! grep -q "safety lock triggered: repository exists and PVC is empty. Launching auto-restore..." <<<"${logs}"; then
+    printf 'Expected orchestrator logs to contain safety lock and auto-restore trigger.\n' >&2
+    exit 1
+  fi
+
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+  local restore_snap
+  restore_snap="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-restore-snapshot}')"
+  if [[ -z "${restore_snap}" ]]; then
+    printf 'Expected last-restore-snapshot annotation to be set.\n' >&2
+    exit 1
+  fi
+
+  kubectl apply -f "${script_dir}/mock-app.yaml"
+  kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app
+
+  if ! kubectl exec -n "${namespace}" mock-app -- test -f "/data/configs/restore-check.txt"; then
+    printf 'Auto-restored sentinel file is missing in mock-app!\n' >&2
+    exit 1
+  fi
+
+  log "Auto-restore validation passed"
+}
+
+run_manual_restore_trigger_validation() {
+  log "Running manual-restore-trigger validation"
+  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
+  kubectl delete pvc mock-app-pvc -n "${namespace}" --ignore-not-found
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mock-app-pvc
+  namespace: default
+  labels:
+    backup.restic.io/enabled: "true"
+  annotations:
+    backup.restic.io/snapshot-class: "csi-hostpath-snapclass"
+    backup.restic.io/restore-trigger: "latest"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+
+  kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s pvc/mock-app-pvc
+
+  tk apply "${script_dir}" \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="false" \
+    --ext-str restoreOnly="true" \
+    --auto-approve=always
+
+  local manual_restore_job_name="${job_prefix}-manual-restore-$(date '+%Y%m%d%H%M%S')"
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${manual_restore_job_name}"
+  wait_for_job_pod "${manual_restore_job_name}"
+
+  if ! wait_for_job_condition "${manual_restore_job_name}" "complete"; then
+    printf 'Timed out waiting for manual-restore job %s to complete.\n' "${manual_restore_job_name}" >&2
+    dump_job_debug "${manual_restore_job_name}"
+    exit 1
+  fi
+
+  local logs
+  logs="$(kubectl logs -n "${namespace}" "job/${manual_restore_job_name}" -c backup-orchestrator)"
+  printf '%s\n' "${logs}"
+
+  if ! grep -q "restore Job completed successfully" <<<"${logs}"; then
+    printf 'Expected orchestrator logs to contain successful restore job completion.\n' >&2
+    exit 1
+  fi
+
+  local trigger_ann
+  trigger_ann="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/restore-trigger}')"
+  if [[ -n "${trigger_ann}" ]]; then
+    printf 'Expected restore-trigger annotation to be removed, got: %s\n' "${trigger_ann}" >&2
+    exit 1
+  fi
+
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+
+  kubectl apply -f "${script_dir}/mock-app.yaml"
+  kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app
+
+  if ! kubectl exec -n "${namespace}" mock-app -- test -f "/data/configs/restore-check.txt"; then
+    printf 'Manually restored sentinel file is missing in mock-app!\n' >&2
+    exit 1
+  fi
+
+  tk apply "${script_dir}" \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="false" \
+    --ext-str restoreOnly="false" \
+    --auto-approve=always
+
+  log "Manual-restore-trigger validation passed"
 }
 
 for cmd in minikube kubectl docker tk jb; do
@@ -316,6 +462,7 @@ tk apply "${script_dir}" \
   --ext-str imageTag="${image_tag}" \
   --ext-str restoreVerificationInterval="${restore_verification_interval}" \
   --ext-str forceVerificationFailure="false" \
+  --ext-str restoreOnly="false" \
   --auto-approve=always
 
 log "Resetting previous run markers"
@@ -350,6 +497,8 @@ fi
 
 if [[ "${run_restore_test}" == "1" ]]; then
   run_restore_validation
+  run_auto_restore_validation
+  run_manual_restore_trigger_validation
   run_orchestrator_failure_validation
 fi
 
@@ -366,12 +515,14 @@ kubectl delete -f "${script_dir}/local-restore-test.yaml" --ignore-not-found --w
 TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show "${script_dir}" \
   --ext-str imageTag="${image_tag}" \
   --ext-str restoreVerificationInterval="${restore_verification_interval}" \
-  --ext-str forceVerificationFailure="false" | kubectl delete -f - --ignore-not-found --wait=false
+  --ext-str forceVerificationFailure="false" \
+  --ext-str restoreOnly="false" | kubectl delete -f - --ignore-not-found --wait=false
 
 TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show "${script_dir}" \
   --ext-str imageTag="${image_tag}" \
   --ext-str restoreVerificationInterval="${restore_verification_interval}" \
-  --ext-str forceVerificationFailure="true" | kubectl delete -f - --ignore-not-found --wait=false
+  --ext-str forceVerificationFailure="true" \
+  --ext-str restoreOnly="false" | kubectl delete -f - --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/mock-app.yaml" --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/restic-secret.yaml" --ignore-not-found --wait=false
 kubectl delete -f "${script_dir}/local-nfs-simulation.yaml" --ignore-not-found --wait=false

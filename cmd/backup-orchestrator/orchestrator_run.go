@@ -52,6 +52,14 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	for _, pvc := range pvcs.Items {
 		pvcCopy := pvc
+		hasRestoreTrigger := pvcCopy.Annotations != nil && pvcCopy.Annotations[restoreTriggerAnnotation] != ""
+		hasBackupState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastBackupAtAnnotation] != ""
+
+		if o.config.RestoreOnly && !hasRestoreTrigger && hasBackupState {
+			o.logger.Debug("skipping PVC with backup state in restore-only mode", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name)
+			continue
+		}
+
 		state, err := o.detectPipelineState(ctx, &pvcCopy)
 		if err != nil {
 			return fmt.Errorf("detect state for PVC %s: %w", pvcCopy.Name, err)
@@ -59,7 +67,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 		o.logger.Info("detected pipeline state", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name, "state", state.State)
 		item := workItem{pvc: pvcCopy, state: state}
-		if state.State == StateBackupJobActive || state.State == StateVerificationJobActive {
+		if state.State == StateBackupJobActive || state.State == StateVerificationJobActive || state.State == StateRestoreJobActive {
 			runningItems = append(runningItems, item)
 			continue
 		}
@@ -188,6 +196,11 @@ func (o *Orchestrator) scanScope() string {
 }
 
 func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state *PipelineState) error {
+	hasRestoreTrigger := pvc.Annotations != nil && pvc.Annotations[restoreTriggerAnnotation] != ""
+	if state.State == StateRestoreJobActive || state.State == StateRestoreJobCompleted || hasRestoreTrigger {
+		return o.reconcileRestore(ctx, pvc, state, hasRestoreTrigger)
+	}
+
 	settings, err := o.settingsFromPVC(pvc)
 	if err != nil {
 		return fmt.Errorf("parse annotations for %s: %w", pvc.Name, err)
@@ -222,7 +235,8 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 			return err
 		}
 		state.BackupJobName = o.resourceName("backup-job", pvc.Name)
-		if err := o.runResticJob(ctx, pvc, settings, state.SnapshotName, state.ClonePvcName, state.BackupJobName); err != nil {
+		checkEmptySafety := pvc.Annotations == nil || pvc.Annotations[lastBackupAtAnnotation] == ""
+		if err := o.runResticJob(ctx, pvc, settings, state.SnapshotName, state.ClonePvcName, state.BackupJobName, checkEmptySafety); err != nil {
 			return err
 		}
 		state.State = StateBackupJobActive
@@ -239,6 +253,28 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 
 	if state.State == StateBackupJobCompleted {
 		if !state.BackupJobSucceeded {
+			exitCode := o.getJobExitCode(ctx, pvc.Namespace, state.BackupJobName)
+			if exitCode == 10 {
+				o.logger.Info("safety lock triggered: repository exists and PVC is empty. Launching auto-restore...", "namespace", pvc.Namespace, "pvc", pvc.Name)
+				if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {
+					return err
+				}
+				state.State = StateRestoreJobActive
+				state.BackupJobName = o.resourceName("restore-job", pvc.Name)
+				state.SnapshotName = "latest"
+				if err := o.runRestoreJob(ctx, pvc, "latest", state.BackupJobName); err != nil {
+					return err
+				}
+				return o.reconcileRestore(ctx, pvc, state, false)
+			} else if exitCode == 11 {
+				failureMsg := "Safety lock: restic repository exists and target PVC is not empty, but has no backup annotations. Failing to prevent data loss."
+				o.logger.Error(failureMsg, "namespace", pvc.Namespace, "pvc", pvc.Name)
+				if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {
+					return err
+				}
+				return fmt.Errorf("%s", failureMsg)
+			}
+
 			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.BackupJobName)
 			o.logger.Error("backup Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName, "detail", failureDetail)
 			if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {

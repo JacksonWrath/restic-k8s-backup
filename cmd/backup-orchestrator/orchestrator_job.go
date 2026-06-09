@@ -20,7 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, snapshotName, cloneName, jobName string) error {
+func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, snapshotName, cloneName, jobName string, checkEmptySafety bool) error {
 	o.logger.Info("creating restic backup Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
 	if o.config.DryRun {
 		return nil
@@ -55,12 +55,21 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 							Args: []string{
 								o.resticScript(pvc, settings),
 							},
-							Env: []corev1.EnvVar{
-								{Name: "TARGET_NS", Value: pvc.Namespace},
-								{Name: "TARGET_PVC", Value: pvc.Name},
-								{Name: "RESTIC_REPOSITORY", Value: "/mnt/restic-nfs/repos/" + pvc.Namespace + "-" + pvc.Name},
-								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
-							},
+							Env: func() []corev1.EnvVar {
+								env := []corev1.EnvVar{
+									{Name: "TARGET_NS", Value: pvc.Namespace},
+									{Name: "TARGET_PVC", Value: pvc.Name},
+									{Name: "RESTIC_REPOSITORY", Value: "/mnt/restic-nfs/repos/" + pvc.Namespace + "-" + pvc.Name},
+									{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
+								}
+								if checkEmptySafety {
+									env = append(env, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
+								}
+								if o.config.RestoreOnly {
+									env = append(env, corev1.EnvVar{Name: "RESTORE_ONLY", Value: "true"})
+								}
+								return env
+							}(),
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "clone-data", MountPath: "/data", ReadOnly: true},
 								{Name: "nfs-data", MountPath: "/mnt/restic-nfs"},
@@ -355,9 +364,36 @@ func (o *Orchestrator) resticScript(pvc *corev1.PersistentVolumeClaim, settings 
 	var buf bytes.Buffer
 	buf.WriteString("set -euo pipefail\n")
 	buf.WriteString("mkdir -p \"$RESTIC_REPOSITORY\"\n")
-	buf.WriteString("if ! restic -r \"$RESTIC_REPOSITORY\" cat config >/dev/null 2>&1; then\n")
+	buf.WriteString("REPO_EXISTS=false\n")
+	buf.WriteString("if restic -r \"$RESTIC_REPOSITORY\" cat config >/dev/null 2>&1; then\n")
+	buf.WriteString("  REPO_EXISTS=true\n")
+	buf.WriteString("fi\n")
+	buf.WriteString("if [ \"$REPO_EXISTS\" = \"false\" ]; then\n")
+	buf.WriteString("  if [ \"${RESTORE_ONLY:-false}\" = \"true\" ]; then\n")
+	buf.WriteString("    echo \"Restore-only mode and repository does not exist. Skipping backup.\"\n")
+	buf.WriteString("    exit 0\n")
+	buf.WriteString("  fi\n")
 	buf.WriteString("  echo \"Initializing new restic repository...\"\n")
 	buf.WriteString("  restic -r \"$RESTIC_REPOSITORY\" init\n")
+	buf.WriteString("elif [ \"${CHECK_EMPTY_SAFETY:-false}\" = \"true\" ]; then\n")
+	buf.WriteString("  IS_EMPTY=true\n")
+	buf.WriteString("  if [ -d /data ]; then\n")
+	buf.WriteString("    FILE_COUNT=$(find /data -mindepth 1 -maxdepth 1 ! -name 'lost+found' | wc -l)\n")
+	buf.WriteString("    if [ \"$FILE_COUNT\" -ne 0 ]; then\n")
+	buf.WriteString("      IS_EMPTY=false\n")
+	buf.WriteString("    fi\n")
+	buf.WriteString("  fi\n")
+	buf.WriteString("  if [ \"$IS_EMPTY\" = \"true\" ]; then\n")
+	buf.WriteString("    echo \"SAFETY_CHECK: REPO_EXISTS_AND_PVC_EMPTY\"\n")
+	buf.WriteString("    exit 10\n")
+	buf.WriteString("  else\n")
+	buf.WriteString("    echo \"SAFETY_CHECK: REPO_EXISTS_AND_PVC_NOT_EMPTY\"\n")
+	buf.WriteString("    exit 11\n")
+	buf.WriteString("  fi\n")
+	buf.WriteString("fi\n")
+	buf.WriteString("if [ \"${RESTORE_ONLY:-false}\" = \"true\" ]; then\n")
+	buf.WriteString("  echo \"Restore-only mode: skipping backup execution.\"\n")
+	buf.WriteString("  exit 0\n")
 	buf.WriteString("fi\n")
 	buf.WriteString(fmt.Sprintf("restic -r \"$RESTIC_REPOSITORY\" backup /data --host %q --tag %q --tag %q\n", o.config.ClusterName, pvc.Namespace, pvc.Name))
 	buf.WriteString(fmt.Sprintf("restic -r \"$RESTIC_REPOSITORY\" forget --keep-daily %d --keep-weekly %d --prune\n", settings.KeepDaily, settings.KeepWeekly))
@@ -381,4 +417,257 @@ func (o *Orchestrator) restoreVerificationScript() string {
 	buf.WriteString("fi\n")
 	buf.WriteString("diff -qr /snapshot /restore-target/data\n")
 	return buf.String()
+}
+
+func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, snapshotID, jobName string) error {
+	o.logger.Info("creating restic restore Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
+	if o.config.DryRun {
+		return nil
+	}
+
+	backoffLimit := int32(0)
+	ttlSeconds := int32(3600)
+	labelSnap := snapshotID
+	if len(labelSnap) > 63 {
+		labelSnap = labelSnap[:63]
+	}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      jobName,
+			Namespace: pvc.Namespace,
+			Labels: map[string]string{
+				sourcePVCLabel:      pvc.Name,
+				stageLabel:          "restore",
+				orchestratedByLabel: o.orchestratedByValue(),
+				snapshotNameLabel:   labelSnap,
+			},
+			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+		},
+		Spec: batchv1.JobSpec{
+			BackoffLimit:            &backoffLimit,
+			TTLSecondsAfterFinished: &ttlSeconds,
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						sourcePVCLabel: pvc.Name,
+					},
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers: []corev1.Container{
+						{
+							Name:            "restic",
+							Image:           o.config.ResticImage,
+							ImagePullPolicy: corev1.PullIfNotPresent,
+							Command:         []string{"/bin/sh", "-c"},
+							Args: []string{
+								o.restoreScript(snapshotID),
+							},
+							Env: []corev1.EnvVar{
+								{Name: "TARGET_NS", Value: pvc.Namespace},
+								{Name: "TARGET_PVC", Value: pvc.Name},
+								{Name: "RESTIC_REPOSITORY", Value: "/mnt/restic-nfs/repos/" + pvc.Namespace + "-" + pvc.Name},
+								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
+							},
+							VolumeMounts: []corev1.VolumeMount{
+								{Name: "target-data", MountPath: "/target"},
+								{Name: "nfs-data", MountPath: "/mnt/restic-nfs"},
+							},
+						},
+					},
+					Volumes: []corev1.Volume{
+						{
+							Name: "target-data",
+							VolumeSource: corev1.VolumeSource{
+								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+									ClaimName: pvc.Name,
+									ReadOnly:  false,
+								},
+							},
+						},
+						{
+							Name: "nfs-data",
+							VolumeSource: corev1.VolumeSource{
+								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: o.config.NfsPvcName},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	_, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create restore Job %s: %w", jobName, err)
+	}
+	return nil
+}
+
+func (o *Orchestrator) restoreScript(snapshotID string) string {
+	var buf bytes.Buffer
+	buf.WriteString("set -euo pipefail\n")
+	buf.WriteString("SNAPSHOT_ID=\"" + snapshotID + "\"\n")
+	buf.WriteString("if [ \"$SNAPSHOT_ID\" = \"latest\" ]; then\n")
+	buf.WriteString("  SNAPSHOT_ID=$(restic -r \"$RESTIC_REPOSITORY\" snapshots --latest 1 --json | grep -o '\"id\":\"[^\"]*' | head -n 1 | cut -d'\"' -f4)\n")
+	buf.WriteString("fi\n")
+	buf.WriteString("echo \"Resolving restore snapshot ID to: $SNAPSHOT_ID\"\n")
+	buf.WriteString("restic -r \"$RESTIC_REPOSITORY\" restore \"$SNAPSHOT_ID\" --target /target\n")
+	buf.WriteString("echo \"Tagging snapshot with restore timestamp...\"\n")
+	buf.WriteString("restic -r \"$RESTIC_REPOSITORY\" tag --add \"restored-at:$(date -Iseconds)\" \"$SNAPSHOT_ID\"\n")
+	buf.WriteString("echo \"RESTORE_SUCCESS_SNAPSHOT_ID: $SNAPSHOT_ID\"\n")
+	return buf.String()
+}
+
+func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state *PipelineState, hasTrigger bool) error {
+	if state.State != StateRestoreJobActive && state.State != StateRestoreJobCompleted {
+		snapshotID := "latest"
+		if hasTrigger {
+			snapshotID = pvc.Annotations[restoreTriggerAnnotation]
+		}
+		state.BackupJobName = o.resourceName("restore-job", pvc.Name)
+		state.SnapshotName = snapshotID // Store original snapshotID target
+		if err := o.runRestoreJob(ctx, pvc, snapshotID, state.BackupJobName); err != nil {
+			return err
+		}
+		state.State = StateRestoreJobActive
+	}
+
+	if state.State == StateRestoreJobActive {
+		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.BackupJobName)
+		if err != nil {
+			return err
+		}
+		state.BackupJobSucceeded = jobSucceeded
+		state.State = StateRestoreJobCompleted
+	}
+
+	if state.State == StateRestoreJobCompleted {
+		if !state.BackupJobSucceeded {
+			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.BackupJobName)
+			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName, "detail", failureDetail)
+
+			if err := o.stampRestoreResult(ctx, pvc, false, state.SnapshotName, ""); err != nil {
+				o.logger.Warn("failed to stamp restore failure annotations", "namespace", pvc.Namespace, "pvc", pvc.Name, "error", err)
+			}
+
+			background := metav1.DeletePropagationBackground
+			if err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Delete(context.Background(), state.BackupJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil {
+				o.logger.Warn("failed to clean up failed restore job", "namespace", pvc.Namespace, "job", state.BackupJobName, "error", err)
+			}
+			return fmt.Errorf("restore job %s failed for PVC %s: %s", state.BackupJobName, pvc.Name, failureDetail)
+		}
+
+		resolvedSnapshotID := o.parseRestoredSnapshotID(ctx, pvc.Namespace, state.BackupJobName)
+		if resolvedSnapshotID == "" {
+			resolvedSnapshotID = state.SnapshotName
+		}
+
+		if err := o.stampRestoreResult(ctx, pvc, true, state.SnapshotName, resolvedSnapshotID); err != nil {
+			return fmt.Errorf("failed to stamp restore success annotations: %w", err)
+		}
+
+		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName)
+		background := metav1.DeletePropagationBackground
+		if err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Delete(context.Background(), state.BackupJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil {
+			o.logger.Warn("failed to clean up completed restore job", "namespace", pvc.Namespace, "job", state.BackupJobName, "error", err)
+		}
+	}
+
+	return nil
+}
+
+func (o *Orchestrator) parseRestoredSnapshotID(ctx context.Context, namespace, jobName string) string {
+	podName, err := o.waitForJobPod(ctx, namespace, jobName)
+	if err != nil {
+		return ""
+	}
+
+	req := o.k8sClient.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{})
+	stream, err := req.Stream(ctx)
+	if err != nil {
+		return ""
+	}
+	defer stream.Close()
+
+	buf := new(bytes.Buffer)
+	_, _ = io.Copy(buf, stream)
+	scanner := bufio.NewScanner(buf)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "RESTORE_SUCCESS_SNAPSHOT_ID: ") {
+			return strings.TrimPrefix(line, "RESTORE_SUCCESS_SNAPSHOT_ID: ")
+		}
+	}
+	return ""
+}
+
+func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.PersistentVolumeClaim, succeeded bool, triggerVal, resolvedSnapshotID string) error {
+	if o.config.DryRun {
+		return nil
+	}
+
+	annotations := map[string]string{
+		lastRestoreTimestampAnnotation: time.Now().Format(time.RFC3339),
+	}
+
+	payloadAnnotations := map[string]any{
+		restoreTriggerAnnotation: nil,
+	}
+
+	if succeeded {
+		annotations[lastRestoreSnapshotAnnotation] = resolvedSnapshotID
+		annotations[lastBackupAtAnnotation] = time.Now().Format(time.RFC3339)
+		annotations[lastBackupStatusAnnotation] = "Succeeded"
+		annotations[lastBackupRunAnnotation] = "restored-from-" + resolvedSnapshotID
+		payloadAnnotations[lastRestoreTimestampAnnotation] = annotations[lastRestoreTimestampAnnotation]
+		payloadAnnotations[lastRestoreSnapshotAnnotation] = annotations[lastRestoreSnapshotAnnotation]
+		payloadAnnotations[lastBackupAtAnnotation] = annotations[lastBackupAtAnnotation]
+		payloadAnnotations[lastBackupStatusAnnotation] = annotations[lastBackupStatusAnnotation]
+		payloadAnnotations[lastBackupRunAnnotation] = annotations[lastBackupRunAnnotation]
+	} else {
+		annotations[lastRestoreSnapshotAnnotation] = "failed-to-restore-" + triggerVal
+		payloadAnnotations[lastRestoreTimestampAnnotation] = annotations[lastRestoreTimestampAnnotation]
+		payloadAnnotations[lastRestoreSnapshotAnnotation] = annotations[lastRestoreSnapshotAnnotation]
+	}
+
+	payload := map[string]any{
+		"metadata": map[string]any{
+			"annotations": payloadAnnotations,
+		},
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal PVC patch: %w", err)
+	}
+
+	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, body, metav1.PatchOptions{})
+	if err != nil {
+		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
+	}
+	return nil
+}
+
+func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName string) int32 {
+	pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "job-name=" + jobName,
+	})
+	if err != nil || len(pods.Items) == 0 {
+		return -1
+	}
+	sort.Slice(pods.Items, func(i, j int) bool {
+		return pods.Items[i].CreationTimestamp.Time.After(pods.Items[j].CreationTimestamp.Time)
+	})
+	pod := pods.Items[0]
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == "restic" && status.State.Terminated != nil {
+			return status.State.Terminated.ExitCode
+		}
+	}
+	return -1
 }

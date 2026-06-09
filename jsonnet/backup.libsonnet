@@ -69,6 +69,9 @@ local defaults = {
 
   // The cluster/host identifier tagged on restic snapshots to distinguish backup origins.
   clusterName: 'kubernetes',
+
+  // Skip regular backups and only process restore triggers or auto-restores.
+  restoreOnly: false,
 };
 
 {
@@ -173,7 +176,9 @@ local defaults = {
                     '--restic-image=' + c.resticImage,
                     '--cluster-name=' + c.clusterName,
                     '--max-concurrent-jobs=' + std.toString(c.maxConcurrentJobs),
-                  ],
+                  ] + (
+                    if c.restoreOnly then ['--restore-only'] else []
+                  ),
                 },
               ],
             },
