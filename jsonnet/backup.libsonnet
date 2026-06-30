@@ -11,6 +11,24 @@ local kube = {
   },
 };
 
+local whitespace = ' \t\r\n';
+local trimString(value) =
+  if std.type(value) != 'string' then
+    error 'expected string value, got ' + std.type(value)
+  else
+    std.stripChars(value, whitespace);
+
+local requiredString(name, value) =
+  local trimmed = trimString(value);
+  if trimmed == '' then
+    error 'backupOrchestrator config "' + name + '" must not be empty'
+  else
+    trimmed;
+
+local optionalFlag(name, value) =
+  local trimmed = trimString(value);
+  if trimmed == '' then [] else ['--' + name + '=' + trimmed];
+
 
 // Default configuration settings for the backup orchestrator deployment.
 // Callers can override these fields by passing a custom config object to backupOrchestrator().
@@ -78,10 +96,18 @@ local defaults = {
   defaults: defaults,
   backupOrchestrator(config={}): {
     local c = defaults + config,
+    local controllerNamespace = requiredString('namespace', c.namespace),
+    local nfsPvcName = requiredString('nfsPvcName', c.nfsPvcName),
+    local snapshotClass = requiredString('snapshotClass', c.snapshotClass),
+    local resticSecretName = requiredString('resticSecretName', c.resticSecretName),
+    local resticSecretKey = requiredString('resticSecretKey', c.resticSecretKey),
+    local orchestratorImage = requiredString('image', c.image),
+    local resticImage = requiredString('resticImage', c.resticImage),
+    local clusterName = requiredString('clusterName', c.clusterName),
 
     local name = 'backup-orchestrator',
 
-    serviceAccount: kube.ServiceAccount(name, c.namespace),
+    serviceAccount: kube.ServiceAccount(name, controllerNamespace),
 
     clusterRole: kube.ClusterRole(name + '-role', [
       {
@@ -119,10 +145,10 @@ local defaults = {
     clusterRoleBinding: kube.ClusterRoleBinding(
       name + '-binding',
       { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: name + '-role' },
-      [{ kind: 'ServiceAccount', name: name, namespace: c.namespace }]
+      [{ kind: 'ServiceAccount', name: name, namespace: controllerNamespace }]
     ),
 
-    cronJob: kube.CronJob(name, c.namespace, {
+    cronJob: kube.CronJob(name, controllerNamespace, {
       schedule: c.schedule,
       concurrencyPolicy: 'Forbid',
       successfulJobsHistoryLimit: 1,
@@ -140,13 +166,13 @@ local defaults = {
               containers: [
                 {
                   name: name,
-                  image: c.image,
+                  image: orchestratorImage,
                   env: [
                     {
                       name: 'JOB_NAME',
                       valueFrom: {
                         fieldRef: {
-                          fieldPath: 'metadata.labels[\'job-name\']',
+                          fieldPath: "metadata.labels['job-name']",
                         },
                       },
                     },
@@ -166,19 +192,19 @@ local defaults = {
                       },
                     ] else []
                   ) + c.extraEnv,
-                  args: [
-                    '--namespace=' + c.targetNamespace,
-                    '--restic-secret-namespace=' + c.namespace,
-                    '--nfs-pvc-name=' + c.nfsPvcName,
-                    '--default-snapshot-class=' + c.snapshotClass,
-                    '--restic-secret-name=' + c.resticSecretName,
-                    '--restic-secret-key=' + c.resticSecretKey,
-                    '--restic-image=' + c.resticImage,
-                    '--cluster-name=' + c.clusterName,
-                    '--max-concurrent-jobs=' + std.toString(c.maxConcurrentJobs),
-                  ] + (
-                    if c.restoreOnly then ['--restore-only'] else []
-                  ),
+                  args:
+                    [
+                      '--restic-secret-namespace=' + controllerNamespace,
+                      '--nfs-pvc-name=' + nfsPvcName,
+                      '--default-snapshot-class=' + snapshotClass,
+                      '--restic-secret-name=' + resticSecretName,
+                      '--restic-secret-key=' + resticSecretKey,
+                      '--restic-image=' + resticImage,
+                      '--cluster-name=' + clusterName,
+                      '--max-concurrent-jobs=' + std.toString(c.maxConcurrentJobs),
+                    ] + optionalFlag('namespace', c.targetNamespace) + (
+                      if c.restoreOnly then ['--restore-only'] else []
+                    ),
                 },
               ],
             },
