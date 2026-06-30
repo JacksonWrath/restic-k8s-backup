@@ -6,6 +6,11 @@ on:
       - master
     tags:
       - 'v*'
+    paths:
+      - 'Dockerfile'
+      - 'go.mod'
+      - 'go.sum'
+      - 'cmd/**/*.go'
   workflow_dispatch:
 
 env:
