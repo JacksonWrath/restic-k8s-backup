@@ -29,6 +29,8 @@ const (
 	restoreTriggerAnnotation       = "backup.restic.io/restore-trigger"
 	lastRestoreTimestampAnnotation = "backup.restic.io/last-restore-timestamp"
 	lastRestoreSnapshotAnnotation  = "backup.restic.io/last-restore-snapshot"
+	nfsPVNameLabel             = "backup.restic.io/nfs-pv-name"
+	nfsPVCNameLabel            = "backup.restic.io/nfs-pvc-name"
 )
 
 var volumeSnapshotGVR = schema.GroupVersionResource{
@@ -40,7 +42,10 @@ var volumeSnapshotGVR = schema.GroupVersionResource{
 type BackupConfig struct {
 	Namespace                      string
 	ResticSecretNamespace          string
-	NfsPvcName                     string
+	NfsServer                      string
+	NfsPath                        string
+	NfsSubpath                     string
+	NfsCsiDriver                   string
 	DefaultSnapshotClass           string
 	ResticSecretName               string
 	ResticSecretKey                string
@@ -77,6 +82,8 @@ type PipelineState struct {
 	State                      BackupState
 	SnapshotName               string
 	ClonePvcName               string
+	NfsPvName                  string
+	NfsPvcName                 string
 	BackupJobName              string
 	BackupJobSucceeded         bool
 	VerificationRestorePvcName string

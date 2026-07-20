@@ -447,7 +447,6 @@ kubectl apply -f "${script_dir}/local-nfs-simulation.yaml"
 kubectl apply -f "${script_dir}/restic-secret.yaml"
 kubectl apply -f "${script_dir}/mock-app.yaml"
 
-kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s pvc/global-nfs-pvc
 kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s pvc/mock-app-pvc
 kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app
 

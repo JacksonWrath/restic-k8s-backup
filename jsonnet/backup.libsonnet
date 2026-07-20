@@ -42,10 +42,17 @@ local defaults = {
   // Leave empty to scan every namespace the ServiceAccount can access.
   targetNamespace: '',
 
-  // The name of the PersistentVolumeClaim that exposes the shared NFS storage
-  // where restic repository directories are stored. Both the backup and verification
-  // runner Jobs mount this PVC to write and read backup data.
-  nfsPvcName: 'global-nfs-pvc',
+  // Hostname or IP address of the external NFS server storing restic repository directories.
+  nfsServer: '',
+
+  // Export path on the external NFS server.
+  nfsPath: '',
+
+  // Optional subpath within the NFS export path.
+  nfsSubpath: '',
+
+  // CSI driver name for static NFS PersistentVolumes.
+  nfsCsiDriver: 'nfs.csi.k8s.io',
 
   // The default VolumeSnapshotClass used to provision VolumeSnapshots of the source
   // PVCs. This can be overridden per PVC using the "backup.restic.io/snapshot-class" annotation.
@@ -97,7 +104,9 @@ local defaults = {
   backupOrchestrator(config={}): {
     local c = defaults + config,
     local controllerNamespace = requiredString('namespace', c.namespace),
-    local nfsPvcName = requiredString('nfsPvcName', c.nfsPvcName),
+    local nfsServer = requiredString('nfsServer', c.nfsServer),
+    local nfsPath = requiredString('nfsPath', c.nfsPath),
+    local nfsCsiDriver = requiredString('nfsCsiDriver', c.nfsCsiDriver),
     local snapshotClass = requiredString('snapshotClass', c.snapshotClass),
     local resticSecretName = requiredString('resticSecretName', c.resticSecretName),
     local resticSecretKey = requiredString('resticSecretKey', c.resticSecretKey),
@@ -114,6 +123,11 @@ local defaults = {
         apiGroups: [''],
         resources: ['persistentvolumeclaims'],
         verbs: ['get', 'list', 'create', 'patch', 'update', 'delete'],
+      },
+      {
+        apiGroups: [''],
+        resources: ['persistentvolumes'],
+        verbs: ['get', 'list', 'create', 'delete'],
       },
       {
         apiGroups: [''],
@@ -195,14 +209,16 @@ local defaults = {
                   args:
                     [
                       '--restic-secret-namespace=' + controllerNamespace,
-                      '--nfs-pvc-name=' + nfsPvcName,
+                      '--nfs-server=' + nfsServer,
+                      '--nfs-path=' + nfsPath,
+                      '--nfs-csi-driver=' + nfsCsiDriver,
                       '--default-snapshot-class=' + snapshotClass,
                       '--restic-secret-name=' + resticSecretName,
                       '--restic-secret-key=' + resticSecretKey,
                       '--restic-image=' + resticImage,
                       '--cluster-name=' + clusterName,
                       '--max-concurrent-jobs=' + std.toString(c.maxConcurrentJobs),
-                    ] + optionalFlag('namespace', c.targetNamespace) + (
+                    ] + optionalFlag('nfs-subpath', c.nfsSubpath) + optionalFlag('namespace', c.targetNamespace) + (
                       if c.restoreOnly then ['--restore-only'] else []
                     ),
                 },

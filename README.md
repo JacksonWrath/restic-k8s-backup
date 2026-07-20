@@ -60,24 +60,16 @@ parameters:
   pgAssociatedPoolName: replicapool
 ```
 
-#### B. External NFS Share & Kubernetes PVC
-Configure an external NFS server (or other shared network filesystem) to store the Restic repositories. You must define a PersistentVolumeClaim (default name: `global-nfs-pvc`) that points to this NFS share.
+#### B. External NFS Share & NFS CSI Driver
+The cluster **must have the NFS CSI driver (`nfs.csi.k8s.io`) installed**. Configure an external NFS server (or other shared network filesystem) to store the restic repositories.
 
-Example NFS PVC:
-```yaml
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: global-nfs-pvc
-  namespace: backup-system
-spec:
-  accessModes:
-    - ReadWriteMany
-  storageClassName: nfs-client # Or your specific NFS storage class
-  resources:
-    requests:
-      storage: 500Gi
-```
+You provide the NFS server hostname/IP (`nfsServer`) and export path (`nfsPath`). The backup orchestrator will dynamically construct temporary static CSI-backed `PersistentVolume`s and `PersistentVolumeClaim`s in target namespaces during execution and clean them up when the run finishes.
+
+Configured parameters:
+- `nfsServer`: Hostname or IP of the external NFS server (e.g., `10.0.0.50` or `nfs-server.internal`).
+- `nfsPath`: Export path on the NFS server (e.g., `/exports/restic-repos`).
+- `nfsSubpath` (optional): Optional subpath appended to the export path.
+- `nfsCsiDriver`: CSI driver name (defaults to `nfs.csi.k8s.io`).
 
 #### C. Restic Encryption Secret
 Restic requires an encryption password to access repositories. Create an Opaque Secret in the orchestrator's namespace (default namespace: `backup-system`) containing the password:
@@ -133,7 +125,10 @@ When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you 
 | `clusterName` | `'kubernetes'` | A name used to tag Restic snapshots, helping differentiate backups if multiple clusters backup to the same NFS share. |
 | `namespace` | `'backup-system'` | The Kubernetes namespace where the orchestrator controller (CronJob, Secret reference) is deployed. |
 | `snapshotClass` | `'rook-ceph-block'` | Default VolumeSnapshotClass used if the target PVC doesn't specify one. |
-| `nfsPvcName` | `'global-nfs-pvc'` | The name of the cluster-wide PVC that mounts the target NFS export. |
+| `nfsServer` | `""` (Required) | Hostname or IP of the external NFS server storing restic repositories. |
+| `nfsPath` | `""` (Required) | Export path on the external NFS server. |
+| `nfsSubpath` | `""` | Optional subpath appended to the NFS export path. |
+| `nfsCsiDriver` | `'nfs.csi.k8s.io'` | CSI driver name used for static NFS PersistentVolumes. |
 | `resticSecretName` | `'restic-repository-password'` | Secret name housing the Restic repository encryption password. |
 
 ---

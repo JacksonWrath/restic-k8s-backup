@@ -26,7 +26,7 @@ spec:
             claimName: mock-app-restore-pvc
         - name: nfs-volume
           persistentVolumeClaim:
-            claimName: global-nfs-pvc
+            claimName: backup-nfs-pvc
       containers:
         - name: restic-restore
           image: restic/restic:latest

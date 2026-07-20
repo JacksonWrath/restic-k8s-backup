@@ -30,7 +30,10 @@ The orchestrator is written in Go and utilizes the official `client-go` SDK. It 
 The orchestrator accepts command-line parameters to customize the execution context:
 - `--namespace`: Target namespace to query for PVCs. Leave empty to scan all namespaces the orchestrator can access.
 - `--restic-secret-namespace`: Namespace containing the shared restic password `Secret`. When deployed through Jsonnet, this is set to the controller namespace.
-- `--nfs-pvc-name`: Name of the shared NFS PVC for restic repository storage (defaults to `global-nfs-pvc`).
+- `--nfs-server`: Hostname or IP address of the external NFS server.
+- `--nfs-path`: Export path on the external NFS server.
+- `--nfs-subpath`: Optional subpath within the NFS export path.
+- `--nfs-csi-driver`: Name of the NFS CSI driver installed on the cluster (defaults to `nfs.csi.k8s.io`).
 - `--default-snapshot-class`: Default VolumeSnapshotClass to use for provisioning snapshots (defaults to `rook-ceph-block`).
 - `--restic-secret-name` and `--restic-secret-key`: Secret name and key containing the repository password.
 - `--restic-image`: Docker image used for the restic runner jobs.

@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -170,5 +172,146 @@ func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourceP
 	if err != nil {
 		return fmt.Errorf("create verification restore PVC %s: %w", restorePVCName, err)
 	}
+	return nil
+}
+
+func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, targetNamespaces []string) (map[string]string, error) {
+	nfsPvcMap := make(map[string]string)
+	if o.config.DryRun {
+		for _, ns := range targetNamespaces {
+			nfsPvcMap[ns] = "backup-nfs-pvc"
+		}
+		return nfsPvcMap, nil
+	}
+
+	sharePath := o.config.NfsPath
+	if o.config.NfsSubpath != "" {
+		sharePath = strings.TrimSuffix(sharePath, "/") + "/" + strings.TrimPrefix(o.config.NfsSubpath, "/")
+	}
+
+	for _, ns := range targetNamespaces {
+		pvName := "backup-nfs-pv-" + ns
+		pvcName := "backup-nfs-pvc"
+
+		o.logger.Info("ensuring static NFS PV and PVC", "namespace", ns, "pv", pvName, "pvc", pvcName, "server", o.config.NfsServer, "share", sharePath)
+
+		var pvSource corev1.PersistentVolumeSource
+		if strings.EqualFold(o.config.NfsCsiDriver, "hostPath") || strings.EqualFold(o.config.NfsCsiDriver, "hostpath") {
+			dirOrCreate := corev1.HostPathDirectoryOrCreate
+			pvSource = corev1.PersistentVolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{
+					Path: sharePath,
+					Type: &dirOrCreate,
+				},
+			}
+		} else {
+			pvSource = corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{
+					Driver:       o.config.NfsCsiDriver,
+					VolumeHandle: pvName,
+					VolumeAttributes: map[string]string{
+						"server": o.config.NfsServer,
+						"share":  sharePath,
+					},
+				},
+			}
+		}
+
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: pvName,
+				Labels: map[string]string{
+					orchestratedByLabel: "restic-backup-orchestrator",
+					stageLabel:          "nfs",
+				},
+			},
+			Spec: corev1.PersistentVolumeSpec{
+				Capacity: corev1.ResourceList{
+					corev1.ResourceStorage: apiresource.MustParse("100Ti"),
+				},
+				AccessModes: []corev1.PersistentVolumeAccessMode{
+					corev1.ReadWriteMany,
+				},
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+				StorageClassName:              "manual",
+				ClaimRef: &corev1.ObjectReference{
+					Namespace: ns,
+					Name:      pvcName,
+				},
+				PersistentVolumeSource: pvSource,
+			},
+		}
+
+		_, err := o.k8sClient.CoreV1().PersistentVolumes().Create(ctx, pv, metav1.CreateOptions{})
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("create static NFS PV %s: %w", pvName, err)
+		}
+
+		storageClass := "manual"
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      pvcName,
+				Namespace: ns,
+				Labels: map[string]string{
+					orchestratedByLabel: "restic-backup-orchestrator",
+					stageLabel:          "nfs",
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{
+					corev1.ReadWriteMany,
+				},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceStorage: apiresource.MustParse("100Ti"),
+					},
+				},
+				StorageClassName: &storageClass,
+				VolumeName:       pvName,
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Phase: corev1.ClaimBound,
+			},
+		}
+
+		_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("create static NFS PVC %s in namespace %s: %w", pvcName, ns, err)
+		}
+
+		if err := o.waitForPVCBound(ctx, ns, pvcName); err != nil {
+			return nil, fmt.Errorf("wait for NFS PVC %s in namespace %s to bind: %w", pvcName, ns, err)
+		}
+
+		nfsPvcMap[ns] = pvcName
+	}
+
+	return nfsPvcMap, nil
+}
+
+func (o *Orchestrator) cleanupAllNFSVolumes(ctx context.Context, targetNamespaces []string) error {
+	o.logger.Info("cleaning up static NFS PVs and PVCs across target namespaces", "namespaces", targetNamespaces)
+	if o.config.DryRun {
+		return nil
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	for _, ns := range targetNamespaces {
+		pvName := "backup-nfs-pv-" + ns
+		pvcName := "backup-nfs-pvc"
+
+		o.logger.Info("deleting target namespace NFS PVC", "namespace", ns, "pvc", pvcName)
+		if err := o.k8sClient.CoreV1().PersistentVolumeClaims(ns).Delete(cleanupCtx, pvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			o.logger.Warn("failed to delete target NFS PVC", "namespace", ns, "pvc", pvcName, "error", err)
+		}
+
+		o.logger.Info("deleting static cluster-scoped NFS PV", "pv", pvName)
+		if err := o.k8sClient.CoreV1().PersistentVolumes().Delete(cleanupCtx, pvName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			o.logger.Warn("failed to delete static NFS PV", "pv", pvName, "error", err)
+		}
+	}
+
 	return nil
 }

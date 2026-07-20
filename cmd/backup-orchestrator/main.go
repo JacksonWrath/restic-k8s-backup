@@ -61,7 +61,10 @@ func parseFlags() BackupConfig {
 
 	flag.StringVar(&cfg.Namespace, "namespace", "", "Namespace containing PVCs to back up. Leave empty to scan all namespaces.")
 	flag.StringVar(&cfg.ResticSecretNamespace, "restic-secret-namespace", "", "Namespace containing the shared restic password Secret. Defaults to the controller namespace when available.")
-	flag.StringVar(&cfg.NfsPvcName, "nfs-pvc-name", "global-nfs-pvc", "PVC name that exposes the shared NFS restic storage.")
+	flag.StringVar(&cfg.NfsServer, "nfs-server", "", "External NFS server hostname or IP address.")
+	flag.StringVar(&cfg.NfsPath, "nfs-path", "", "Export path on the external NFS server.")
+	flag.StringVar(&cfg.NfsSubpath, "nfs-subpath", "", "Optional subpath within the NFS export path.")
+	flag.StringVar(&cfg.NfsCsiDriver, "nfs-csi-driver", "nfs.csi.k8s.io", "CSI driver name for static NFS PersistentVolumes.")
 	flag.StringVar(&cfg.DefaultSnapshotClass, "default-snapshot-class", "rook-ceph-block", "Default VolumeSnapshotClass to use when PVC annotations do not override it.")
 	flag.StringVar(&cfg.ResticSecretName, "restic-secret-name", "restic-repository-password", "Precreated Secret in the orchestrator namespace containing the shared restic password.")
 	flag.StringVar(&cfg.ResticSecretKey, "restic-secret-key", "password", "Key inside the precreated restic Secret that stores the password.")
@@ -74,6 +77,11 @@ func parseFlags() BackupConfig {
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flag.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
 	flag.Parse()
+
+	cfg.NfsServer = strings.TrimSpace(cfg.NfsServer)
+	cfg.NfsPath = strings.TrimSpace(cfg.NfsPath)
+	cfg.NfsSubpath = strings.TrimSpace(cfg.NfsSubpath)
+	cfg.NfsCsiDriver = strings.TrimSpace(cfg.NfsCsiDriver)
 
 	cfg.Namespace = strings.TrimSpace(cfg.Namespace)
 	cfg.ResticSecretNamespace = strings.TrimSpace(cfg.ResticSecretNamespace)

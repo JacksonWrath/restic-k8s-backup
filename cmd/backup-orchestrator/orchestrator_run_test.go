@@ -146,3 +146,52 @@ func TestResticScriptSafetyCheck(t *testing.T) {
 		t.Errorf("expected script to contain empty/non-empty exit codes, got:\n%s", script)
 	}
 }
+
+func TestEnsureAndCleanupNFSVolumes(t *testing.T) {
+	t.Parallel()
+
+	client := fake.NewSimpleClientset()
+	o := &Orchestrator{
+		k8sClient: client,
+		config: BackupConfig{
+			NfsServer:    "nfs-server.internal",
+			NfsPath:      "/exports/restic",
+			NfsSubpath:   "app-subpath",
+			NfsCsiDriver: "nfs.csi.k8s.io",
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	targetNS := []string{"target-ns-1", "target-ns-2"}
+	nfsMap, err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS)
+	if err != nil {
+		t.Fatalf("ensureNFSVolumesForNamespaces returned error: %v", err)
+	}
+
+	if len(nfsMap) != 2 || nfsMap["target-ns-1"] != "backup-nfs-pvc" || nfsMap["target-ns-2"] != "backup-nfs-pvc" {
+		t.Fatalf("unexpected nfs map output: %v", nfsMap)
+	}
+
+	pvList, err := client.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(pvList.Items) != 2 {
+		t.Fatalf("expected 2 PVs created, got %d (err: %v)", len(pvList.Items), err)
+	}
+
+	for _, pv := range pvList.Items {
+		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != "nfs.csi.k8s.io" {
+			t.Errorf("expected CSI driver nfs.csi.k8s.io on PV %s", pv.Name)
+		}
+		if pv.Spec.CSI.VolumeAttributes["server"] != "nfs-server.internal" || pv.Spec.CSI.VolumeAttributes["share"] != "/exports/restic/app-subpath" {
+			t.Errorf("unexpected volume attributes on PV %s: %v", pv.Name, pv.Spec.CSI.VolumeAttributes)
+		}
+	}
+
+	if err := o.cleanupAllNFSVolumes(context.Background(), targetNS); err != nil {
+		t.Fatalf("cleanupAllNFSVolumes returned error: %v", err)
+	}
+
+	pvListAfter, err := client.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(pvListAfter.Items) != 0 {
+		t.Fatalf("expected 0 PVs remaining after cleanup, got %d", len(pvListAfter.Items))
+	}
+}

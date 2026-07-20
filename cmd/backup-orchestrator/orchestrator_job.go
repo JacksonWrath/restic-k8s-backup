@@ -89,7 +89,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 						{
 							Name: "nfs-data",
 							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: o.config.NfsPvcName},
+								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup-nfs-pvc"},
 							},
 						},
 					},
@@ -179,7 +179,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 						{
 							Name: "nfs-data",
 							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: o.config.NfsPvcName},
+								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup-nfs-pvc"},
 							},
 						},
 					},
@@ -489,7 +489,7 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 						{
 							Name: "nfs-data",
 							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: o.config.NfsPvcName},
+								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup-nfs-pvc"},
 							},
 						},
 					},
