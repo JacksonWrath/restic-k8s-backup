@@ -1,0 +1,10 @@
+.git
+.github
+.cache
+.tmp
+bin
+backup-orchestrator
+docs
+jsonnet
+Makefile
+README.md

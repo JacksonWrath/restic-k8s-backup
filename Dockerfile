@@ -1,4 +1,10 @@
-FROM golang:1.24 AS builder
+# Build on the runner's native platform and cross-compile the final binary. This
+# avoids emulating the Go compiler when building the arm64 image on an amd64 CI
+# runner.
+FROM --platform=$BUILDPLATFORM golang:1.24 AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 
@@ -7,7 +13,7 @@ RUN go mod download
 
 COPY cmd ./cmd
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/backup-orchestrator ./cmd/backup-orchestrator
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/backup-orchestrator ./cmd/backup-orchestrator
 
 FROM alpine:3.22
 
