@@ -11,6 +11,8 @@ import (
 
 const (
 	backupEnabledLabel         = "backup.restic.io/enabled"
+	managedByLabel             = "backup.restic.io/managed-by"
+	managedByValue             = "restic-backup-orchestrator"
 	orchestratedByLabel        = "backup.restic.io/orchestrated-by"
 	sourcePVCLabel             = "backup.restic.io/source-pvc"
 	stageLabel                 = "backup.restic.io/stage"
@@ -60,6 +62,7 @@ type BackupConfig struct {
 	DryRun                         bool
 	CurrentJobName                 string
 	RestoreOnly                    bool
+	CleanupManagedResources        bool
 }
 
 type BackupState string

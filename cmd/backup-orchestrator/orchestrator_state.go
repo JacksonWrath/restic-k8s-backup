@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"sort"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (*PipelineState, error) {
@@ -23,11 +25,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	if err != nil {
 		return nil, fmt.Errorf("list restore Jobs: %w", err)
 	}
-	if len(restoreJobs.Items) > 0 {
-		sort.Slice(restoreJobs.Items, func(i, j int) bool {
-			return restoreJobs.Items[i].CreationTimestamp.Time.After(restoreJobs.Items[j].CreationTimestamp.Time)
+	var activeRestoreJobs []batchv1.Job
+	for _, job := range restoreJobs.Items {
+		if job.DeletionTimestamp == nil {
+			activeRestoreJobs = append(activeRestoreJobs, job)
+		}
+	}
+	if len(activeRestoreJobs) > 0 {
+		sort.Slice(activeRestoreJobs, func(i, j int) bool {
+			return activeRestoreJobs[i].CreationTimestamp.Time.After(activeRestoreJobs[j].CreationTimestamp.Time)
 		})
-		job := restoreJobs.Items[0]
+		job := activeRestoreJobs[0]
 		completed, succeeded := jobCompletion(job.Status)
 		state := StateRestoreJobActive
 		if completed {
@@ -47,11 +55,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	if err != nil {
 		return nil, fmt.Errorf("list Jobs: %w", err)
 	}
-	if len(verifyJobs.Items) > 0 {
-		sort.Slice(verifyJobs.Items, func(i, j int) bool {
-			return verifyJobs.Items[i].CreationTimestamp.Time.After(verifyJobs.Items[j].CreationTimestamp.Time)
+	var activeVerifyJobs []batchv1.Job
+	for _, job := range verifyJobs.Items {
+		if job.DeletionTimestamp == nil {
+			activeVerifyJobs = append(activeVerifyJobs, job)
+		}
+	}
+	if len(activeVerifyJobs) > 0 {
+		sort.Slice(activeVerifyJobs, func(i, j int) bool {
+			return activeVerifyJobs[i].CreationTimestamp.Time.After(activeVerifyJobs[j].CreationTimestamp.Time)
 		})
-		job := verifyJobs.Items[0]
+		job := activeVerifyJobs[0]
 		completed, succeeded := jobCompletion(job.Status)
 		state := StateVerificationJobActive
 		if completed {
@@ -73,11 +87,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	if err != nil {
 		return nil, fmt.Errorf("list verification restore PVCs: %w", err)
 	}
-	if len(restorePVCs.Items) > 0 {
-		sort.Slice(restorePVCs.Items, func(i, j int) bool {
-			return restorePVCs.Items[i].CreationTimestamp.Time.After(restorePVCs.Items[j].CreationTimestamp.Time)
+	var activeRestorePVCs []corev1.PersistentVolumeClaim
+	for _, p := range restorePVCs.Items {
+		if p.DeletionTimestamp == nil {
+			activeRestorePVCs = append(activeRestorePVCs, p)
+		}
+	}
+	if len(activeRestorePVCs) > 0 {
+		sort.Slice(activeRestorePVCs, func(i, j int) bool {
+			return activeRestorePVCs[i].CreationTimestamp.Time.After(activeRestorePVCs[j].CreationTimestamp.Time)
 		})
-		restorePVC := restorePVCs.Items[0]
+		restorePVC := activeRestorePVCs[0]
 		return &PipelineState{
 			State:                      StateVerificationRestoreOnly,
 			SnapshotName:               restorePVC.Labels[snapshotNameLabel],
@@ -92,11 +112,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	if err != nil {
 		return nil, fmt.Errorf("list backup Jobs: %w", err)
 	}
-	if len(jobs.Items) > 0 {
-		sort.Slice(jobs.Items, func(i, j int) bool {
-			return jobs.Items[i].CreationTimestamp.Time.After(jobs.Items[j].CreationTimestamp.Time)
+	var activeJobs []batchv1.Job
+	for _, job := range jobs.Items {
+		if job.DeletionTimestamp == nil {
+			activeJobs = append(activeJobs, job)
+		}
+	}
+	if len(activeJobs) > 0 {
+		sort.Slice(activeJobs, func(i, j int) bool {
+			return activeJobs[i].CreationTimestamp.Time.After(activeJobs[j].CreationTimestamp.Time)
 		})
-		job := jobs.Items[0]
+		job := activeJobs[0]
 		completed, succeeded := jobCompletion(job.Status)
 		state := StateBackupJobActive
 		if completed {
@@ -117,11 +143,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	if err != nil {
 		return nil, fmt.Errorf("list clone PVCs: %w", err)
 	}
-	if len(clones.Items) > 0 {
-		sort.Slice(clones.Items, func(i, j int) bool {
-			return clones.Items[i].CreationTimestamp.Time.After(clones.Items[j].CreationTimestamp.Time)
+	var activeClones []corev1.PersistentVolumeClaim
+	for _, clone := range clones.Items {
+		if clone.DeletionTimestamp == nil {
+			activeClones = append(activeClones, clone)
+		}
+	}
+	if len(activeClones) > 0 {
+		sort.Slice(activeClones, func(i, j int) bool {
+			return activeClones[i].CreationTimestamp.Time.After(activeClones[j].CreationTimestamp.Time)
 		})
-		clone := clones.Items[0]
+		clone := activeClones[0]
 		return &PipelineState{
 			State:        StateCloneOnly,
 			SnapshotName: clone.Labels[snapshotNameLabel],
@@ -135,11 +167,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	if err != nil {
 		return nil, fmt.Errorf("list VolumeSnapshots: %w", err)
 	}
-	if len(snapshots.Items) > 0 {
-		sort.Slice(snapshots.Items, func(i, j int) bool {
-			return snapshots.Items[i].GetCreationTimestamp().Time.After(snapshots.Items[j].GetCreationTimestamp().Time)
+	var activeSnapshots []unstructured.Unstructured
+	for _, snap := range snapshots.Items {
+		if snap.GetDeletionTimestamp() == nil {
+			activeSnapshots = append(activeSnapshots, snap)
+		}
+	}
+	if len(activeSnapshots) > 0 {
+		sort.Slice(activeSnapshots, func(i, j int) bool {
+			return activeSnapshots[i].GetCreationTimestamp().Time.After(activeSnapshots[j].GetCreationTimestamp().Time)
 		})
-		snap := snapshots.Items[0]
+		snap := activeSnapshots[0]
 		return &PipelineState{
 			State:        StateSnapshotOnly,
 			SnapshotName: snap.GetName(),

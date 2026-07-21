@@ -13,6 +13,10 @@ import (
 )
 
 func (o *Orchestrator) Run(ctx context.Context) error {
+	if o.config.CleanupManagedResources {
+		return o.cleanupAllManagedResources(ctx)
+	}
+
 	if !o.config.DryRun && (o.config.NfsServer == "" || o.config.NfsPath == "") {
 		return errors.New("--nfs-server and --nfs-path are required configuration options")
 	}
@@ -53,11 +57,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	if _, err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
 		return fmt.Errorf("ensure static NFS storage: %w", err)
 	}
-	defer func() {
-		if err := o.cleanupAllNFSVolumes(context.Background(), targetNamespaces); err != nil {
-			o.logger.Warn("failed to clean up static NFS volumes", "error", err)
-		}
-	}()
 
 	type workItem struct {
 		pvc   corev1.PersistentVolumeClaim

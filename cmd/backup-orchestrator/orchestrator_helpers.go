@@ -89,6 +89,7 @@ func (o *Orchestrator) labelsFor(sourcePVC, stage, snapshotName, cloneName strin
 	labels := map[string]string{
 		sourcePVCLabel:      sourcePVC,
 		stageLabel:          stage,
+		managedByLabel:      managedByValue,
 		orchestratedByLabel: o.orchestratedByValue(),
 	}
 	if snapshotName != "" {

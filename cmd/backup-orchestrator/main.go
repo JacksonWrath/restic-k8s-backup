@@ -76,6 +76,7 @@ func parseFlags() BackupConfig {
 	flag.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error.")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flag.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
+	flag.BoolVar(&cfg.CleanupManagedResources, "cleanup-managed-resources", false, "Clean up all resources managed/created by the orchestrator and exit.")
 	flag.Parse()
 
 	cfg.NfsServer = strings.TrimSpace(cfg.NfsServer)

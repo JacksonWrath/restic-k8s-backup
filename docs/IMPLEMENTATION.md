@@ -41,6 +41,7 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
 - `--max-concurrent-jobs`: Concurrency limit for parallel backup executions.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
+- `--cleanup-managed-resources`: Instructs the orchestrator to find and delete all Kubernetes resources created/managed by it (labeled with `backup.restic.io/managed-by: restic-backup-orchestrator`) and exit.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
 ### Environment Variables

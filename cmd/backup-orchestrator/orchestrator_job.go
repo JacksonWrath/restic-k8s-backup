@@ -40,9 +40,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 			TTLSecondsAfterFinished: &ttlSeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						sourcePVCLabel: pvc.Name,
-					},
+					Labels: o.labelsFor(pvc.Name, "backup", snapshotName, cloneName),
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
@@ -132,9 +130,11 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 			TTLSecondsAfterFinished: &ttlSeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						sourcePVCLabel: pvc.Name,
-					},
+					Labels: func() map[string]string {
+						labels := o.labelsFor(pvc.Name, "verify", snapshotName, cloneName)
+						labels[restorePVCNameLabel] = restorePVCName
+						return labels
+					}(),
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
@@ -198,6 +198,8 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 	return nil
 }
 
+var podPendingTimeout = 5 * time.Minute
+
 func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobName string) (bool, error) {
 	o.logger.Info("waiting for restic Job to complete", "namespace", namespace, "job", jobName)
 	if o.config.DryRun {
@@ -213,6 +215,7 @@ func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobN
 		o.streamJobLogs(logCtx, namespace, jobName)
 	}()
 
+	var pendingStart time.Time
 	var succeeded bool
 	err := pollWithContext(ctx, 5*time.Second, func() (bool, error) {
 		job, err := o.k8sClient.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
@@ -224,6 +227,33 @@ func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobN
 			succeeded = ok
 			return true, nil
 		}
+
+		pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+			LabelSelector: "job-name=" + jobName,
+		})
+		if err == nil && len(pods.Items) > 0 {
+			sort.Slice(pods.Items, func(i, j int) bool {
+				return pods.Items[i].CreationTimestamp.Time.Before(pods.Items[j].CreationTimestamp.Time)
+			})
+			pod := pods.Items[0]
+			if pod.Status.Phase == corev1.PodPending {
+				if pendingStart.IsZero() {
+					if !pod.CreationTimestamp.IsZero() {
+						pendingStart = pod.CreationTimestamp.Time
+					} else {
+						pendingStart = time.Now()
+					}
+				}
+				if time.Since(pendingStart) > podPendingTimeout {
+					o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", pod.Name, "pendingDuration", time.Since(pendingStart), "timeout", podPendingTimeout)
+					succeeded = false
+					return true, nil
+				}
+			} else {
+				pendingStart = time.Time{}
+			}
+		}
+
 		return false, nil
 	})
 
@@ -312,6 +342,30 @@ func (o *Orchestrator) describeJobFailure(ctx context.Context, namespace, jobNam
 		return pods.Items[i].CreationTimestamp.Time.After(pods.Items[j].CreationTimestamp.Time)
 	})
 	pod := pods.Items[0]
+
+	if pod.Status.Phase == corev1.PodPending {
+		parts := []string{"pod=" + pod.Name, "phase=Pending"}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.State.Waiting != nil {
+				if status.State.Waiting.Reason != "" {
+					parts = append(parts, "containerReason="+status.State.Waiting.Reason)
+				}
+				if status.State.Waiting.Message != "" {
+					parts = append(parts, "containerMessage="+status.State.Waiting.Message)
+				}
+			}
+		}
+		for _, cond := range pod.Status.Conditions {
+			if cond.Status == corev1.ConditionFalse && cond.Message != "" {
+				parts = append(parts, "podConditionMessage="+cond.Message)
+			}
+		}
+		if len(parts) == 2 {
+			parts = append(parts, "reason=timed out waiting in Pending phase (>5 minutes)")
+		}
+		return strings.Join(parts, ", ")
+	}
+
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.State.Terminated != nil {
 			parts := []string{"container=" + status.Name}
@@ -400,6 +454,8 @@ func (o *Orchestrator) resticScript(pvc *corev1.PersistentVolumeClaim, settings 
 	return buf.String()
 }
 
+const ExitCodeVerificationMismatch = 42
+
 func (o *Orchestrator) restoreVerificationScript() string {
 	var buf bytes.Buffer
 	buf.WriteString("set -euo pipefail\n")
@@ -415,7 +471,10 @@ func (o *Orchestrator) restoreVerificationScript() string {
 	buf.WriteString("  echo \"restic restore did not recreate /restore-target/data\" >&2\n")
 	buf.WriteString("  exit 1\n")
 	buf.WriteString("fi\n")
-	buf.WriteString("diff -qr /snapshot /restore-target/data\n")
+	buf.WriteString("if ! diff -qr /snapshot /restore-target/data; then\n")
+	buf.WriteString("  echo \"[RESTORE_VERIFICATION_FAILED] restored data does not match snapshot marker\" >&2\n")
+	buf.WriteString(fmt.Sprintf("  exit %d\n", ExitCodeVerificationMismatch))
+	buf.WriteString("fi\n")
 	return buf.String()
 }
 
@@ -436,12 +495,7 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      jobName,
 			Namespace: pvc.Namespace,
-			Labels: map[string]string{
-				sourcePVCLabel:      pvc.Name,
-				stageLabel:          "restore",
-				orchestratedByLabel: o.orchestratedByValue(),
-				snapshotNameLabel:   labelSnap,
-			},
+			Labels:      o.labelsFor(pvc.Name, "restore", snapshotID, ""),
 			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
 		},
 		Spec: batchv1.JobSpec{
@@ -449,9 +503,7 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 			TTLSecondsAfterFinished: &ttlSeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						sourcePVCLabel: pvc.Name,
-					},
+					Labels: o.labelsFor(pvc.Name, "restore", snapshotID, ""),
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,

@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -193,5 +195,131 @@ func TestEnsureAndCleanupNFSVolumes(t *testing.T) {
 	pvListAfter, err := client.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(pvListAfter.Items) != 0 {
 		t.Fatalf("expected 0 PVs remaining after cleanup, got %d", len(pvListAfter.Items))
+	}
+}
+
+func TestCleanupAllManagedResources(t *testing.T) {
+	t.Parallel()
+
+	client := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-1"}},
+		&corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "backup-nfs-pv-ns-1",
+				Labels: map[string]string{managedByLabel: managedByValue},
+			},
+		},
+		&corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "unmanaged-pv",
+				Labels: map[string]string{"other-label": "value"},
+			},
+		},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "backup-nfs-pvc",
+				Namespace: "ns-1",
+				Labels:    map[string]string{managedByLabel: managedByValue},
+			},
+		},
+		&corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "unmanaged-pvc",
+				Namespace: "ns-1",
+				Labels:    map[string]string{"other-label": "value"},
+			},
+		},
+	)
+
+	o := &Orchestrator{
+		k8sClient: client,
+		config: BackupConfig{
+			Namespace:               "ns-1",
+			CleanupManagedResources: true,
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	if err := o.cleanupAllManagedResources(context.Background()); err != nil {
+		t.Fatalf("cleanupAllManagedResources returned error: %v", err)
+	}
+
+	pvs, err := client.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list PVs returned error: %v", err)
+	}
+	if len(pvs.Items) != 1 || pvs.Items[0].Name != "unmanaged-pv" {
+		t.Fatalf("expected only unmanaged-pv remaining, got %v", pvs.Items)
+	}
+
+	pvcs, err := client.CoreV1().PersistentVolumeClaims("ns-1").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list PVCs returned error: %v", err)
+	}
+	if len(pvcs.Items) != 1 || pvcs.Items[0].Name != "unmanaged-pvc" {
+		t.Fatalf("expected only unmanaged-pvc remaining, got %v", pvcs.Items)
+	}
+}
+
+func TestWaitForJobCompletionPodPendingTimeout(t *testing.T) {
+	origTimeout := podPendingTimeout
+	podPendingTimeout = 50 * time.Millisecond
+	defer func() { podPendingTimeout = origTimeout }()
+
+	jobName := "test-pending-job"
+	namespace := "default"
+	podName := "test-pending-pod"
+
+	client := fake.NewSimpleClientset(
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName,
+				Namespace: namespace,
+			},
+		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              podName,
+				Namespace:         namespace,
+				Labels:            map[string]string{"job-name": jobName},
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute)),
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name: "restic",
+						State: corev1.ContainerState{
+							Waiting: &corev1.ContainerStateWaiting{
+								Reason:  "ImagePullBackOff",
+								Message: "Back-off pulling image",
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	o := &Orchestrator{
+		k8sClient: client,
+		config:    BackupConfig{},
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	succeeded, err := o.waitForJobCompletion(context.Background(), namespace, jobName)
+	if err != nil {
+		t.Fatalf("expected no error from waitForJobCompletion on timeout, got %v", err)
+	}
+	if succeeded {
+		t.Fatalf("expected waitForJobCompletion to return succeeded=false on pod pending timeout")
+	}
+
+	failureDetail := o.describeJobFailure(context.Background(), namespace, jobName)
+	if !strings.Contains(failureDetail, "phase=Pending") {
+		t.Errorf("expected describeJobFailure to contain 'phase=Pending', got %q", failureDetail)
+	}
+	if !strings.Contains(failureDetail, "ImagePullBackOff") {
+		t.Errorf("expected describeJobFailure to contain containerReason 'ImagePullBackOff', got %q", failureDetail)
 	}
 }

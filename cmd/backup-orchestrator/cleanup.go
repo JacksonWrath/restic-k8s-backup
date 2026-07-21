@@ -64,6 +64,13 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.VerificationRestorePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("delete verification restore PVC %s: %w", state.VerificationRestorePvcName, err)
 			}
+			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
+				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.VerificationRestorePvcName, metav1.GetOptions{})
+				return apierrors.IsNotFound(err), nil
+			})
+			if err != nil {
+				return fmt.Errorf("timeout waiting for verification restore PVC %s deletion: %w", state.VerificationRestorePvcName, err)
+			}
 		}
 	}
 
@@ -74,6 +81,13 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.ClonePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("delete clone PVC %s: %w", state.ClonePvcName, err)
 			}
+			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
+				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.ClonePvcName, metav1.GetOptions{})
+				return apierrors.IsNotFound(err), nil
+			})
+			if err != nil {
+				return fmt.Errorf("timeout waiting for clone PVC %s deletion: %w", state.ClonePvcName, err)
+			}
 		}
 	}
 
@@ -83,6 +97,13 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		} else {
 			if err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(namespace).Delete(cleanupCtx, state.SnapshotName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("delete VolumeSnapshot %s: %w", state.SnapshotName, err)
+			}
+			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
+				_, err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(namespace).Get(cleanupCtx, state.SnapshotName, metav1.GetOptions{})
+				return apierrors.IsNotFound(err), nil
+			})
+			if err != nil {
+				return fmt.Errorf("timeout waiting for VolumeSnapshot %s deletion: %w", state.SnapshotName, err)
 			}
 		}
 	}

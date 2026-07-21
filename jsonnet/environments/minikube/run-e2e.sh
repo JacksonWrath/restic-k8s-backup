@@ -5,7 +5,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
 
-profile="${MINIKUBE_PROFILE:-minikube}"
+profile="${MINIKUBE_PROFILE:-restic-e2e-test}"
 driver="${MINIKUBE_DRIVER:-docker}"
 cpus="${MINIKUBE_CPUS:-3}"
 memory="${MINIKUBE_MEMORY:-4096}"
@@ -39,11 +39,13 @@ ensure_minikube_running() {
     grep -q 'kubelet: Running' <<<"${status_output}" &&
     grep -q 'apiserver: Running' <<<"${status_output}"; then
     log "Minikube profile ${profile} already running; skipping start"
+    kubectl config use-context "${profile}" >/dev/null 2>&1 || true
     return 0
   fi
 
   log "Starting minikube profile ${profile}"
   minikube start --profile="${profile}" --driver="${driver}" --cpus="${cpus}" --memory="${memory}"
+  kubectl config use-context "${profile}" >/dev/null 2>&1 || true
 }
 
 # No render_manifest function needed; Tanka handles deployment directly
@@ -171,20 +173,35 @@ wait_for_job_condition() {
 
 reset_test_resources() {
   log "Resetting leftover test resources"
-  delete_restore_validation_resources
+  kubectl delete jobs -n "${namespace}" -l 'app=backup-orchestrator' --ignore-not-found
   kubectl delete jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
-  kubectl delete pvc -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
+  kubectl delete pods -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --now
+  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --now
+  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --now
+  kubectl delete pods -n "${namespace}" -l 'job-name=restore-job-test' --ignore-not-found --now
+  kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
+
+  kubectl patch pv local-nfs-pv -p '{"spec":{"claimRef":null}}' --type=merge 2>/dev/null || true
+
   kubectl delete volumesnapshot -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
-  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --wait=false
-  kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
+
+  kubectl delete pvc -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
+  kubectl delete pvc mock-app-restore-pvc -n "${namespace}" --ignore-not-found
+  kubectl delete pvc backup-nfs-pvc -n "${namespace}" --ignore-not-found
+  kubectl delete pvc global-nfs-pvc -n "${namespace}" --ignore-not-found
+
+  kubectl delete pv local-nfs-pv backup-nfs-pv-default --ignore-not-found
+
   minikube ssh --profile="${profile}" "sudo rm -rf /tmp/restic-nfs-test" || true
 }
 
 delete_restore_validation_resources() {
+  kubectl delete pods -n "${namespace}" -l 'job-name=restore-job-test' --ignore-not-found --now
   kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
-  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --wait=false
-  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --grace-period=0 --force
+  kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --now
+  kubectl patch pv local-nfs-pv -p '{"spec":{"claimRef":null}}' --type=merge 2>/dev/null || true
   kubectl delete pvc mock-app-restore-pvc -n "${namespace}" --ignore-not-found
+  kubectl delete pv local-nfs-pv --ignore-not-found
 }
 
 run_restore_validation() {
@@ -225,6 +242,7 @@ run_restore_validation() {
   kubectl exec -n "${namespace}" restore-validator -- test -f /target/data/configs/settings.conf
 
   log "Restore validation passed"
+  delete_restore_validation_resources
 }
 
 run_orchestrator_failure_validation() {
@@ -266,6 +284,19 @@ run_orchestrator_failure_validation() {
     dump_job_debug "${failure_job_name}"
     exit 1
   fi
+  if grep -q "failed to clean up static NFS volumes" <<<"${failure_logs}" || grep -q "timeout waiting" <<<"${failure_logs}"; then
+    printf 'Orchestrator encountered an unexpected cleanup failure or timeout during verification failure test.\n' >&2
+    dump_job_debug "${failure_job_name}"
+    exit 1
+  fi
+
+  local verify_pod_exit_code
+  verify_pod_exit_code="$(kubectl get pod -n "${namespace}" -l 'backup.restic.io/stage=verify,backup.restic.io/source-pvc=mock-app-pvc' -o jsonpath='{.items[0].status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null || true)"
+  if [[ "${verify_pod_exit_code}" != "42" ]]; then
+    printf 'Expected verify-job pod container to terminate with exit code 42 (diff mismatch), got exitCode=%s\n' "${verify_pod_exit_code}" >&2
+    dump_job_debug "${failure_job_name}"
+    exit 1
+  fi
 
   kubectl get job -n "${namespace}" -l 'backup.restic.io/stage=verify,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
   kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=verify-restore,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
@@ -273,10 +304,12 @@ run_orchestrator_failure_validation() {
   kubectl get volumesnapshot -n "${namespace}" -l 'backup.restic.io/stage=snapshot,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
 
   log "Orchestrator restore verification failure validation passed"
+  delete_restore_validation_resources
 }
 
 run_auto_restore_validation() {
   log "Running auto-restore validation on empty PVC"
+  delete_restore_validation_resources
   kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
   kubectl delete pvc mock-app-pvc -n "${namespace}" --ignore-not-found
 
@@ -337,10 +370,12 @@ EOF
   fi
 
   log "Auto-restore validation passed"
+  delete_restore_validation_resources
 }
 
 run_manual_restore_trigger_validation() {
   log "Running manual-restore-trigger validation"
+  delete_restore_validation_resources
   kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --grace-period=0 --force
   kubectl delete pvc mock-app-pvc -n "${namespace}" --ignore-not-found
 
@@ -443,7 +478,6 @@ wait_for_jsonpath "storageclass/csi-hostpath-sc" '{.metadata.name}' 'csi-hostpat
 log "Applying test fixtures"
 reset_test_resources
 kubectl apply -f "${script_dir}/csi-hostpath-snapshotclass.yaml"
-kubectl apply -f "${script_dir}/local-nfs-simulation.yaml"
 kubectl apply -f "${script_dir}/restic-secret.yaml"
 kubectl apply -f "${script_dir}/mock-app.yaml"
 
@@ -503,6 +537,8 @@ fi
 
 log "Cleaning up Kubernetes test resources"
 delete_restore_validation_resources
+kubectl delete pvc backup-nfs-pvc global-nfs-pvc -n "${namespace}" --ignore-not-found --wait=false
+kubectl delete pv backup-nfs-pv-default --ignore-not-found --wait=false
 kubectl delete jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false
 kubectl delete pods -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false
 kubectl delete pvc -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false

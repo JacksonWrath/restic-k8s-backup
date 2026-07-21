@@ -13,17 +13,4 @@ spec:
   hostPath:
     path: /tmp/restic-nfs-test
     type: DirectoryOrCreate
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: global-nfs-pvc
-  namespace: default
-spec:
-  accessModes:
-    - ReadWriteMany
-  storageClassName: manual
-  resources:
-    requests:
-      storage: 5Gi
-  volumeName: local-nfs-pv
+
