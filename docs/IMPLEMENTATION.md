@@ -2,6 +2,8 @@
 
 This guide details the codebase structure, Go orchestrator CLI design, Kubernetes manifest setup via Jsonnet, and operation procedures (initialization and restoration) for the **restic-k8s-backup** application.
 
+The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). This guide describes that target behavior; the plan identifies known implementation gaps and assigns them to later phases. The current code is not a competing specification.
+
 ---
 
 ## 1. Directory Structure
@@ -24,7 +26,7 @@ The project layout separates the Go implementation from the deployment configura
 
 ## 2. Go CLI Design
 
-The orchestrator is written in Go and utilizes the official `client-go` SDK. It runs as a Kubernetes controller that handles the orchestrator lifecycle directly without requiring custom CRD controllers or operators.
+The orchestrator is written in Go and utilizes the official `client-go` SDK. It is a finite command-line process run by a Kubernetes `CronJob`; it is not a long-running controller and does not require custom CRDs or an operator.
 
 ### CLI Parameters
 The orchestrator accepts command-line parameters to customize the execution context:
@@ -39,14 +41,14 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--restic-image`: Docker image used for the restic runner jobs.
 - `--cluster-name`: Host/cluster identifier tagged on snapshots.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
-- `--max-concurrent-jobs`: Concurrency limit for parallel backup executions.
+- `--max-concurrent-jobs`: Maximum active Restic backup, verification, and restore Jobs. Jobs discovered during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
-- `--cleanup-managed-resources`: Instructs the orchestrator to find and delete all Kubernetes resources created/managed by it (labeled with `backup.restic.io/managed-by: restic-backup-orchestrator`) and exit.
+- `--cleanup-managed-resources`: Runs explicit, ownership-validated cleanup of resources managed by the orchestrator, including stable NFS infrastructure, and exits. Same-named unmanaged resources are left untouched.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
 ### Environment Variables
 - `JOB_NAME`: Populated from the parent Kubernetes Job via the Downward API so the orchestrator can detect work already completed in the current run.
-- `RESTORE_VERIFICATION_INTERVAL`: Optional Go duration string (for example `24h` or `168h`). When set, the orchestrator periodically verifies restic recoverability by restoring the most recent backup into a temporary PVC and comparing it with the snapshot clone before cleanup.
+- `RESTORE_VERIFICATION_INTERVAL`: Optional Go duration string (for example `24h` or `168h`). When set, the orchestrator periodically verifies recoverability by restoring the exact Restic snapshot ID created by the current backup pipeline into a temporary PVC and comparing it with the source clone before cleanup.
 
 ---
 
@@ -55,6 +57,12 @@ The orchestrator accepts command-line parameters to customize the execution cont
 Manifest creation is handled declaratively using Jsonnet. The library in [jsonnet/backup.libsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet/backup.libsonnet) exposes a function `backupOrchestrator` which accepts a single configuration object (containing fields such as `namespace`, `targetNamespace`, `snapshotClass`, etc., merged with default values) and generates:
 - The **ServiceAccount** and associated **ClusterRole** / **ClusterRoleBinding** detailing least-privilege API permissions required (PVCs, Secrets, Pod logs, Jobs, VolumeSnapshots).
 - The **CronJob** resource that executes the orchestrator container on the specified schedule, feeding in the customized flags and tracking execution runs via the Downward API `JOB_NAME` environment variable.
+
+The CronJob keeps `spec.concurrencyPolicy: Forbid` so scheduled orchestrator runs do not overlap. Within a run, the scheduler counts every active Restic backup, verification, and restore Job, including work reconstructed after restart. Existing Jobs are observed rather than terminated if they already exceed a reduced limit, and no new runner starts until capacity is available.
+
+### Stable NFS Infrastructure
+
+For every target namespace, normal execution ensures or validates a managed static NFS PV/PVC pair and reuses it across runs. These resources are not ephemeral pipeline artifacts and are not deleted at the end of a normal run. A resource is reusable only when its ownership metadata and relevant immutable configuration match; same-named unmanaged or incompatible resources cause an error and remain untouched. Removal happens only through `--cleanup-managed-resources`, and a failed ownership or active-mount check fails closed.
 
 ---
 
@@ -70,18 +78,19 @@ When a backup Job is created, it checks whether a restic repository already exis
 When `RESTORE_VERIFICATION_INTERVAL` is configured and a PVC's `backup.restic.io/last-restore-validation-timestamp` annotation is missing or older than the configured interval, the orchestrator extends the normal backup flow:
 1. Keep the snapshot and clone PVC alive after the backup job succeeds.
 2. Create a second temporary PVC with the same shape as the source PVC.
-3. Launch a verification Job that restores `latest` from restic into that PVC and runs `diff -qr` against the snapshot clone.
-4. Only after the comparison succeeds, delete the backup Job, verification Job, clone PVC, verification PVC, and VolumeSnapshot, then stamp the source PVC with both backup success metadata and a fresh `backup.restic.io/last-restore-validation-timestamp`.
+3. Capture the exact Restic snapshot ID from the backup result, then launch a verification Job that restores that ID into the temporary PVC and runs `diff -qr` against the snapshot clone.
+4. After comparison succeeds, persist backup and verification success metadata on the source PVC, including the exact snapshot identity.
+5. Only after durable finalization succeeds, delete the backup Job, verification Job, clone PVC, verification PVC, and VolumeSnapshot.
 
-If the verification step fails, the orchestrator still reports the overall PVC run as failed, but it now preserves the verification Job, temporary restore PVC, clone PVC, and VolumeSnapshot so you can inspect the failed restore and compare data in-cluster.
+If verification fails, the orchestrator reports an explicit failed outcome and preserves the verification artifacts for inspection; Phase 6 of the refactoring plan owns the final retry/recovery transition. If durable finalization itself fails, the completed Jobs and related evidence remain so a restart can retry finalization without rerunning Restic.
 
 ### Safety Check and Auto-Restoration
 To prevent data loss on cluster recreate:
-1. When a targeted PVC lacks backup annotations, the orchestrator sets `CHECK_EMPTY_SAFETY=true` on the Backup Job.
-2. The Backup Job checks if a restic repository already exists for the PVC on the NFS share, and inspects if the clone volume is empty (ignoring `lost+found`).
+1. When a targeted PVC lacks backup annotations, the bootstrap workflow checks whether a Restic repository exists and whether the source clone is empty (ignoring `lost+found`). This probe is not a successful backup.
+2. Bootstrap restore and normal backup remain distinct operations with distinct durable outcomes.
 3. If the repository exists:
-   - If the PVC is empty, the job exits with **exit code 10**. The orchestrator cleans up the backup resources and triggers an automatic Restore Job for the `latest` snapshot.
-   - If the PVC is not empty, the job exits with **exit code 11**. The orchestrator cleans up and fails, preventing overwrites.
+   - If the PVC is empty, the orchestrator resolves the selected Restic snapshot to an exact ID, records that identity durably, and triggers a Restore Job.
+   - If the PVC is not empty, the orchestrator fails with a safety-lock outcome, preventing overwrites.
 4. You can pass `--restore-only` CLI parameter (or `restoreOnly: true` in tanka) to make the orchestrator run in restore-only mode, only processing these restores and skipping regular backups.
 
 ---
@@ -99,16 +108,17 @@ Restoration can be handled automatically, declaratively via annotations, or manu
    # Or a specific snapshot ID
    kubectl annotate pvc app-data-pvc backup.restic.io/restore-trigger="3a0c598b"
    ```
+   The orchestrator validates this selector before using it in Kubernetes metadata, an environment variable, or a Restic command.
 3. **Execute**: Run the orchestrator. If you only want to process restores and avoid running backups, trigger it in restore-only mode:
    ```bash
    backup-orchestrator --restore-only
    ```
-4. **Finalization**: The orchestrator launches the Restore Job, restores the data, tags the snapshot in restic with `restored-at:<timestamp>`, removes the `restore-trigger` annotation from the PVC, and writes success annotations.
+4. **Finalization**: The orchestrator launches the Restore Job, restores the data, and durably records the restore-specific outcome and resolved exact snapshot ID before deleting the Job or clearing the trigger. If persistence fails, completed evidence remains for retry.
 5. **Resume Workloads**: Scale your workloads back up.
 
 ### Manual CLI Restore (Fallback)
 1. **Create a Restore PVC**: Define and apply a target `PersistentVolumeClaim` (e.g., `app-restore-pvc`) with equivalent size to mount the restored data.
-2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the global NFS PVC. Specify:
+2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the managed NFS PVC in that namespace. Specify:
    - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/<namespace>-<pvc-name>`).
    - `RESTIC_PASSWORD` sourced from the repo password Secret.
    - A shell command that runs `restic restore latest --target /target` to restore the backup data onto the PVC.

@@ -22,19 +22,30 @@ The orchestrator utilizes the **Snapshot-and-Clone** pattern to back up live per
    - `restic init` (if the repository doesn't exist on the NFS share yet).
    - `restic backup` of the clone data.
    - `restic forget` and `restic prune` to enforce retention rules.
-5. **Verify (Optional)**: If `restoreVerificationInterval` is set, the orchestrator provisions a temporary restore PVC, restores the backup, and runs a `diff` against the clone to verify integrity.
-6. **Cleanup**: Deletes the temporary Restic Jobs, Clone PVCs, and VolumeSnapshots.
-7. **Metadata Stamping**: Updates annotations on the source PVC with run history (`backup.restic.io/last-backup-status`, `backup.restic.io/last-backup-timestamp`, and `backup.restic.io/last-backup-run`).
+5. **Verify (Optional)**: If `restoreVerificationInterval` is set, the orchestrator provisions a temporary restore PVC, restores the exact Restic snapshot ID produced by this pipeline, and runs a `diff` against the clone to verify integrity.
+6. **Durable Finalization**: Reads the runner outcome and updates the source PVC with the attempt, result, and exact snapshot identity needed for resumption.
+7. **Cleanup**: Only after durable finalization succeeds, deletes the ephemeral Restic Jobs, Clone PVCs, verification PVCs, and VolumeSnapshots. The managed NFS PV/PVC is retained for reuse.
 
 ### Key Features
-- **Resilience & Resumption**: If the orchestrator is terminated (e.g. node eviction or OOM), a restarted instance reconstructs the pipeline state, re-attaching to running jobs or completing cleanup.
-- **Concurrency Limiting**: Limits parallel backup tasks to prevent overwhelming Rook-Ceph storage pools or NFS bandwidth.
+- **Resilience & Resumption**: If the orchestrator is terminated (e.g. node eviction or OOM), a restarted instance reconstructs the pipeline state, re-attaching to running Jobs or completing durable finalization before cleanup.
+- **Concurrency Limiting**: Counts every active Restic backup, verification, and restore Job against the configured capacity, including Jobs discovered after a restart.
 - **Automated Verification**: Periodically restores backups and runs file diffs to guarantee data recoverability.
 
 ## What it *Doesn't* Do
 
 - **Manifest / k8s state backup** -- After having to rebuild my home cluster twice, I strictly define my cluster state in another repo, and expect that the entire cluster could be recreated from that repo.
 - **Application-consistent snapshots** -- Not worth the complexity of making this work, because most of my apps are not HA nor natively support some sort of pause signal. Nothing is busy enough that most snapshots would be invalid; I can just restore the previous week's snapshot.
+
+## Behavioral Contract
+
+The approved behavioral contract is maintained in [docs/REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md). It is authoritative when the current implementation or older documentation disagrees; the plan also identifies known gaps assigned to later phases.
+
+- **Success**: A backup succeeds only when Restic creates a snapshot and its exact ID is captured. When verification is due, that same ID must be restored and compared with the clone that was backed up. Restore, bootstrap restore, no-op, and backup outcomes are distinct.
+- **Ownership and identity**: Related ephemeral resources carry management, source, operation, stage, and pipeline identity. A matching name is never sufficient to adopt, mutate, or delete a resource. Conflicting or incomplete groups require attention rather than a newest-resource guess.
+- **Resumption**: Kubernetes resources and durable PVC metadata are the state store. Completed runner evidence remains available until the source PVC result is durably finalized.
+- **Cleanup**: Read the runner outcome first, persist the source PVC result second, and clean up ephemeral resources last. Failed finalization preserves evidence. Cleanup is ownership-aware, ordered, bounded, and fails closed if listing, ownership validation, or active-mount inspection fails.
+- **Concurrency**: Every active backup, verification, and restore Job consumes one slot. Existing Jobs are reattached even if a reduced limit is already exceeded, but no new runner starts until capacity is available. The deployment keeps `CronJob.spec.concurrencyPolicy: Forbid`.
+- **NFS infrastructure**: The orchestrator ensures one stable managed NFS PV/PVC pair per target namespace. Normal runs validate and reuse it; only explicit managed-resource cleanup may remove it. Same-named unmanaged or incompatibly configured resources are rejected and left untouched.
 
 ---
 
@@ -63,7 +74,7 @@ parameters:
 #### B. External NFS Share & NFS CSI Driver
 The cluster **must have the NFS CSI driver (`nfs.csi.k8s.io`) installed**. Configure an external NFS server (or other shared network filesystem) to store the restic repositories.
 
-You provide the NFS server hostname/IP (`nfsServer`) and export path (`nfsPath`). The backup orchestrator will dynamically construct temporary static CSI-backed `PersistentVolume`s and `PersistentVolumeClaim`s in target namespaces during execution and clean them up when the run finishes.
+You provide the NFS server hostname/IP (`nfsServer`) and export path (`nfsPath`). The backup orchestrator ensures a stable, managed static CSI-backed `PersistentVolume` and `PersistentVolumeClaim` in each target namespace. Normal runs validate and reuse these resources; they are removed only by explicit managed-resource cleanup. A same-named unmanaged resource or a managed resource with incompatible immutable configuration is an error and is never adopted or rewritten implicitly.
 
 Configured parameters:
 - `nfsServer`: Hostname or IP of the external NFS server (e.g., `10.0.0.50` or `nfs-server.internal`).
@@ -118,7 +129,7 @@ When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you 
 | Parameter | Default Value | Description / Recommended Overrides |
 |---|---|---|
 | `schedule` | `'0 2 * * *'` | The CronJob schedule. Default runs daily at 2:00 AM. For active environments, consider setting it to `'0 */12 * * *'` (every 12 hours). |
-| `maxConcurrentJobs` | `3` | Maximum concurrent backup pipelines. For resource-constrained clusters, set this to `1` or `2` to limit CPU/Memory/NFS-IO stress. |
+| `maxConcurrentJobs` | `3` | Maximum active Restic backup, verification, and restore Jobs. For resource-constrained clusters, set this to `1` or `2` to limit CPU/Memory/NFS-IO stress. |
 | `restoreVerificationInterval` | `""` (Disabled) | Enable periodic automated recovery testing. Set to a Go duration string like `'168h'` (weekly validation) or `'24h'` (daily validation) to automatically run recovery validation. |
 | `restoreOnly` | `false` | If set to `true`, the orchestrator CronJob runs in restore-only mode, processing pending manual restore triggers and auto-restores while skipping regular backups. |
 | `targetNamespace` | `""` | Namespace to scan for annotated PVCs. If left empty, the orchestrator scans all namespaces it has RBAC permissions to access. |
@@ -175,13 +186,13 @@ To manually trigger a restore of a PVC's data via the orchestrator:
    # Or a specific snapshot ID:
    kubectl annotate pvc mock-app-pvc backup.restic.io/restore-trigger="3a0c598b"
    ```
-3. Run the orchestrator. It will immediately transition the PVC to the restore pipeline, deploy a Restore Job, restore the files, tag the snapshot as restored, clear the trigger annotation, and update the PVC annotations.
+3. Run the orchestrator. It transitions the PVC to a distinct restore pipeline, validates and resolves the selector, restores the files, and persists the exact resolved Restic snapshot ID and restore outcome before deleting the Restore Job or clearing the trigger annotation.
 4. Scale your application workloads back up.
 
 ### 3. Manual CLI Restore (Fallback)
 If you need to restore files completely outside the orchestrator:
 1. Provision a target PVC (e.g., `app-restore-pvc`) to receive the restored data.
-2. Deploy a temporary Kubernetes Job mounting the target PVC (to `/target` in Read-Write) and the NFS PVC (`global-nfs-pvc`).
+2. Deploy a temporary Kubernetes Job mounting the target PVC (to `/target` in Read-Write) and the stable managed NFS PVC (`backup-nfs-pvc`) from that namespace.
 3. Run the restic restore command inside the job:
    ```bash
    restic -r /mnt/restic-nfs/<namespace>-<pvc-name> restore latest --target /target

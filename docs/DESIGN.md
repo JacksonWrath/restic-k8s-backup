@@ -2,6 +2,8 @@
 
 This document defines the architectural design of the **restic-k8s-backup** application—a lightweight, highly resilient, and declarative backup orchestrator designed for personal Kubernetes clusters running Rook-Ceph storage.
 
+This document describes the approved behavioral contract. [REFACTOR_PLAN.md](REFACTOR_PLAN.md) is authoritative and records known implementation gaps that are intentionally corrected in later phases; those gaps must not be treated as alternative design decisions.
+
 ---
 
 ## 1. High-Level Architecture
@@ -22,11 +24,11 @@ flowchart TD
         Snapshot -->|Data Source| ClonePVC
         
         Job -->|Mounts RO| ClonePVC
-        Job -->|Mounts RW| GlobalNFS[Global NFS PVC]
+        Job -->|Mounts RW| NamespaceNFS[Managed namespace NFS PVC]
     end
 
     subgraph External [External Storage]
-        GlobalNFS -->|NFS Client| NFSServer[NFS Server]
+        NamespaceNFS -->|NFS Client| NFSServer[NFS Server]
         NFSServer -->|Writes to| ResticRepos[Separate Restic Repos<br>/export/backup/restic/namespace-pvc/]
     end
 ```
@@ -44,12 +46,13 @@ sequenceDiagram
     participant API as K8s API Server
     participant CSI as Rook-Ceph CSI
     participant J as Restic Backup Job
+    participant P as Source PVC
     
     O->>API: List PVCs with backup annotations
     API-->>O: Target PVCs (e.g. app-data-pvc)
     
     rect rgb(20, 30, 40)
-        note right of O: Phase 1: Snapshot
+        note right of O: Phase 2: Snapshot
         O->>API: Create VolumeSnapshot (backup-app-data-pvc-timestamp)
         API->>CSI: Provision Snapshot
         loop Wait until readyToUse == true
@@ -58,7 +61,7 @@ sequenceDiagram
     end
 
     rect rgb(30, 20, 40)
-        note right of O: Phase 2: Clone
+        note right of O: Phase 3: Clone
         O->>API: Create PVC with VolumeSnapshot dataSource
         API->>CSI: Clone Volume from Snapshot
         loop Wait until PVC status == Bound
@@ -67,9 +70,10 @@ sequenceDiagram
     end
 
     rect rgb(20, 40, 30)
-        note right of O: Phase 3: Backup
+        note right of O: Phase 4: Backup
         O->>API: Launch Restic Job (with Clone PVC & NFS PVC)
         J->>J: Restic Backup (Read-Only Clone PVC -> NFS Repo)
+        J->>J: Record exact Restic snapshot ID
         J->>J: Restic Forget & Prune (Retention Policy)
         loop Wait until Job Succeeded or Failed
             O->>API: Get Job status
@@ -77,7 +81,9 @@ sequenceDiagram
     end
 
     rect rgb(40, 20, 20)
-        note right of O: Phase 4: Cleanup
+        note right of O: Phase 5: Finalize, then clean up
+        O->>API: Read typed runner outcome
+        O->>P: Persist attempt/result metadata
         O->>API: Delete Restic Backup Job
         O->>API: Delete Clone PVC
         O->>API: Delete VolumeSnapshot
@@ -96,7 +102,7 @@ sequenceDiagram
 
 #### Phase 2: Volume Snapshotting
 - A new `VolumeSnapshot` CRD object is created under the same namespace as the target PVC.
-- The controller waits for `status.readyToUse == true`. Rook-Ceph handles this in a crash-consistent manner at the block/Ceph layer instantly, minimizing filesystem locks.
+- The orchestrator waits for `status.readyToUse == true`. Rook-Ceph handles this in a crash-consistent manner at the block/Ceph layer instantly, minimizing filesystem locks.
 
 #### Phase 3: Volume Cloning
 - A temporary `PersistentVolumeClaim` is created.
@@ -108,18 +114,24 @@ sequenceDiagram
 - A Kubernetes `Job` is spun up to run the Restic runner image.
 - **Volume Mounts:**
   1. The **Clone PVC** is mounted **Read-Only** (e.g., at `/data`). This protects active backups from any accidental write operations.
-  2. The **Global NFS PVC** is mounted **Read-Write** (e.g., at `/mnt/restic-nfs`).
+  2. The stable managed **namespace NFS PVC** is mounted **Read-Write** (e.g., at `/mnt/restic-nfs`).
 - **Commands Executed:**
   - `restic init` (executed only if the specific subfolder repository does not exist on the NFS mount).
   - `restic backup /data --host <cluster-name> --tag <pvc-name>`
   - `restic forget --keep-daily <keep-daily> --keep-weekly <keep-weekly> --prune`
-- The Orchestrator polls the Job status, streaming container logs to its own stdout for centralized cluster logging.
+- Successful backup requires both a successful Restic backup and capture of the exact Restic snapshot ID it created. A no-op or restore-only probe is not a successful backup.
+- The Orchestrator polls the Job status. Logs are available for operators, but are not the sole durable machine-readable result channel.
+- When verification is due, a separate runner restores that exact snapshot ID into a temporary PVC and compares it with the same clone used by the backup.
 
-#### Phase 5: Resource Cleanup
-- Once the backup Job completes (or fails), the orchestrator triggers an ordered cleanup:
-  1. Delete the Restic `Job` (and its associated `Pod` to release resource claims).
-  2. Delete the **Clone PVC** (freeing the Ceph RBD/FS cloned image).
-  3. Delete the **VolumeSnapshot** (allowing Rook/Ceph to merge delta blocks and reclaim storage space).
+#### Phase 5: Durable Finalization and Resource Cleanup
+- The orchestrator reads the runner outcome, persists attempt and success metadata on the source PVC, and only then begins cleanup.
+- If source PVC finalization fails, completed Jobs and other evidence are preserved so a restart can retry finalization without rerunning Restic.
+- After durable finalization succeeds, the orchestrator performs ownership-aware cleanup in this order:
+  1. Delete the applicable backup, verification, or restore `Job` resources (and their associated Pods to release resource claims).
+  2. Delete any verification PVC.
+  3. Delete the **Clone PVC** (freeing the Ceph RBD/FS cloned image).
+  4. Delete the **VolumeSnapshot** (allowing Rook/Ceph to merge delta blocks and reclaim storage space).
+- Cleanup is bounded and fails closed. A failed list, ownership check, or active-mount check is not permission to delete. Stable per-namespace NFS resources are not part of normal pipeline cleanup.
 
 ---
 
@@ -130,11 +142,15 @@ In production-like homelabs, jobs can be evicted, nodes can crash, and network c
 ### Metadata Stamping (State Tracking)
 Every ephemeral resource provisioned by the orchestrator is stamped with metadata identifying its context and stage:
 - Labels:
-  - `backup.restic.io/orchestrated-by: <cronjob-name>`
-  - `backup.restic.io/source-pvc: <source-pvc-name>`
-  - `backup.restic.io/stage: <snapshot | clone | backup>`
+  - `backup.restic.io/managed-by: restic-backup-orchestrator`
+  - `backup.restic.io/source-pvc: <safe-source-identity>`
+  - `backup.restic.io/operation: <backup | verification | restore>`
+  - `backup.restic.io/stage: <snapshot | clone | backup | verification | restore>`
+  - `backup.restic.io/pipeline-id: <safe-pipeline-identity>`
 - Annotations:
-  - `backup.restic.io/timestamp: <unix-timestamp>`
+  - Full human-readable source and pipeline values that cannot safely fit in labels.
+
+Resource names alone do not establish ownership. Before adopting, mutating, or deleting an existing resource, the orchestrator validates management identity, pipeline identity, and relevant immutable configuration.
 
 ### State Reconstruction on Resumption
 If the orchestrator is terminated (e.g. node eviction, OOM kill) mid-run, a restarted instance does not blind-delete resources or start from scratch. Instead, it **reconstructs the state of the pipeline** for each target PVC:
@@ -151,47 +167,50 @@ stateDiagram-v2
         DetectGaps --> State_CloneOnly : Snapshot & Clone PVC exist, no Job
         DetectGaps --> State_JobActive : Job exists and running
         DetectGaps --> State_JobCompleted : Job exists and finished (Success/Failure)
+        DetectGaps --> State_NeedsAttention : Conflicting/incomplete identity group
     }
 
     State_NoResources --> Phase1_Snapshot : Create Snapshot
     State_SnapshotOnly --> Phase2_Clone : Wait for Snapshot ready -> Create Clone PVC
     State_CloneOnly --> Phase3_Backup : Wait for PVC bound -> Launch Restic Job
     State_JobActive --> Phase4_Wait : Re-attach to Job logs -> Wait for completion
-    State_JobCompleted --> Phase5_Cleanup : Reconcile final logs / status
+    State_JobCompleted --> Phase5_Finalize : Read runner outcome
+    State_NeedsAttention --> [*] : Report explicit conflict
     
     Phase1_Snapshot --> Phase2_Clone
     Phase2_Clone --> Phase3_Backup
     Phase3_Backup --> Phase4_Wait
-    Phase4_Wait --> Phase5_Cleanup : Job finishes
-    Phase5_Cleanup --> [*] : Purge Snapshot, Clone & Job
+    Phase4_Wait --> Phase5_Finalize : Job finishes
+    Phase5_Finalize --> Phase5_Cleanup : Persist source PVC result
+    Phase5_Finalize --> [*] : Preserve evidence if persistence fails
+    Phase5_Cleanup --> [*] : Delete owned ephemeral resources
 ```
 
-- **Detecting Completed Jobs**: If a Backup Job exists but is already completed (i.e. Job status contains success/failure condition tags), the resumed orchestrator immediately skips to **Phase 5: Cleanup**, analyzing the execution status logs to report back and freeing up Ceph blocks without redundant waiting or errors.
-- **Decoupled Eager Cleanup per PVC**: To maximize cluster resource availability, each targeted PVC's lifecycle is completely independent. The orchestrator does **not** wait for backups across all target PVCs to complete before deleting a specific PVC's volume snapshot. Instead, as soon as a single PVC's Restic Job completes (successfully or unsuccessfully), its corresponding temporary Clone PVC and VolumeSnapshot are deleted instantly. This minimizes the lifetime of Rook-Ceph CSI VolumeSnapshots, preventing storage-space overhead (caused by differential copy-on-write allocation for active apps) from growing unnecessarily.
-- **State Preservation After Cleanup (Run Tracking)**: Once a PVC's backup has succeeded and its temporary resources (Snapshot, Clone PVC, Job) have been deleted, the orchestrator stamps a state marker on the **Source PVC** using annotations:
+- **Detecting Completed Jobs**: If a runner Job is already complete, the resumed orchestrator reads its exact outcome and retries durable finalization before considering cleanup. Completed evidence is not discarded merely because the Job stopped running.
+- **Independent Finalization per PVC**: Each PVC pipeline is independent. Once one pipeline has a durable result, its owned ephemeral resources can be cleaned up without waiting for other PVCs. A failed finalization preserves that pipeline's evidence.
+- **Durable Run Tracking**: Before successful cleanup, the orchestrator stamps a state marker on the **Source PVC** using annotations:
   - `backup.restic.io/last-backup-run: <orchestrator-job-name>` (the parent execution Job ID, e.g., `backup-orchestrator-28634120`)
   - `backup.restic.io/last-backup-timestamp: <rfc3339-timestamp>`
   - `backup.restic.io/last-backup-status: "Succeeded"`
   
-  When the orchestrator starts, it extracts its own parent execution Job name (via the Downward API). If it scans a target PVC and finds that the annotations have no active ephemeral resources but `backup.restic.io/last-backup-run` matches its own current Job name, it knows the PVC has already been successfully backed up during this execution run, and it skips it entirely. If a backup fails, the run marker is **not** written, ensuring a restarted orchestrator will retry the failed PVC backup.
+  When the orchestrator starts, it combines durable source PVC metadata with explicitly related Kubernetes resources to reconstruct the pipeline. Multiple candidates are not resolved by creation time or a "newest wins" rule; conflicting or incomplete groups produce a `NeedsAttention` outcome.
 
 ### Signal Handling & Graceful Shutdown
-If the Go orchestrator receives a termination signal (`SIGINT`, `SIGTERM`), it does not immediately purge resources unless the backup job has not started. If a backup Job is currently running, the orchestrator will:
-1. Detach from the log stream safely.
-2. Persist the current state in Kubernetes (letting the Job continue running).
-3. Exit cleanly.
-Upon restart, the orchestrator will automatically re-attach to the still-running Job (or detect it as completed if it finishes before the orchestrator is back online), preventing backup interruption. Once the Job finishes and resources are cleaned up, the run tracker is stamped onto the source PVC.
+If the Go orchestrator receives a termination signal (`SIGINT`, `SIGTERM`), it stops starting new work and does not terminate an active runner merely because observation was canceled. It detaches from log streams and leaves Kubernetes resources available for reconstruction. Any intentional cancellation cleanup uses an ownership-aware, bounded context derived with `context.WithoutCancel`.
+Upon restart, the orchestrator will automatically re-attach to the still-running Job (or detect it as completed if it finishes before the orchestrator is back online), preventing backup interruption. Once the Job finishes, its outcome is stamped onto the source PVC before ephemeral resources are cleaned up.
 
 
 ---
 
 ## 4. NFS Storage and Restic Repo Layout
 
-### Global NFS Volume Integration
-Rather than defining custom, inline NFS mounts per backup Job (which requires distributing NFS endpoint credentials and cluster configurations across individual Pod manifests), the system relies on a **Global NFS PVC** managed via standard cluster storage.
+### Stable Per-Namespace NFS Infrastructure
+Rather than defining inline NFS mounts in every runner Job, the orchestrator ensures a static, managed NFS `PersistentVolume` and `PersistentVolumeClaim` for each target namespace. Jobs in that namespace mount the stable PVC.
 
-- The global PVC is defined in Jsonnet once (e.g., `restic-nfs-pvc`).
-- The orchestrator takes `--nfs-pvc-name` as a parameter and injects this PVC into the Backup Job manifest dynamically.
+- Normal runs ensure, validate, and reuse the NFS PV/PVC; they do not delete it when a pipeline or orchestrator run finishes.
+- Existing resources are reusable only when their management metadata and relevant immutable configuration match the requested server, share, CSI driver, PV/PVC relationship, and namespace.
+- A same-named unmanaged resource or incompatible managed resource causes a clear error. It is never adopted, rebound, modified, or deleted implicitly.
+- NFS infrastructure is removed only by explicit managed-resource cleanup. That cleanup validates ownership and preserves the resources if pod listing or active-mount inspection fails.
 
 ### Repository Layout
 A separate Restic repository is established for every target PVC to ensure isolation and performance:
@@ -228,10 +247,12 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 
 | API Group | Resources | Verbs | Reason |
 | --- | --- | --- | --- |
-| `""` (Core) | `persistentvolumeclaims` | `get`, `list`, `create`, `delete` | Provision and clean up temporary clones |
+| `""` (Core) | `persistentvolumeclaims` | `get`, `list`, `create`, `patch`, `update`, `delete` | Finalize source metadata and manage derived and NFS claims |
+| `""` (Core) | `persistentvolumes` | `get`, `list`, `create`, `delete` | Ensure and explicitly clean up managed NFS volumes |
+| `""` (Core) | `namespaces` | `get`, `list` | Discover target namespaces |
 | `""` (Core) | `secrets` | `get` | Fetch Restic repository passwords |
-| `""` (Core) | `pods`, `pods/log` | `get`, `list` | Monitor Backup Pod state and fetch logs |
-| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Spin up and tear down Restic backup jobs |
+| `""` (Core) | `pods`, `pods/log` | `get`, `list`, `delete` | Monitor runner Pods, fetch logs, and perform owned cleanup |
+| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, and restore Jobs |
 | `snapshot.storage.k8s.io` | `volumesnapshots` | `get`, `list`, `create`, `delete` | Provision and clean up CSI Volume Snapshots |
 
 ---
@@ -241,10 +262,11 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 To prevent a cluster-wide backup wave from overwhelming Rook-Ceph storage pools or saturating the bandwidth of the external NFS server, the orchestrator implements **strict execution concurrency limiting**.
 
 ### Concurrency Architecture
-- **Configurable Limit**: Controlled via the `--max-concurrent-jobs` flag.
-- **Worker Pool Model**: The orchestrator spawns a thread-safe worker pool governed by a Go channel acting as a semaphore.
-- **Dynamic Queueing**: Targeted PVCs are queued. The orchestrator dispatches pipeline executions up to the allowed maximum concurrency. 
-- **Non-blocking Re-attachment**: If the orchestrator is resumed and finds multiple running Jobs that exceed the current concurrency limit (for example, if `--max-concurrent-jobs` was lowered in the CronJob config), the orchestrator will attach to and wait for the *already running* Jobs to prevent terminating active backups. However, it will not spin up any *new* jobs until active concurrency falls below the configured threshold.
+- **Configurable Limit**: `--max-concurrent-jobs` limits active Restic runners, not merely newly queued PVC pipelines.
+- **Complete accounting**: Every active backup, verification, and restore Job consumes one slot, including Jobs discovered during restart.
+- **Dynamic Queueing**: No new runner starts while the active runner count is at or above the configured limit.
+- **Non-blocking Re-attachment**: Existing Jobs are reattached and observed rather than terminated if a lower configuration means they already exceed the limit. New runners wait until the active count falls below the limit.
+- **Scheduled-run exclusion**: `CronJob.spec.concurrencyPolicy: Forbid` prevents overlapping scheduled orchestrator Jobs. The in-process scheduler separately controls per-PVC Restic runner capacity.
 
 ---
 
@@ -257,21 +279,21 @@ When a Kubernetes cluster is completely recreated, stateful workloads and their 
 
 To protect data, the orchestrator implements a safety check during the initial backup phase:
 1. **Targeting**: The orchestrator detects a PVC that has no backup annotations.
-2. **Pre-flight Check**: It creates a VolumeSnapshot and Clone PVC, and launches a Backup Job with the environment variable `CHECK_EMPTY_SAFETY=true`.
-3. **Execution**: The runner job performs the check:
+2. **Pre-flight Check**: It snapshots and inspects the source without treating the probe as a successful backup.
+3. **Execution**: The bootstrap workflow performs the check:
    - Checks if a restic repository already exists for this PVC.
    - Checks if the mounted clone volume is empty (ignoring `lost+found`).
    - If the repo exists:
-     - **PVC is Empty (Auto-Restore)**: The runner job exits with **exit code 10**. The orchestrator intercepts this code, cleans up the backup resources (snapshot, clone), and spawns a **Restore Job** to automatically recover the `latest` snapshot.
-     - **PVC is Not Empty (Safety Block)**: The runner job exits with **exit code 11**. The orchestrator intercepts this, aborts the run, cleans up backup resources, and logs a critical error alerting the user. This prevents overwriting valid history.
+     - **PVC is Empty (Auto-Restore)**: The orchestrator resolves the intended Restic snapshot, records the resolved ID durably, and runs a distinct restore operation.
+     - **PVC is Not Empty (Safety Block)**: The orchestrator aborts and reports an explicit safety-lock failure. This prevents overwriting valid history.
 
 ### Declarative Manual Restore
 Users can manually trigger a restore of a PVC's backup at any time:
-1. **Trigger**: Workloads mounting the PVC are scaled down, and the PVC is annotated with `backup.restic.io/restore-trigger: "latest"` or a specific restic snapshot ID (e.g. `3a0c598b`).
+1. **Trigger**: Workloads mounting the PVC are scaled down, and the PVC is annotated with `backup.restic.io/restore-trigger: "latest"` or a specific restic snapshot ID (e.g. `3a0c598b`). The selector is validated before it is used in metadata, an environment variable, or a Restic command.
 2. **Restore Execution**: The orchestrator detects the annotation, bypasses the backup pipeline, and creates a Restore Job that mounts the target PVC (Read-Write) and NFS.
 3. **Completion**:
-   - The job restores data, tags the snapshot in restic with `restored-at:<timestamp>`, and outputs the resolved snapshot ID.
-   - The orchestrator deletes the Restore Job, removes the trigger annotation, and updates the PVC annotations (`last-restore-timestamp`, `last-restore-snapshot`, `last-backup-timestamp`, `last-backup-status`, and `last-backup-run`) to align state.
+   - The Job restores data and returns the resolved exact snapshot ID through the runner result protocol.
+   - The orchestrator persists restore-specific outcome metadata, including the resolved snapshot ID, before removing the Restore Job or trigger. Restore state is not represented by overloading backup-specific fields.
 
 ### Restore-Only Mode
 Using the `--restore-only` CLI flag (or `restoreOnly: true` Jsonnet config), you can run the orchestrator in a mode that skips regular backups and only processes pending manual restore triggers or auto-restores. This is particularly useful for cluster bootstrapping or emergency restores.

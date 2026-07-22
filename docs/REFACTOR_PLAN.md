@@ -20,7 +20,7 @@ each phase.
 
 | Phase | Description | Status |
 |---|---|---|
-| 0 | Record and maintain the behavioral contract | Ready |
+| 0 | Record and maintain the behavioral contract | Complete |
 | 1 | Extract configuration and process wiring | Pending |
 | 2 | Centralize metadata, identity, time, and runner protocols | Pending |
 | 3 | Deduplicate resource and Job builders | Pending |
@@ -545,6 +545,20 @@ metadata. No database or local state file will be introduced.
 Per-namespace NFS PV/PVC resources are retained across normal runs and removed
 only through explicit managed cleanup. This avoids per-run PV finalizer and
 rebinding races.
+
+### 2026-07-21: Active Restic runners share one concurrency budget
+
+Backup, verification, and restore Jobs all consume the same configured runner
+capacity, including Jobs discovered after restart. Existing Jobs are reattached
+when the configured limit is reduced, but no new runner starts until capacity
+is available.
+
+### 2026-07-21: Durable, identity-based results precede cleanup
+
+Backup and restore results include the exact Restic snapshot identity. Runner
+outcomes are durably recorded on the source PVC before their supporting
+ephemeral resources are deleted; failed finalization preserves that evidence
+for retry.
 
 ### 2026-07-21: Test coverage is a separate pass
 
