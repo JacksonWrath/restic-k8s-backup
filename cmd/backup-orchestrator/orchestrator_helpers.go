@@ -192,7 +192,3 @@ func pollValueWithContext[T any](ctx context.Context, interval time.Duration, fn
 		}
 	}
 }
-
-func stringPtr(v string) *string {
-	return &v
-}

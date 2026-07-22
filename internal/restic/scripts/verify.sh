@@ -1,0 +1,17 @@
+set -euo pipefail
+if [ "${MUTATE_VERIFICATION_SNAPSHOT:-false}" = "true" ]; then
+  echo "Mutating snapshot clone before restore verification (test mode)..."
+  printf 'corrupted snapshot sentinel\n' > /snapshot/configs/restore-check.txt
+  sync
+fi
+rm -rf /restore-target/data
+mkdir -p /restore-target
+restic -r "$RESTIC_REPOSITORY" restore latest --target /restore-target
+if [ ! -d /restore-target/data ]; then
+  echo "restic restore did not recreate /restore-target/data" >&2
+  exit "$RESTIC_EXIT_FAILURE"
+fi
+if ! diff -qr /snapshot /restore-target/data; then
+  echo "[RESTORE_VERIFICATION_FAILED] restored data does not match snapshot marker" >&2
+  exit "$RESTIC_EXIT_VERIFICATION_MISMATCH"
+fi

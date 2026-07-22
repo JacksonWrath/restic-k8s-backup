@@ -127,27 +127,6 @@ func TestRunDryRunDoesNotLoadResticPassword(t *testing.T) {
 	}
 }
 
-func TestRestoreScript(t *testing.T) {
-	t.Parallel()
-
-	o := &Orchestrator{}
-	scriptLatest := o.restoreScript("latest")
-	if !strings.Contains(scriptLatest, "SNAPSHOT_ID=\"latest\"") {
-		t.Errorf("expected script to contain SNAPSHOT_ID=\"latest\", got:\n%s", scriptLatest)
-	}
-	if !strings.Contains(scriptLatest, "snapshots --latest 1 --json") {
-		t.Errorf("expected script to resolve latest snapshot, got:\n%s", scriptLatest)
-	}
-
-	scriptSpecific := o.restoreScript("abc123xyz")
-	if !strings.Contains(scriptSpecific, "SNAPSHOT_ID=\"abc123xyz\"") {
-		t.Errorf("expected script to contain specific SNAPSHOT_ID, got:\n%s", scriptSpecific)
-	}
-	if !strings.Contains(scriptSpecific, "restore \"$SNAPSHOT_ID\" --target /target") {
-		t.Errorf("expected script to run restore with resolved SNAPSHOT_ID, got:\n%s", scriptSpecific)
-	}
-}
-
 func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 	t.Parallel()
 
@@ -156,6 +135,39 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 	if err := o.runRestoreJob(context.Background(), pvc, pipeline.Identity{}, `latest"; touch /tmp/injected`, "restore-data"); err == nil || !strings.Contains(err.Error(), "invalid "+restoreTriggerAnnotation) {
 		t.Fatalf("runRestoreJob error = %v, want invalid restore selector", err)
 	}
+}
+
+func TestRunRestoreJobPassesValidatedSelectorThroughEnvironment(t *testing.T) {
+	t.Parallel()
+
+	client := fake.NewSimpleClientset()
+	o := &Orchestrator{
+		k8sClient: client,
+		config: config.Config{
+			ResticImage: "restic:test",
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{PipelineID: "pipeline-1", SourcePVC: pvc.Name, Operation: pipeline.OperationRestore}
+	if err := o.runRestoreJob(context.Background(), pvc, identity, "abc123", "restore-data"); err != nil {
+		t.Fatalf("runRestoreJob returned error: %v", err)
+	}
+
+	job, err := client.BatchV1().Jobs(pvc.Namespace).Get(context.Background(), "restore-data", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get restore Job: %v", err)
+	}
+	container := job.Spec.Template.Spec.Containers[0]
+	if strings.Contains(container.Args[0], "abc123") {
+		t.Fatalf("restore selector was interpolated into shell source:\n%s", container.Args[0])
+	}
+	for _, env := range container.Env {
+		if env.Name == "RESTIC_SNAPSHOT_ID" && env.Value == "abc123" {
+			return
+		}
+	}
+	t.Fatalf("RESTIC_SNAPSHOT_ID=abc123 not found in restore Job environment: %#v", container.Env)
 }
 
 func TestResticRepositoryPathUsesNFSShareRoot(t *testing.T) {
@@ -167,34 +179,6 @@ func TestResticRepositoryPathUsesNFSShareRoot(t *testing.T) {
 
 	if got, want := resticRepositoryPath(pvc), "/mnt/restic-nfs/app-data"; got != want {
 		t.Errorf("resticRepositoryPath() = %q, want %q", got, want)
-	}
-}
-
-func TestResticScriptSafetyCheck(t *testing.T) {
-	t.Parallel()
-
-	o := &Orchestrator{
-		config: config.Config{
-			ClusterName: "test-cluster",
-		},
-	}
-	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pvc",
-			Namespace: "test-ns",
-		},
-	}
-	settings := PVCSettings{
-		KeepDaily:  7,
-		KeepWeekly: 4,
-	}
-
-	script := o.resticScript(pvc, settings)
-	if !strings.Contains(script, "CHECK_EMPTY_SAFETY") {
-		t.Errorf("expected script to contain CHECK_EMPTY_SAFETY logic, got:\n%s", script)
-	}
-	if !strings.Contains(script, "exit 10") || !strings.Contains(script, "exit 11") {
-		t.Errorf("expected script to contain empty/non-empty exit codes, got:\n%s", script)
 	}
 }
 

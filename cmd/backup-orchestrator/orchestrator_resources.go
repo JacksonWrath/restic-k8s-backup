@@ -23,24 +23,10 @@ func (o *Orchestrator) createSnapshot(ctx context.Context, pvc *corev1.Persisten
 	}
 
 	metadata := o.metadataFor(identity, pipeline.StageSnapshot, kube.Relationships{SnapshotName: snapshotName})
-	snapshot := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "snapshot.storage.k8s.io/v1",
-			"kind":       "VolumeSnapshot",
-			"metadata": map[string]any{
-				"name":        snapshotName,
-				"namespace":   pvc.Namespace,
-				"labels":      metadata.Labels,
-				"annotations": metadata.Annotations,
-			},
-			"spec": map[string]any{
-				"source": map[string]any{
-					"persistentVolumeClaimName": pvc.Name,
-				},
-				"volumeSnapshotClassName": settings.SnapshotClass,
-			},
-		},
-	}
+	snapshot := kube.BuildVolumeSnapshot(kube.VolumeSnapshotSpec{
+		Name: snapshotName, Namespace: pvc.Namespace, SourcePVCName: pvc.Name,
+		SnapshotClass: settings.SnapshotClass, Metadata: metadata,
+	})
 
 	_, err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(pvc.Namespace).Create(ctx, snapshot, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
@@ -86,36 +72,16 @@ func (o *Orchestrator) createClonePVC(ctx context.Context, sourcePVC *corev1.Per
 		return nil
 	}
 
-	storageClass := sourcePVC.Spec.StorageClassName
-	mode := corev1.PersistentVolumeFilesystem
-	if sourcePVC.Spec.VolumeMode != nil {
-		mode = *sourcePVC.Spec.VolumeMode
-	}
-
 	metadata := o.metadataFor(identity, pipeline.StageClone, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName})
-	clonePVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        cloneName,
-			Namespace:   sourcePVC.Namespace,
-			Labels:      metadata.Labels,
-			Annotations: metadata.Annotations,
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: sourcePVC.Spec.AccessModes,
-			Resources:   sourcePVC.Spec.Resources,
-			VolumeMode:  &mode,
-			DataSource: &corev1.TypedLocalObjectReference{
-				APIGroup: stringPtr("snapshot.storage.k8s.io"),
-				Kind:     "VolumeSnapshot",
-				Name:     snapshotName,
-			},
-		},
-	}
-	if storageClass != nil {
-		clonePVC.Spec.StorageClassName = storageClass
+	clonePVC, err := kube.BuildDerivedPVC(kube.DerivedPVCSpec{
+		Name: cloneName, SourcePVC: sourcePVC, Purpose: kube.DerivedPVCClone,
+		SnapshotName: snapshotName, Metadata: metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("build clone PVC %s: %w", cloneName, err)
 	}
 
-	_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(sourcePVC.Namespace).Create(ctx, clonePVC, metav1.CreateOptions{})
+	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(sourcePVC.Namespace).Create(ctx, clonePVC, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		return nil
 	}
@@ -149,35 +115,20 @@ func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourceP
 		return nil
 	}
 
-	storageClass := sourcePVC.Spec.StorageClassName
-	mode := corev1.PersistentVolumeFilesystem
-	if sourcePVC.Spec.VolumeMode != nil {
-		mode = *sourcePVC.Spec.VolumeMode
-	}
-
 	metadata := o.metadataFor(identity, pipeline.StageVerificationVolume, kube.Relationships{
 		SnapshotName:   snapshotName,
 		ClonePVCName:   cloneName,
 		RestorePVCName: restorePVCName,
 	})
-	restorePVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        restorePVCName,
-			Namespace:   sourcePVC.Namespace,
-			Labels:      metadata.Labels,
-			Annotations: metadata.Annotations,
-		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: sourcePVC.Spec.AccessModes,
-			Resources:   sourcePVC.Spec.Resources,
-			VolumeMode:  &mode,
-		},
-	}
-	if storageClass != nil {
-		restorePVC.Spec.StorageClassName = storageClass
+	restorePVC, err := kube.BuildDerivedPVC(kube.DerivedPVCSpec{
+		Name: restorePVCName, SourcePVC: sourcePVC, Purpose: kube.DerivedPVCVerificationTarget,
+		Metadata: metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("build verification restore PVC %s: %w", restorePVCName, err)
 	}
 
-	_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(sourcePVC.Namespace).Create(ctx, restorePVC, metav1.CreateOptions{})
+	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(sourcePVC.Namespace).Create(ctx, restorePVC, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		return nil
 	}

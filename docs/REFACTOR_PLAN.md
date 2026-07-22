@@ -23,7 +23,7 @@ each phase.
 | 0 | Record and maintain the behavioral contract | Complete |
 | 1 | Extract configuration and process wiring | Complete |
 | 2 | Centralize metadata, identity, time, and runner protocols | Complete |
-| 3 | Deduplicate resource and Job builders | Pending |
+| 3 | Deduplicate resource and Job builders | Complete |
 | 4 | Introduce the Kubernetes facade | Pending |
 | 5 | Replace resource guessing with explicit state reconstruction | Pending |
 | 6 | Separate workflows and transactional finalization | Pending |
@@ -573,3 +573,12 @@ label values are validated and deterministically shortened when necessary.
 Pipeline IDs combine injectable time with a random component, and resource
 names derive from that identity so same-second pipelines cannot collide. Restic
 runner exit codes and structured outcomes are defined in one protocol package.
+
+### 2026-07-22: Resource construction uses typed builders and embedded scripts
+
+VolumeSnapshots, derived PVCs, source PVC annotation patches, and Restic runner
+Jobs are rendered by pure typed builders. Runner stages declare their expected
+result protocol, while shared Job/Pod policy, Restic environment, and NFS volume
+construction remain centralized. Backup, verification, and restore shell logic
+is embedded from static scripts; validated dynamic values reach those scripts
+only through environment variables.

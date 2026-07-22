@@ -1,0 +1,93 @@
+package restic
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	corev1 "k8s.io/api/core/v1"
+)
+
+func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		stage       pipeline.Stage
+		expectation ResultExpectation
+	}{
+		{stage: pipeline.StageBackup, expectation: ExpectExitCode},
+		{stage: pipeline.StageVerification, expectation: ExpectJobSuccess},
+		{stage: pipeline.StageRestore, expectation: ExpectRestoreSnapshotID},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(string(test.stage), func(t *testing.T) {
+			t.Parallel()
+			job, err := BuildRunnerJob(RunnerSpec{
+				Name: "runner", Namespace: "apps", Image: "restic:test", ContainerName: "restic",
+				Stage: test.stage, Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test.stage)}},
+				Script: Script(test.stage), ResultExpectation: test.expectation,
+			})
+			if err != nil {
+				t.Fatalf("BuildRunnerJob returned error: %v", err)
+			}
+			if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 {
+				t.Fatalf("backoff limit = %#v, want 0", job.Spec.BackoffLimit)
+			}
+			if job.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != 3600 {
+				t.Fatalf("TTL = %#v, want 3600", job.Spec.TTLSecondsAfterFinished)
+			}
+			pod := job.Spec.Template.Spec
+			if pod.RestartPolicy != corev1.RestartPolicyNever || len(pod.Containers) != 1 {
+				t.Fatalf("unexpected common pod policy: %#v", pod)
+			}
+			if got := pod.Containers[0].Command; len(got) != 2 || got[0] != "/bin/sh" || got[1] != "-c" {
+				t.Fatalf("command = %#v, want /bin/sh -c", got)
+			}
+		})
+	}
+}
+
+func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {
+	t.Parallel()
+
+	backup := Script(pipeline.StageBackup)
+	for _, variable := range []string{"$RESTIC_HOST", "$TARGET_NS", "$TARGET_PVC", "$KEEP_DAILY", "$KEEP_WEEKLY"} {
+		if !strings.Contains(backup, variable) {
+			t.Errorf("backup script does not reference %s", variable)
+		}
+	}
+	restore := Script(pipeline.StageRestore)
+	if !strings.Contains(restore, `SNAPSHOT_ID="$RESTIC_SNAPSHOT_ID"`) {
+		t.Errorf("restore script does not read the validated selector from RESTIC_SNAPSHOT_ID")
+	}
+	if strings.Contains(restore, `SNAPSHOT_ID="latest"`) {
+		t.Errorf("restore script contains an interpolated selector")
+	}
+}
+
+func TestCommonEnvironmentUsesNamedProtocolExitCodes(t *testing.T) {
+	t.Parallel()
+
+	environment := CommonEnvironment(EnvironmentSpec{})
+	want := map[string]string{
+		"RESTIC_EXIT_SUCCESS":                     strconv.Itoa(int(ExitCodeSuccess)),
+		"RESTIC_EXIT_REPOSITORY_EXISTS_EMPTY":     strconv.Itoa(int(ExitCodeRepositoryExistsEmpty)),
+		"RESTIC_EXIT_REPOSITORY_EXISTS_NOT_EMPTY": strconv.Itoa(int(ExitCodeRepositoryExistsNotEmpty)),
+		"RESTIC_EXIT_FAILURE":                     strconv.Itoa(int(ExitCodeFailure)),
+		"RESTIC_EXIT_VERIFICATION_MISMATCH":       strconv.Itoa(int(ExitCodeVerificationMismatch)),
+	}
+	for _, env := range environment {
+		if value, found := want[env.Name]; found {
+			if env.Value != value {
+				t.Errorf("%s = %q, want %q", env.Name, env.Value, value)
+			}
+			delete(want, env.Name)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing protocol environment variables: %v", want)
+	}
+}

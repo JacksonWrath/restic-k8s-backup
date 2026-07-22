@@ -4,11 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,78 +29,44 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 		return nil
 	}
 
-	backoffLimit := int32(0)
-	ttlSeconds := int32(3600)
 	metadata := o.metadataFor(identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName})
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        jobName,
-			Namespace:   pvc.Namespace,
-			Labels:      metadata.Labels,
-			Annotations: metadata.Annotations,
-		},
-		Spec: batchv1.JobSpec{
-			BackoffLimit:            &backoffLimit,
-			TTLSecondsAfterFinished: &ttlSeconds,
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: metadata.Labels,
-				},
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					Containers: []corev1.Container{
-						{
-							Name:            "restic",
-							Image:           o.config.ResticImage,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command:         []string{"/bin/sh", "-c"},
-							Args: []string{
-								o.resticScript(pvc, settings),
-							},
-							Env: func() []corev1.EnvVar {
-								env := []corev1.EnvVar{
-									{Name: "TARGET_NS", Value: pvc.Namespace},
-									{Name: "TARGET_PVC", Value: pvc.Name},
-									{Name: "RESTIC_REPOSITORY", Value: resticRepositoryPath(pvc)},
-									{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
-								}
-								if checkEmptySafety {
-									env = append(env, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
-								}
-								if o.config.RestoreOnly {
-									env = append(env, corev1.EnvVar{Name: "RESTORE_ONLY", Value: "true"})
-								}
-								return env
-							}(),
-							VolumeMounts: []corev1.VolumeMount{
-								{Name: "clone-data", MountPath: "/data", ReadOnly: true},
-								{Name: "nfs-data", MountPath: "/mnt/restic-nfs"},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "clone-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-									ClaimName: cloneName,
-									ReadOnly:  !o.config.TestHooks.MutateVerificationSnapshot,
-								},
-							},
-						},
-						{
-							Name: "nfs-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup-nfs-pvc"},
-							},
-						},
-					},
-				},
-			},
-		},
+	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
+		TargetNamespace: pvc.Namespace,
+		TargetPVC:       pvc.Name,
+		Repository:      resticRepositoryPath(pvc),
+		Password:        o.resticPassword,
+	})
+	environment = append(environment,
+		corev1.EnvVar{Name: "RESTIC_HOST", Value: o.config.ClusterName},
+		corev1.EnvVar{Name: "KEEP_DAILY", Value: strconv.Itoa(settings.KeepDaily)},
+		corev1.EnvVar{Name: "KEEP_WEEKLY", Value: strconv.Itoa(settings.KeepWeekly)},
+	)
+	if checkEmptySafety {
+		environment = append(environment, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
+	}
+	if o.config.RestoreOnly {
+		environment = append(environment, corev1.EnvVar{Name: "RESTORE_ONLY", Value: "true"})
 	}
 
-	_, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
+	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
+		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
+		ContainerName: "restic", Stage: pipeline.StageBackup, Metadata: metadata,
+		Script: restic.Script(pipeline.StageBackup), Environment: environment,
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "clone-data", MountPath: "/data", ReadOnly: true},
+			restic.NFSVolumeMount(),
+		},
+		Volumes: []corev1.Volume{
+			restic.PVCVolume("clone-data", cloneName, !o.config.TestHooks.MutateVerificationSnapshot),
+			restic.NFSVolume("backup-nfs-pvc"),
+		},
+		ResultExpectation: restic.ExpectExitCode,
+	})
+	if err != nil {
+		return fmt.Errorf("build backup Job %s: %w", jobName, err)
+	}
+
+	_, err = o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		return nil
 	}
@@ -116,80 +82,41 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		return nil
 	}
 
-	backoffLimit := int32(0)
-	ttlSeconds := int32(3600)
 	metadata := o.metadataFor(identity, pipeline.StageVerification, kube.Relationships{
 		SnapshotName:   snapshotName,
 		ClonePVCName:   cloneName,
 		RestorePVCName: restorePVCName,
 	})
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        jobName,
-			Namespace:   pvc.Namespace,
-			Labels:      metadata.Labels,
-			Annotations: metadata.Annotations,
+	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
+		TargetNamespace: pvc.Namespace,
+		TargetPVC:       pvc.Name,
+		Repository:      resticRepositoryPath(pvc),
+		Password:        o.resticPassword,
+	})
+	if o.config.TestHooks.MutateVerificationSnapshot {
+		environment = append(environment, corev1.EnvVar{Name: "MUTATE_VERIFICATION_SNAPSHOT", Value: "true"})
+	}
+	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
+		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
+		ContainerName: "verify-restore", Stage: pipeline.StageVerification, Metadata: metadata,
+		Script: restic.Script(pipeline.StageVerification), Environment: environment,
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "clone-data", MountPath: "/snapshot", ReadOnly: !o.config.TestHooks.MutateVerificationSnapshot},
+			{Name: "restore-data", MountPath: "/restore-target"},
+			restic.NFSVolumeMount(),
 		},
-		Spec: batchv1.JobSpec{
-			BackoffLimit:            &backoffLimit,
-			TTLSecondsAfterFinished: &ttlSeconds,
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: metadata.Labels,
-				},
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					Containers: []corev1.Container{
-						{
-							Name:            "verify-restore",
-							Image:           o.config.ResticImage,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command:         []string{"/bin/sh", "-c"},
-							Args: []string{
-								o.restoreVerificationScript(),
-							},
-							Env: []corev1.EnvVar{
-								{Name: "TARGET_NS", Value: pvc.Namespace},
-								{Name: "TARGET_PVC", Value: pvc.Name},
-								{Name: "RESTIC_REPOSITORY", Value: resticRepositoryPath(pvc)},
-								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
-							},
-							VolumeMounts: []corev1.VolumeMount{
-								{Name: "clone-data", MountPath: "/snapshot", ReadOnly: !o.config.TestHooks.MutateVerificationSnapshot},
-								{Name: "restore-data", MountPath: "/restore-target"},
-								{Name: "nfs-data", MountPath: "/mnt/restic-nfs"},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "clone-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-									ClaimName: cloneName,
-									ReadOnly:  !o.config.TestHooks.MutateVerificationSnapshot,
-								},
-							},
-						},
-						{
-							Name: "restore-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: restorePVCName},
-							},
-						},
-						{
-							Name: "nfs-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup-nfs-pvc"},
-							},
-						},
-					},
-				},
-			},
+		Volumes: []corev1.Volume{
+			restic.PVCVolume("clone-data", cloneName, !o.config.TestHooks.MutateVerificationSnapshot),
+			restic.PVCVolume("restore-data", restorePVCName, false),
+			restic.NFSVolume("backup-nfs-pvc"),
 		},
+		ResultExpectation: restic.ExpectJobSuccess,
+	})
+	if err != nil {
+		return fmt.Errorf("build verification Job %s: %w", jobName, err)
 	}
 
-	_, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
+	_, err = o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		return nil
 	}
@@ -398,15 +325,9 @@ func (o *Orchestrator) stampSourcePVCSucceeded(ctx context.Context, pvc *corev1.
 		annotations[lastRestoreValidationAt] = o.now().Format(time.RFC3339)
 	}
 
-	payload := map[string]any{
-		"metadata": map[string]any{
-			"annotations": annotations,
-		},
-	}
-
-	body, err := json.Marshal(payload)
+	body, err := kube.BuildAnnotationMergePatch(annotations)
 	if err != nil {
-		return fmt.Errorf("marshal PVC patch: %w", err)
+		return fmt.Errorf("build source PVC success patch: %w", err)
 	}
 
 	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, body, metav1.PatchOptions{})
@@ -414,68 +335,6 @@ func (o *Orchestrator) stampSourcePVCSucceeded(ctx context.Context, pvc *corev1.
 		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
 	}
 	return nil
-}
-
-func (o *Orchestrator) resticScript(pvc *corev1.PersistentVolumeClaim, settings PVCSettings) string {
-	var buf bytes.Buffer
-	buf.WriteString("set -euo pipefail\n")
-	buf.WriteString("mkdir -p \"$RESTIC_REPOSITORY\"\n")
-	buf.WriteString("REPO_EXISTS=false\n")
-	buf.WriteString("if restic -r \"$RESTIC_REPOSITORY\" cat config >/dev/null 2>&1; then\n")
-	buf.WriteString("  REPO_EXISTS=true\n")
-	buf.WriteString("fi\n")
-	buf.WriteString("if [ \"$REPO_EXISTS\" = \"false\" ]; then\n")
-	buf.WriteString("  if [ \"${RESTORE_ONLY:-false}\" = \"true\" ]; then\n")
-	buf.WriteString("    echo \"Restore-only mode and repository does not exist. Skipping backup.\"\n")
-	buf.WriteString(fmt.Sprintf("    exit %d\n", restic.ExitCodeSuccess))
-	buf.WriteString("  fi\n")
-	buf.WriteString("  echo \"Initializing new restic repository...\"\n")
-	buf.WriteString("  restic -r \"$RESTIC_REPOSITORY\" init\n")
-	buf.WriteString("elif [ \"${CHECK_EMPTY_SAFETY:-false}\" = \"true\" ]; then\n")
-	buf.WriteString("  IS_EMPTY=true\n")
-	buf.WriteString("  if [ -d /data ]; then\n")
-	buf.WriteString("    FILE_COUNT=$(find /data -mindepth 1 -maxdepth 1 ! -name 'lost+found' | wc -l)\n")
-	buf.WriteString("    if [ \"$FILE_COUNT\" -ne 0 ]; then\n")
-	buf.WriteString("      IS_EMPTY=false\n")
-	buf.WriteString("    fi\n")
-	buf.WriteString("  fi\n")
-	buf.WriteString("  if [ \"$IS_EMPTY\" = \"true\" ]; then\n")
-	buf.WriteString("    echo \"SAFETY_CHECK: REPO_EXISTS_AND_PVC_EMPTY\"\n")
-	buf.WriteString(fmt.Sprintf("    exit %d\n", restic.ExitCodeRepositoryExistsEmpty))
-	buf.WriteString("  else\n")
-	buf.WriteString("    echo \"SAFETY_CHECK: REPO_EXISTS_AND_PVC_NOT_EMPTY\"\n")
-	buf.WriteString(fmt.Sprintf("    exit %d\n", restic.ExitCodeRepositoryExistsNotEmpty))
-	buf.WriteString("  fi\n")
-	buf.WriteString("fi\n")
-	buf.WriteString("if [ \"${RESTORE_ONLY:-false}\" = \"true\" ]; then\n")
-	buf.WriteString("  echo \"Restore-only mode: skipping backup execution.\"\n")
-	buf.WriteString(fmt.Sprintf("  exit %d\n", restic.ExitCodeSuccess))
-	buf.WriteString("fi\n")
-	buf.WriteString(fmt.Sprintf("restic -r \"$RESTIC_REPOSITORY\" backup /data --host %q --tag %q --tag %q\n", o.config.ClusterName, pvc.Namespace, pvc.Name))
-	buf.WriteString(fmt.Sprintf("restic -r \"$RESTIC_REPOSITORY\" forget --keep-daily %d --keep-weekly %d --prune\n", settings.KeepDaily, settings.KeepWeekly))
-	return buf.String()
-}
-
-func (o *Orchestrator) restoreVerificationScript() string {
-	var buf bytes.Buffer
-	buf.WriteString("set -euo pipefail\n")
-	if o.config.TestHooks.MutateVerificationSnapshot {
-		buf.WriteString("echo \"Mutating snapshot clone before restore verification (test mode)...\"\n")
-		buf.WriteString("printf 'corrupted snapshot sentinel\\n' > /snapshot/configs/restore-check.txt\n")
-		buf.WriteString("sync\n")
-	}
-	buf.WriteString("rm -rf /restore-target/data\n")
-	buf.WriteString("mkdir -p /restore-target\n")
-	buf.WriteString("restic -r \"$RESTIC_REPOSITORY\" restore latest --target /restore-target\n")
-	buf.WriteString("if [ ! -d /restore-target/data ]; then\n")
-	buf.WriteString("  echo \"restic restore did not recreate /restore-target/data\" >&2\n")
-	buf.WriteString(fmt.Sprintf("  exit %d\n", restic.ExitCodeFailure))
-	buf.WriteString("fi\n")
-	buf.WriteString("if ! diff -qr /snapshot /restore-target/data; then\n")
-	buf.WriteString("  echo \"[RESTORE_VERIFICATION_FAILED] restored data does not match snapshot marker\" >&2\n")
-	buf.WriteString(fmt.Sprintf("  exit %d\n", restic.ExitCodeVerificationMismatch))
-	buf.WriteString("fi\n")
-	return buf.String()
 }
 
 func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotID, jobName string) error {
@@ -487,69 +346,33 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 		return nil
 	}
 
-	backoffLimit := int32(0)
-	ttlSeconds := int32(3600)
 	metadata := o.metadataFor(identity, pipeline.StageRestore, kube.Relationships{SnapshotName: snapshotID})
-	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        jobName,
-			Namespace:   pvc.Namespace,
-			Labels:      metadata.Labels,
-			Annotations: metadata.Annotations,
+	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
+		TargetNamespace: pvc.Namespace,
+		TargetPVC:       pvc.Name,
+		Repository:      resticRepositoryPath(pvc),
+		Password:        o.resticPassword,
+	})
+	environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: snapshotID})
+	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
+		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
+		ContainerName: "restic", Stage: pipeline.StageRestore, Metadata: metadata,
+		Script: restic.Script(pipeline.StageRestore), Environment: environment,
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "target-data", MountPath: "/target"},
+			restic.NFSVolumeMount(),
 		},
-		Spec: batchv1.JobSpec{
-			BackoffLimit:            &backoffLimit,
-			TTLSecondsAfterFinished: &ttlSeconds,
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: metadata.Labels,
-				},
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					Containers: []corev1.Container{
-						{
-							Name:            "restic",
-							Image:           o.config.ResticImage,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command:         []string{"/bin/sh", "-c"},
-							Args: []string{
-								o.restoreScript(snapshotID),
-							},
-							Env: []corev1.EnvVar{
-								{Name: "TARGET_NS", Value: pvc.Namespace},
-								{Name: "TARGET_PVC", Value: pvc.Name},
-								{Name: "RESTIC_REPOSITORY", Value: resticRepositoryPath(pvc)},
-								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
-							},
-							VolumeMounts: []corev1.VolumeMount{
-								{Name: "target-data", MountPath: "/target"},
-								{Name: "nfs-data", MountPath: "/mnt/restic-nfs"},
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "target-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-									ClaimName: pvc.Name,
-									ReadOnly:  false,
-								},
-							},
-						},
-						{
-							Name: "nfs-data",
-							VolumeSource: corev1.VolumeSource{
-								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backup-nfs-pvc"},
-							},
-						},
-					},
-				},
-			},
+		Volumes: []corev1.Volume{
+			restic.PVCVolume("target-data", pvc.Name, false),
+			restic.NFSVolume("backup-nfs-pvc"),
 		},
+		ResultExpectation: restic.ExpectRestoreSnapshotID,
+	})
+	if err != nil {
+		return fmt.Errorf("build restore Job %s: %w", jobName, err)
 	}
 
-	_, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
+	_, err = o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
 		return nil
 	}
@@ -561,21 +384,6 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 
 func resticRepositoryPath(pvc *corev1.PersistentVolumeClaim) string {
 	return "/mnt/restic-nfs/" + pvc.Namespace + "-" + pvc.Name
-}
-
-func (o *Orchestrator) restoreScript(snapshotID string) string {
-	var buf bytes.Buffer
-	buf.WriteString("set -euo pipefail\n")
-	buf.WriteString("SNAPSHOT_ID=\"" + snapshotID + "\"\n")
-	buf.WriteString("if [ \"$SNAPSHOT_ID\" = \"latest\" ]; then\n")
-	buf.WriteString("  SNAPSHOT_ID=$(restic -r \"$RESTIC_REPOSITORY\" snapshots --latest 1 --json | grep -o '\"id\":\"[^\"]*' | head -n 1 | cut -d'\"' -f4)\n")
-	buf.WriteString("fi\n")
-	buf.WriteString("echo \"Resolving restore snapshot ID to: $SNAPSHOT_ID\"\n")
-	buf.WriteString("restic -r \"$RESTIC_REPOSITORY\" restore \"$SNAPSHOT_ID\" --target /target\n")
-	buf.WriteString("echo \"Tagging snapshot with restore timestamp...\"\n")
-	buf.WriteString("restic -r \"$RESTIC_REPOSITORY\" tag --add \"restored-at:$(date -Iseconds)\" \"$SNAPSHOT_ID\"\n")
-	buf.WriteString("echo \"RESTORE_SUCCESS_SNAPSHOT_ID: $SNAPSHOT_ID\"\n")
-	return buf.String()
 }
 
 func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state *PipelineState, hasTrigger bool) error {
@@ -673,35 +481,18 @@ func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.Persi
 		lastRestoreTimestampAnnotation: o.now().Format(time.RFC3339),
 	}
 
-	payloadAnnotations := map[string]any{
-		restoreTriggerAnnotation: nil,
-	}
-
 	if succeeded {
 		annotations[lastRestoreSnapshotAnnotation] = resolvedSnapshotID
 		annotations[lastBackupAtAnnotation] = o.now().Format(time.RFC3339)
 		annotations[lastBackupStatusAnnotation] = "Succeeded"
 		annotations[lastBackupRunAnnotation] = "restored-from-" + resolvedSnapshotID
-		payloadAnnotations[lastRestoreTimestampAnnotation] = annotations[lastRestoreTimestampAnnotation]
-		payloadAnnotations[lastRestoreSnapshotAnnotation] = annotations[lastRestoreSnapshotAnnotation]
-		payloadAnnotations[lastBackupAtAnnotation] = annotations[lastBackupAtAnnotation]
-		payloadAnnotations[lastBackupStatusAnnotation] = annotations[lastBackupStatusAnnotation]
-		payloadAnnotations[lastBackupRunAnnotation] = annotations[lastBackupRunAnnotation]
 	} else {
 		annotations[lastRestoreSnapshotAnnotation] = "failed-to-restore-" + triggerVal
-		payloadAnnotations[lastRestoreTimestampAnnotation] = annotations[lastRestoreTimestampAnnotation]
-		payloadAnnotations[lastRestoreSnapshotAnnotation] = annotations[lastRestoreSnapshotAnnotation]
 	}
 
-	payload := map[string]any{
-		"metadata": map[string]any{
-			"annotations": payloadAnnotations,
-		},
-	}
-
-	body, err := json.Marshal(payload)
+	body, err := kube.BuildAnnotationMergePatch(annotations, restoreTriggerAnnotation)
 	if err != nil {
-		return fmt.Errorf("marshal PVC patch: %w", err)
+		return fmt.Errorf("build restore result PVC patch: %w", err)
 	}
 
 	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, body, metav1.PatchOptions{})
