@@ -21,7 +21,7 @@ each phase.
 | Phase | Description | Status |
 |---|---|---|
 | 0 | Record and maintain the behavioral contract | Complete |
-| 1 | Extract configuration and process wiring | Pending |
+| 1 | Extract configuration and process wiring | Complete |
 | 2 | Centralize metadata, identity, time, and runner protocols | Pending |
 | 3 | Deduplicate resource and Job builders | Pending |
 | 4 | Introduce the Kubernetes facade | Pending |

@@ -11,7 +11,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
-COPY cmd ./cmd
+# Copy the module source after downloading dependencies so new internal or
+# shared packages (and embedded assets) are included without another
+# Dockerfile change. Non-build repository content is excluded by .dockerignore.
+COPY . .
 
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /out/backup-orchestrator ./cmd/backup-orchestrator
 

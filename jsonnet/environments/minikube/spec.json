@@ -6,7 +6,7 @@
     "namespace": "environments/minikube/main.jsonnet"
   },
   "spec": {
-    "apiServer": "https://127.0.0.1:54120",
+    "apiServer": "https://127.0.0.1:56315",
     "namespace": "default",
     "resourceDefaults": {},
     "expectVersions": {}

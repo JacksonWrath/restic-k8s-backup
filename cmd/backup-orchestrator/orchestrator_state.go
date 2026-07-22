@@ -74,8 +74,8 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		return &PipelineState{
 			State:                      state,
 			SnapshotName:               job.Labels[snapshotNameLabel],
-			ClonePvcName:               job.Labels[clonePVCNameLabel],
-			VerificationRestorePvcName: job.Labels[restorePVCNameLabel],
+			ClonePVCName:               job.Labels[clonePVCNameLabel],
+			VerificationRestorePVCName: job.Labels[restorePVCNameLabel],
 			VerificationJobName:        job.Name,
 			VerificationJobSucceeded:   succeeded,
 		}, nil
@@ -101,8 +101,8 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		return &PipelineState{
 			State:                      StateVerificationRestoreOnly,
 			SnapshotName:               restorePVC.Labels[snapshotNameLabel],
-			ClonePvcName:               restorePVC.Labels[clonePVCNameLabel],
-			VerificationRestorePvcName: restorePVC.Name,
+			ClonePVCName:               restorePVC.Labels[clonePVCNameLabel],
+			VerificationRestorePVCName: restorePVC.Name,
 		}, nil
 	}
 
@@ -131,7 +131,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		return &PipelineState{
 			State:              state,
 			SnapshotName:       job.Labels[snapshotNameLabel],
-			ClonePvcName:       job.Labels[clonePVCNameLabel],
+			ClonePVCName:       job.Labels[clonePVCNameLabel],
 			BackupJobName:      job.Name,
 			BackupJobSucceeded: succeeded,
 		}, nil
@@ -157,7 +157,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		return &PipelineState{
 			State:        StateCloneOnly,
 			SnapshotName: clone.Labels[snapshotNameLabel],
-			ClonePvcName: clone.Name,
+			ClonePVCName: clone.Name,
 		}, nil
 	}
 

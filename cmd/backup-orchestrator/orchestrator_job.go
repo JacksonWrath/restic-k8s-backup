@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -80,7 +81,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 							VolumeSource: corev1.VolumeSource{
 								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 									ClaimName: cloneName,
-									ReadOnly:  !o.config.TestMutateVerificationSnapshot,
+									ReadOnly:  !o.config.TestHooks.MutateVerificationSnapshot,
 								},
 							},
 						},
@@ -154,7 +155,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
 							},
 							VolumeMounts: []corev1.VolumeMount{
-								{Name: "clone-data", MountPath: "/snapshot", ReadOnly: !o.config.TestMutateVerificationSnapshot},
+								{Name: "clone-data", MountPath: "/snapshot", ReadOnly: !o.config.TestHooks.MutateVerificationSnapshot},
 								{Name: "restore-data", MountPath: "/restore-target"},
 								{Name: "nfs-data", MountPath: "/mnt/restic-nfs"},
 							},
@@ -166,7 +167,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 							VolumeSource: corev1.VolumeSource{
 								PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 									ClaimName: cloneName,
-									ReadOnly:  !o.config.TestMutateVerificationSnapshot,
+									ReadOnly:  !o.config.TestHooks.MutateVerificationSnapshot,
 								},
 							},
 						},
@@ -459,7 +460,7 @@ const ExitCodeVerificationMismatch = 42
 func (o *Orchestrator) restoreVerificationScript() string {
 	var buf bytes.Buffer
 	buf.WriteString("set -euo pipefail\n")
-	if o.config.TestMutateVerificationSnapshot {
+	if o.config.TestHooks.MutateVerificationSnapshot {
 		buf.WriteString("echo \"Mutating snapshot clone before restore verification (test mode)...\"\n")
 		buf.WriteString("printf 'corrupted snapshot sentinel\\n' > /snapshot/configs/restore-check.txt\n")
 		buf.WriteString("sync\n")
@@ -479,6 +480,9 @@ func (o *Orchestrator) restoreVerificationScript() string {
 }
 
 func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, snapshotID, jobName string) error {
+	if err := config.ValidateRestoreSelector(snapshotID); err != nil {
+		return fmt.Errorf("invalid %s value %q: %w", restoreTriggerAnnotation, snapshotID, err)
+	}
 	o.logger.Info("creating restic restore Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
 	if o.config.DryRun {
 		return nil
@@ -486,11 +490,6 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 
 	backoffLimit := int32(0)
 	ttlSeconds := int32(3600)
-	labelSnap := snapshotID
-	if len(labelSnap) > 63 {
-		labelSnap = labelSnap[:63]
-	}
-
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        jobName,

@@ -19,8 +19,8 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		"namespace", namespace,
 		"backupJob", state.BackupJobName,
 		"verificationJob", state.VerificationJobName,
-		"clonePVC", state.ClonePvcName,
-		"verificationRestorePVC", state.VerificationRestorePvcName,
+		"clonePVC", state.ClonePVCName,
+		"verificationRestorePVC", state.VerificationRestorePVCName,
 		"snapshot", state.SnapshotName,
 		"preserveVerificationArtifacts", opts.PreserveVerificationArtifacts,
 	)
@@ -57,36 +57,36 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		}
 	}
 
-	if state.VerificationRestorePvcName != "" {
+	if state.VerificationRestorePVCName != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving failed verification restore PVC for inspection", "namespace", namespace, "pvc", state.VerificationRestorePvcName)
+			o.logger.Warn("preserving failed verification restore PVC for inspection", "namespace", namespace, "pvc", state.VerificationRestorePVCName)
 		} else {
-			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.VerificationRestorePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("delete verification restore PVC %s: %w", state.VerificationRestorePvcName, err)
+			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.VerificationRestorePVCName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete verification restore PVC %s: %w", state.VerificationRestorePVCName, err)
 			}
 			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
-				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.VerificationRestorePvcName, metav1.GetOptions{})
+				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.VerificationRestorePVCName, metav1.GetOptions{})
 				return apierrors.IsNotFound(err), nil
 			})
 			if err != nil {
-				return fmt.Errorf("timeout waiting for verification restore PVC %s deletion: %w", state.VerificationRestorePvcName, err)
+				return fmt.Errorf("timeout waiting for verification restore PVC %s deletion: %w", state.VerificationRestorePVCName, err)
 			}
 		}
 	}
 
-	if state.ClonePvcName != "" {
+	if state.ClonePVCName != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving failed verification clone PVC for inspection", "namespace", namespace, "pvc", state.ClonePvcName)
+			o.logger.Warn("preserving failed verification clone PVC for inspection", "namespace", namespace, "pvc", state.ClonePVCName)
 		} else {
-			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.ClonePvcName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("delete clone PVC %s: %w", state.ClonePvcName, err)
+			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.ClonePVCName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete clone PVC %s: %w", state.ClonePVCName, err)
 			}
 			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
-				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.ClonePvcName, metav1.GetOptions{})
+				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.ClonePVCName, metav1.GetOptions{})
 				return apierrors.IsNotFound(err), nil
 			})
 			if err != nil {
-				return fmt.Errorf("timeout waiting for clone PVC %s deletion: %w", state.ClonePvcName, err)
+				return fmt.Errorf("timeout waiting for clone PVC %s deletion: %w", state.ClonePVCName, err)
 			}
 		}
 	}

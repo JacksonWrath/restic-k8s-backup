@@ -11,7 +11,7 @@ The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). Thi
 The project layout separates the Go implementation from the deployment configurations:
 
 * **[cmd/backup-orchestrator](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator)**: Contains the Go implementation of the backup orchestrator. It is modularized into separate files covering:
-  - CLI entry point, flag parsing, client initialization ([main.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/main.go))
+  - Process wiring, signal handling, client initialization, logging, and exit status ([main.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/main.go))
   - Main loop and execution workflow ([orchestrator_run.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_run.go))
   - State detection and reconstruction ([orchestrator_state.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_state.go))
   - Kubernetes resource creation ([orchestrator_resources.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_resources.go))
@@ -19,6 +19,7 @@ The project layout separates the Go implementation from the deployment configura
   - Active resources cleanups ([cleanup.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/cleanup.go))
   - Helper functions ([orchestrator_helpers.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_helpers.go))
   - Types and labels configuration ([orchestrator_types.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_types.go))
+* **[internal/config](file:///Users/daleajackson/Developer/restic-k8s-backup/internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
 * **[jsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet)**: Templates defining the `CronJob`, `RBAC` roles, and default configuration parameters used to deploy the backup orchestrator in a production environment.
 * **[testing/minikube](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube)**: Setup configurations, simulated resources, E2E runner scripts, and validation resources for local validation.
 
@@ -46,8 +47,12 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--cleanup-managed-resources`: Runs explicit, ownership-validated cleanup of resources managed by the orchestrator, including stable NFS infrastructure, and exits. Same-named unmanaged resources are left untouched.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
+Configuration is validated before Kubernetes clients are created. Retention values must be non-negative, `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode.
+
 ### Environment Variables
 - `JOB_NAME`: Populated from the parent Kubernetes Job via the Downward API so the orchestrator can detect work already completed in the current run.
+- `POD_NAMESPACE`: Populated through the Downward API and used as the fallback namespace for the shared Restic password Secret.
+- `KUBECONFIG`: Optional out-of-cluster Kubernetes client configuration path.
 - `RESTORE_VERIFICATION_INTERVAL`: Optional Go duration string (for example `24h` or `168h`). When set, the orchestrator periodically verifies recoverability by restoring the exact Restic snapshot ID created by the current backup pipeline into a temporary PVC and comparing it with the source clone before cleanup.
 
 ---

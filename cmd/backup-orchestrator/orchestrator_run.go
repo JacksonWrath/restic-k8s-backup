@@ -17,15 +17,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return o.cleanupAllManagedResources(ctx)
 	}
 
-	if !o.config.DryRun && (o.config.NfsServer == "" || o.config.NfsPath == "") {
-		return errors.New("--nfs-server and --nfs-path are required configuration options")
+	if !o.config.DryRun {
+		password, err := o.loadResticPassword(ctx)
+		if err != nil {
+			return err
+		}
+		o.resticPassword = password
 	}
-
-	password, err := o.loadResticPassword(ctx)
-	if err != nil {
-		return err
-	}
-	o.resticPassword = password
 
 	pvcs, err := o.listBackupPVCs(ctx)
 	if err != nil {
@@ -245,20 +243,20 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 		if err := o.waitForSnapshotReady(ctx, pvc.Namespace, state.SnapshotName); err != nil {
 			return err
 		}
-		state.ClonePvcName = o.resourceName("backup-clone", pvc.Name)
-		if err := o.createClonePVC(ctx, pvc, state.SnapshotName, state.ClonePvcName); err != nil {
+		state.ClonePVCName = o.resourceName("backup-clone", pvc.Name)
+		if err := o.createClonePVC(ctx, pvc, state.SnapshotName, state.ClonePVCName); err != nil {
 			return err
 		}
 		state.State = StateCloneOnly
 	}
 
 	if state.State == StateCloneOnly {
-		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.ClonePvcName); err != nil {
+		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.ClonePVCName); err != nil {
 			return err
 		}
 		state.BackupJobName = o.resourceName("backup-job", pvc.Name)
 		checkEmptySafety := pvc.Annotations == nil || pvc.Annotations[lastBackupAtAnnotation] == ""
-		if err := o.runResticJob(ctx, pvc, settings, state.SnapshotName, state.ClonePvcName, state.BackupJobName, checkEmptySafety); err != nil {
+		if err := o.runResticJob(ctx, pvc, settings, state.SnapshotName, state.ClonePVCName, state.BackupJobName, checkEmptySafety); err != nil {
 			return err
 		}
 		state.State = StateBackupJobActive
@@ -311,8 +309,8 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 		}
 
 		if verifyDue {
-			state.VerificationRestorePvcName = o.resourceName("verify-restore", pvc.Name)
-			if err := o.createVerificationRestorePVC(ctx, pvc, state.SnapshotName, state.ClonePvcName, state.VerificationRestorePvcName); err != nil {
+			state.VerificationRestorePVCName = o.resourceName("verify-restore", pvc.Name)
+			if err := o.createVerificationRestorePVC(ctx, pvc, state.SnapshotName, state.ClonePVCName, state.VerificationRestorePVCName); err != nil {
 				return err
 			}
 			state.State = StateVerificationRestoreOnly
@@ -325,11 +323,11 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	}
 
 	if state.State == StateVerificationRestoreOnly {
-		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.VerificationRestorePvcName); err != nil {
+		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.VerificationRestorePVCName); err != nil {
 			return err
 		}
 		state.VerificationJobName = o.resourceName("verify-job", pvc.Name)
-		if err := o.runRestoreVerificationJob(ctx, pvc, state.SnapshotName, state.ClonePvcName, state.VerificationRestorePvcName, state.VerificationJobName); err != nil {
+		if err := o.runRestoreVerificationJob(ctx, pvc, state.SnapshotName, state.ClonePVCName, state.VerificationRestorePVCName, state.VerificationJobName); err != nil {
 			return err
 		}
 		state.State = StateVerificationJobActive
@@ -358,8 +356,8 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 				"namespace", pvc.Namespace,
 				"pvc", pvc.Name,
 				"verificationJob", state.VerificationJobName,
-				"verificationRestorePVC", state.VerificationRestorePvcName,
-				"clonePVC", state.ClonePvcName,
+				"verificationRestorePVC", state.VerificationRestorePVCName,
+				"clonePVC", state.ClonePVCName,
 				"snapshot", state.SnapshotName,
 				"detail", failureDetail,
 			)

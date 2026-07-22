@@ -9,8 +9,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -188,16 +188,16 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 		return nfsPvcMap, nil
 	}
 
-	sharePath := o.config.NfsPath
-	if o.config.NfsSubpath != "" {
-		sharePath = strings.TrimSuffix(sharePath, "/") + "/" + strings.TrimPrefix(o.config.NfsSubpath, "/")
+	sharePath := o.config.NFSPath
+	if o.config.NFSSubpath != "" {
+		sharePath = strings.TrimSuffix(sharePath, "/") + "/" + strings.TrimPrefix(o.config.NFSSubpath, "/")
 	}
 
 	for _, ns := range targetNamespaces {
 		pvName := "backup-nfs-pv-" + ns
 		pvcName := "backup-nfs-pvc"
 
-		o.logger.Info("ensuring static NFS PV and PVC", "namespace", ns, "pv", pvName, "pvc", pvcName, "server", o.config.NfsServer, "share", sharePath)
+		o.logger.Info("ensuring static NFS PV and PVC", "namespace", ns, "pv", pvName, "pvc", pvcName, "server", o.config.NFSServer, "share", sharePath)
 
 		existingPV, getErr := o.k8sClient.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 		if getErr == nil {
@@ -225,7 +225,7 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 		}
 
 		var pvSource corev1.PersistentVolumeSource
-		if strings.EqualFold(o.config.NfsCsiDriver, "hostPath") || strings.EqualFold(o.config.NfsCsiDriver, "hostpath") {
+		if strings.EqualFold(o.config.NFSCSIDriver, "hostPath") || strings.EqualFold(o.config.NFSCSIDriver, "hostpath") {
 			dirOrCreate := corev1.HostPathDirectoryOrCreate
 			pvSource = corev1.PersistentVolumeSource{
 				HostPath: &corev1.HostPathVolumeSource{
@@ -236,10 +236,10 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 		} else {
 			pvSource = corev1.PersistentVolumeSource{
 				CSI: &corev1.CSIPersistentVolumeSource{
-					Driver:       o.config.NfsCsiDriver,
+					Driver:       o.config.NFSCSIDriver,
 					VolumeHandle: pvName,
 					VolumeAttributes: map[string]string{
-						"server": o.config.NfsServer,
+						"server": o.config.NFSServer,
 						"share":  sharePath,
 					},
 				},
