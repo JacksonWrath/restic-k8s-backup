@@ -57,7 +57,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 								env := []corev1.EnvVar{
 									{Name: "TARGET_NS", Value: pvc.Namespace},
 									{Name: "TARGET_PVC", Value: pvc.Name},
-									{Name: "RESTIC_REPOSITORY", Value: "/mnt/restic-nfs/repos/" + pvc.Namespace + "-" + pvc.Name},
+									{Name: "RESTIC_REPOSITORY", Value: resticRepositoryPath(pvc)},
 									{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
 								}
 								if checkEmptySafety {
@@ -150,7 +150,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 							Env: []corev1.EnvVar{
 								{Name: "TARGET_NS", Value: pvc.Namespace},
 								{Name: "TARGET_PVC", Value: pvc.Name},
-								{Name: "RESTIC_REPOSITORY", Value: "/mnt/restic-nfs/repos/" + pvc.Namespace + "-" + pvc.Name},
+								{Name: "RESTIC_REPOSITORY", Value: resticRepositoryPath(pvc)},
 								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
 							},
 							VolumeMounts: []corev1.VolumeMount{
@@ -493,8 +493,8 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      jobName,
-			Namespace: pvc.Namespace,
+			Name:        jobName,
+			Namespace:   pvc.Namespace,
 			Labels:      o.labelsFor(pvc.Name, "restore", snapshotID, ""),
 			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
 		},
@@ -519,7 +519,7 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 							Env: []corev1.EnvVar{
 								{Name: "TARGET_NS", Value: pvc.Namespace},
 								{Name: "TARGET_PVC", Value: pvc.Name},
-								{Name: "RESTIC_REPOSITORY", Value: "/mnt/restic-nfs/repos/" + pvc.Namespace + "-" + pvc.Name},
+								{Name: "RESTIC_REPOSITORY", Value: resticRepositoryPath(pvc)},
 								{Name: "RESTIC_PASSWORD", Value: o.resticPassword},
 							},
 							VolumeMounts: []corev1.VolumeMount{
@@ -558,6 +558,10 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 		return fmt.Errorf("create restore Job %s: %w", jobName, err)
 	}
 	return nil
+}
+
+func resticRepositoryPath(pvc *corev1.PersistentVolumeClaim) string {
+	return "/mnt/restic-nfs/" + pvc.Namespace + "-" + pvc.Name
 }
 
 func (o *Orchestrator) restoreScript(snapshotID string) string {

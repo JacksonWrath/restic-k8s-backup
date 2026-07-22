@@ -121,6 +121,18 @@ func TestRestoreScript(t *testing.T) {
 	}
 }
 
+func TestResticRepositoryPathUsesNFSShareRoot(t *testing.T) {
+	t.Parallel()
+
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "app"},
+	}
+
+	if got, want := resticRepositoryPath(pvc), "/mnt/restic-nfs/app-data"; got != want {
+		t.Errorf("resticRepositoryPath() = %q, want %q", got, want)
+	}
+}
+
 func TestResticScriptSafetyCheck(t *testing.T) {
 	t.Parallel()
 

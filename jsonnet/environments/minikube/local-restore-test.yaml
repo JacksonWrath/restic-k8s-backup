@@ -37,7 +37,7 @@ spec:
               mountPath: /mnt/restic-nfs
           env:
             - name: RESTIC_REPOSITORY
-              value: "/mnt/restic-nfs/repos/default-mock-app-pvc"
+              value: "/mnt/restic-nfs/default-mock-app-pvc"
             - name: RESTIC_PASSWORD
               valueFrom:
                 secretKeyRef:

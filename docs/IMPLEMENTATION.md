@@ -109,7 +109,7 @@ Restoration can be handled automatically, declaratively via annotations, or manu
 ### Manual CLI Restore (Fallback)
 1. **Create a Restore PVC**: Define and apply a target `PersistentVolumeClaim` (e.g., `app-restore-pvc`) with equivalent size to mount the restored data.
 2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the global NFS PVC. Specify:
-   - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/repos/<namespace>-<pvc-name>`).
+   - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/<namespace>-<pvc-name>`).
    - `RESTIC_PASSWORD` sourced from the repo password Secret.
    - A shell command that runs `restic restore latest --target /target` to restore the backup data onto the PVC.
 3. **Verify and Update Apps**:

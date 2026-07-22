@@ -198,16 +198,15 @@ A separate Restic repository is established for every target PVC to ensure isola
 
 ```
 /mnt/restic-nfs/
-└── repos/
-    ├── default-postgresql-data-pvc/     # Namespace: default, PVC: postgresql-data-pvc
-    │   ├── config
-    │   ├── data/
-    │   ├── index/
-    │   └── keys/
-    └── media-nextcloud-pvc/             # Namespace: media, PVC: nextcloud-pvc
-        ├── config
-        ├── data/
-        └── keys/
+├── default-postgresql-data-pvc/     # Namespace: default, PVC: postgresql-data-pvc
+│   ├── config
+│   ├── data/
+│   ├── index/
+│   └── keys/
+└── media-nextcloud-pvc/             # Namespace: media, PVC: nextcloud-pvc
+    ├── config
+    ├── data/
+    └── keys/
 ```
 
 - Deduplication is isolated to individual workloads, keeping backup sizes manageable and index locks local.
@@ -276,4 +275,3 @@ Users can manually trigger a restore of a PVC's backup at any time:
 
 ### Restore-Only Mode
 Using the `--restore-only` CLI flag (or `restoreOnly: true` Jsonnet config), you can run the orchestrator in a mode that skips regular backups and only processes pending manual restore triggers or auto-restores. This is particularly useful for cluster bootstrapping or emergency restores.
-
