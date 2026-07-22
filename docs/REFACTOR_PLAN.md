@@ -22,7 +22,7 @@ each phase.
 |---|---|---|
 | 0 | Record and maintain the behavioral contract | Complete |
 | 1 | Extract configuration and process wiring | Complete |
-| 2 | Centralize metadata, identity, time, and runner protocols | Pending |
+| 2 | Centralize metadata, identity, time, and runner protocols | Complete |
 | 3 | Deduplicate resource and Job builders | Pending |
 | 4 | Introduce the Kubernetes facade | Pending |
 | 5 | Replace resource guessing with explicit state reconstruction | Pending |
@@ -564,3 +564,12 @@ for retry.
 
 Refactoring phases include narrow behavior-preservation checks only. Broad unit
 and integration coverage improvements will be planned separately.
+
+### 2026-07-22: Pipeline identity is explicit and label-safe
+
+New ephemeral resources share a typed operation, stage, and pipeline identity.
+Full human-readable source and relationship values are stored in annotations;
+label values are validated and deterministically shortened when necessary.
+Pipeline IDs combine injectable time with a random component, and resource
+names derive from that identity so same-second pipelines cannot collide. Restic
+runner exit codes and structured outcomes are defined in one protocol package.

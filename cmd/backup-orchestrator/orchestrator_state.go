@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,10 +19,10 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		return &PipelineState{State: StateSkipped}, nil
 	}
 
-	selector := sourcePVCLabel + "=" + pvc.Name
+	selector := sourcePVCLabel + "=" + kube.SafeLabelValue(pvc.Name)
 
 	restoreJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=restore",
+		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageRestore),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list restore Jobs: %w", err)
@@ -42,15 +44,16 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 			state = StateRestoreJobCompleted
 		}
 		return &PipelineState{
+			Identity:           identityFromLabels(job.Labels, pvc.Name, pipeline.OperationRestore),
 			State:              state,
-			SnapshotName:       job.Labels[snapshotNameLabel],
+			SnapshotName:       relationshipValue(job.Labels, job.Annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
 			BackupJobName:      job.Name,
 			BackupJobSucceeded: succeeded,
 		}, nil
 	}
 
 	verifyJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=verify",
+		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageVerification),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list Jobs: %w", err)
@@ -72,17 +75,18 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 			state = StateVerificationJobCompleted
 		}
 		return &PipelineState{
+			Identity:                   identityFromLabels(job.Labels, pvc.Name, pipeline.OperationBackup),
 			State:                      state,
-			SnapshotName:               job.Labels[snapshotNameLabel],
-			ClonePVCName:               job.Labels[clonePVCNameLabel],
-			VerificationRestorePVCName: job.Labels[restorePVCNameLabel],
+			SnapshotName:               relationshipValue(job.Labels, job.Annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
+			ClonePVCName:               relationshipValue(job.Labels, job.Annotations, clonePVCNameLabel, kube.AnnotationClonePVCName),
+			VerificationRestorePVCName: relationshipValue(job.Labels, job.Annotations, restorePVCNameLabel, kube.AnnotationRestorePVCName),
 			VerificationJobName:        job.Name,
 			VerificationJobSucceeded:   succeeded,
 		}, nil
 	}
 
 	restorePVCs, err := o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=verify-restore",
+		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageVerificationVolume),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list verification restore PVCs: %w", err)
@@ -99,15 +103,16 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		})
 		restorePVC := activeRestorePVCs[0]
 		return &PipelineState{
+			Identity:                   identityFromLabels(restorePVC.Labels, pvc.Name, pipeline.OperationBackup),
 			State:                      StateVerificationRestoreOnly,
-			SnapshotName:               restorePVC.Labels[snapshotNameLabel],
-			ClonePVCName:               restorePVC.Labels[clonePVCNameLabel],
+			SnapshotName:               relationshipValue(restorePVC.Labels, restorePVC.Annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
+			ClonePVCName:               relationshipValue(restorePVC.Labels, restorePVC.Annotations, clonePVCNameLabel, kube.AnnotationClonePVCName),
 			VerificationRestorePVCName: restorePVC.Name,
 		}, nil
 	}
 
 	jobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=backup",
+		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageBackup),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list backup Jobs: %w", err)
@@ -129,16 +134,17 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 			state = StateBackupJobCompleted
 		}
 		return &PipelineState{
+			Identity:           identityFromLabels(job.Labels, pvc.Name, pipeline.OperationBackup),
 			State:              state,
-			SnapshotName:       job.Labels[snapshotNameLabel],
-			ClonePVCName:       job.Labels[clonePVCNameLabel],
+			SnapshotName:       relationshipValue(job.Labels, job.Annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
+			ClonePVCName:       relationshipValue(job.Labels, job.Annotations, clonePVCNameLabel, kube.AnnotationClonePVCName),
 			BackupJobName:      job.Name,
 			BackupJobSucceeded: succeeded,
 		}, nil
 	}
 
 	clones, err := o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=clone",
+		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageClone),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list clone PVCs: %w", err)
@@ -155,14 +161,15 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		})
 		clone := activeClones[0]
 		return &PipelineState{
+			Identity:     identityFromLabels(clone.Labels, pvc.Name, pipeline.OperationBackup),
 			State:        StateCloneOnly,
-			SnapshotName: clone.Labels[snapshotNameLabel],
+			SnapshotName: relationshipValue(clone.Labels, clone.Annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
 			ClonePVCName: clone.Name,
 		}, nil
 	}
 
 	snapshots, err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=snapshot",
+		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageSnapshot),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list VolumeSnapshots: %w", err)
@@ -179,10 +186,30 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		})
 		snap := activeSnapshots[0]
 		return &PipelineState{
+			Identity:     identityFromLabels(snap.GetLabels(), pvc.Name, pipeline.OperationBackup),
 			State:        StateSnapshotOnly,
 			SnapshotName: snap.GetName(),
 		}, nil
 	}
 
 	return &PipelineState{State: StateNoResources}, nil
+}
+
+func identityFromLabels(labels map[string]string, sourcePVC string, fallbackOperation pipeline.Operation) pipeline.Identity {
+	operation := pipeline.Operation(labels[operationLabel])
+	if operation == "" {
+		operation = fallbackOperation
+	}
+	return pipeline.Identity{
+		PipelineID: labels[pipelineIDLabel],
+		SourcePVC:  sourcePVC,
+		Operation:  operation,
+	}
+}
+
+func relationshipValue(labels, annotations map[string]string, labelKey, annotationKey string) string {
+	if value := annotations[annotationKey]; value != "" {
+		return value
+	}
+	return labels[labelKey]
 }

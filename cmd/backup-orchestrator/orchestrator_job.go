@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -21,7 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, snapshotName, cloneName, jobName string, checkEmptySafety bool) error {
+func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, identity pipeline.Identity, snapshotName, cloneName, jobName string, checkEmptySafety bool) error {
 	o.logger.Info("creating restic backup Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
 	if o.config.DryRun {
 		return nil
@@ -29,19 +31,20 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 
 	backoffLimit := int32(0)
 	ttlSeconds := int32(3600)
+	metadata := o.metadataFor(identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName})
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        jobName,
 			Namespace:   pvc.Namespace,
-			Labels:      o.labelsFor(pvc.Name, "backup", snapshotName, cloneName),
-			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+			Labels:      metadata.Labels,
+			Annotations: metadata.Annotations,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
 			TTLSecondsAfterFinished: &ttlSeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: o.labelsFor(pvc.Name, "backup", snapshotName, cloneName),
+					Labels: metadata.Labels,
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
@@ -107,7 +110,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 	return nil
 }
 
-func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, snapshotName, cloneName, restorePVCName, jobName string) error {
+func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, restorePVCName, jobName string) error {
 	o.logger.Info("creating restore verification Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName, "restorePVC", restorePVCName)
 	if o.config.DryRun {
 		return nil
@@ -115,27 +118,24 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 
 	backoffLimit := int32(0)
 	ttlSeconds := int32(3600)
+	metadata := o.metadataFor(identity, pipeline.StageVerification, kube.Relationships{
+		SnapshotName:   snapshotName,
+		ClonePVCName:   cloneName,
+		RestorePVCName: restorePVCName,
+	})
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      jobName,
-			Namespace: pvc.Namespace,
-			Labels: func() map[string]string {
-				labels := o.labelsFor(pvc.Name, "verify", snapshotName, cloneName)
-				labels[restorePVCNameLabel] = restorePVCName
-				return labels
-			}(),
-			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+			Name:        jobName,
+			Namespace:   pvc.Namespace,
+			Labels:      metadata.Labels,
+			Annotations: metadata.Annotations,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
 			TTLSecondsAfterFinished: &ttlSeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: func() map[string]string {
-						labels := o.labelsFor(pvc.Name, "verify", snapshotName, cloneName)
-						labels[restorePVCNameLabel] = restorePVCName
-						return labels
-					}(),
+					Labels: metadata.Labels,
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
@@ -242,11 +242,12 @@ func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobN
 					if !pod.CreationTimestamp.IsZero() {
 						pendingStart = pod.CreationTimestamp.Time
 					} else {
-						pendingStart = time.Now()
+						pendingStart = o.now()
 					}
 				}
-				if time.Since(pendingStart) > podPendingTimeout {
-					o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", pod.Name, "pendingDuration", time.Since(pendingStart), "timeout", podPendingTimeout)
+				pendingDuration := o.now().Sub(pendingStart)
+				if pendingDuration > podPendingTimeout {
+					o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", pod.Name, "pendingDuration", pendingDuration, "timeout", podPendingTimeout)
 					succeeded = false
 					return true, nil
 				}
@@ -390,11 +391,11 @@ func (o *Orchestrator) stampSourcePVCSucceeded(ctx context.Context, pvc *corev1.
 
 	annotations := map[string]string{
 		lastBackupRunAnnotation:    o.config.CurrentJobName,
-		lastBackupAtAnnotation:     time.Now().Format(time.RFC3339),
+		lastBackupAtAnnotation:     o.now().Format(time.RFC3339),
 		lastBackupStatusAnnotation: "Succeeded",
 	}
 	if validatedRestore {
-		annotations[lastRestoreValidationAt] = time.Now().Format(time.RFC3339)
+		annotations[lastRestoreValidationAt] = o.now().Format(time.RFC3339)
 	}
 
 	payload := map[string]any{
@@ -426,7 +427,7 @@ func (o *Orchestrator) resticScript(pvc *corev1.PersistentVolumeClaim, settings 
 	buf.WriteString("if [ \"$REPO_EXISTS\" = \"false\" ]; then\n")
 	buf.WriteString("  if [ \"${RESTORE_ONLY:-false}\" = \"true\" ]; then\n")
 	buf.WriteString("    echo \"Restore-only mode and repository does not exist. Skipping backup.\"\n")
-	buf.WriteString("    exit 0\n")
+	buf.WriteString(fmt.Sprintf("    exit %d\n", restic.ExitCodeSuccess))
 	buf.WriteString("  fi\n")
 	buf.WriteString("  echo \"Initializing new restic repository...\"\n")
 	buf.WriteString("  restic -r \"$RESTIC_REPOSITORY\" init\n")
@@ -440,22 +441,20 @@ func (o *Orchestrator) resticScript(pvc *corev1.PersistentVolumeClaim, settings 
 	buf.WriteString("  fi\n")
 	buf.WriteString("  if [ \"$IS_EMPTY\" = \"true\" ]; then\n")
 	buf.WriteString("    echo \"SAFETY_CHECK: REPO_EXISTS_AND_PVC_EMPTY\"\n")
-	buf.WriteString("    exit 10\n")
+	buf.WriteString(fmt.Sprintf("    exit %d\n", restic.ExitCodeRepositoryExistsEmpty))
 	buf.WriteString("  else\n")
 	buf.WriteString("    echo \"SAFETY_CHECK: REPO_EXISTS_AND_PVC_NOT_EMPTY\"\n")
-	buf.WriteString("    exit 11\n")
+	buf.WriteString(fmt.Sprintf("    exit %d\n", restic.ExitCodeRepositoryExistsNotEmpty))
 	buf.WriteString("  fi\n")
 	buf.WriteString("fi\n")
 	buf.WriteString("if [ \"${RESTORE_ONLY:-false}\" = \"true\" ]; then\n")
 	buf.WriteString("  echo \"Restore-only mode: skipping backup execution.\"\n")
-	buf.WriteString("  exit 0\n")
+	buf.WriteString(fmt.Sprintf("  exit %d\n", restic.ExitCodeSuccess))
 	buf.WriteString("fi\n")
 	buf.WriteString(fmt.Sprintf("restic -r \"$RESTIC_REPOSITORY\" backup /data --host %q --tag %q --tag %q\n", o.config.ClusterName, pvc.Namespace, pvc.Name))
 	buf.WriteString(fmt.Sprintf("restic -r \"$RESTIC_REPOSITORY\" forget --keep-daily %d --keep-weekly %d --prune\n", settings.KeepDaily, settings.KeepWeekly))
 	return buf.String()
 }
-
-const ExitCodeVerificationMismatch = 42
 
 func (o *Orchestrator) restoreVerificationScript() string {
 	var buf bytes.Buffer
@@ -470,16 +469,16 @@ func (o *Orchestrator) restoreVerificationScript() string {
 	buf.WriteString("restic -r \"$RESTIC_REPOSITORY\" restore latest --target /restore-target\n")
 	buf.WriteString("if [ ! -d /restore-target/data ]; then\n")
 	buf.WriteString("  echo \"restic restore did not recreate /restore-target/data\" >&2\n")
-	buf.WriteString("  exit 1\n")
+	buf.WriteString(fmt.Sprintf("  exit %d\n", restic.ExitCodeFailure))
 	buf.WriteString("fi\n")
 	buf.WriteString("if ! diff -qr /snapshot /restore-target/data; then\n")
 	buf.WriteString("  echo \"[RESTORE_VERIFICATION_FAILED] restored data does not match snapshot marker\" >&2\n")
-	buf.WriteString(fmt.Sprintf("  exit %d\n", ExitCodeVerificationMismatch))
+	buf.WriteString(fmt.Sprintf("  exit %d\n", restic.ExitCodeVerificationMismatch))
 	buf.WriteString("fi\n")
 	return buf.String()
 }
 
-func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, snapshotID, jobName string) error {
+func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotID, jobName string) error {
 	if err := config.ValidateRestoreSelector(snapshotID); err != nil {
 		return fmt.Errorf("invalid %s value %q: %w", restoreTriggerAnnotation, snapshotID, err)
 	}
@@ -490,19 +489,20 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 
 	backoffLimit := int32(0)
 	ttlSeconds := int32(3600)
+	metadata := o.metadataFor(identity, pipeline.StageRestore, kube.Relationships{SnapshotName: snapshotID})
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        jobName,
 			Namespace:   pvc.Namespace,
-			Labels:      o.labelsFor(pvc.Name, "restore", snapshotID, ""),
-			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+			Labels:      metadata.Labels,
+			Annotations: metadata.Annotations,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
 			TTLSecondsAfterFinished: &ttlSeconds,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: o.labelsFor(pvc.Name, "restore", snapshotID, ""),
+					Labels: metadata.Labels,
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
@@ -579,14 +579,17 @@ func (o *Orchestrator) restoreScript(snapshotID string) string {
 }
 
 func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state *PipelineState, hasTrigger bool) error {
+	if err := o.ensurePipelineIdentity(state, pvc.Name, pipeline.OperationRestore); err != nil {
+		return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+	}
 	if state.State != StateRestoreJobActive && state.State != StateRestoreJobCompleted {
 		snapshotID := "latest"
 		if hasTrigger {
 			snapshotID = pvc.Annotations[restoreTriggerAnnotation]
 		}
-		state.BackupJobName = o.resourceName("restore-job", pvc.Name)
+		state.BackupJobName = o.resourceName("restore-job", state.Identity)
 		state.SnapshotName = snapshotID // Store original snapshotID target
-		if err := o.runRestoreJob(ctx, pvc, snapshotID, state.BackupJobName); err != nil {
+		if err := o.runRestoreJob(ctx, pvc, state.Identity, snapshotID, state.BackupJobName); err != nil {
 			return err
 		}
 		state.State = StateRestoreJobActive
@@ -667,7 +670,7 @@ func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.Persi
 	}
 
 	annotations := map[string]string{
-		lastRestoreTimestampAnnotation: time.Now().Format(time.RFC3339),
+		lastRestoreTimestampAnnotation: o.now().Format(time.RFC3339),
 	}
 
 	payloadAnnotations := map[string]any{
@@ -676,7 +679,7 @@ func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.Persi
 
 	if succeeded {
 		annotations[lastRestoreSnapshotAnnotation] = resolvedSnapshotID
-		annotations[lastBackupAtAnnotation] = time.Now().Format(time.RFC3339)
+		annotations[lastBackupAtAnnotation] = o.now().Format(time.RFC3339)
 		annotations[lastBackupStatusAnnotation] = "Succeeded"
 		annotations[lastBackupRunAnnotation] = "restored-from-" + resolvedSnapshotID
 		payloadAnnotations[lastRestoreTimestampAnnotation] = annotations[lastRestoreTimestampAnnotation]
@@ -708,12 +711,12 @@ func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.Persi
 	return nil
 }
 
-func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName string) int32 {
+func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName string) restic.ExitCode {
 	pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: "job-name=" + jobName,
 	})
 	if err != nil || len(pods.Items) == 0 {
-		return -1
+		return restic.ExitCodeUnknown
 	}
 	sort.Slice(pods.Items, func(i, j int) bool {
 		return pods.Items[i].CreationTimestamp.Time.After(pods.Items[j].CreationTimestamp.Time)
@@ -721,8 +724,8 @@ func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName st
 	pod := pods.Items[0]
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == "restic" && status.State.Terminated != nil {
-			return status.State.Terminated.ExitCode
+			return restic.ExitCode(status.State.Terminated.ExitCode)
 		}
 	}
-	return -1
+	return restic.ExitCodeUnknown
 }

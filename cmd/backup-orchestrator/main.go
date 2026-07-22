@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -51,10 +52,11 @@ func main() {
 	}
 
 	orchestrator := &Orchestrator{
-		k8sClient:     k8sClient,
-		dynamicClient: dynamicClient,
-		config:        cfg,
-		logger:        logger,
+		k8sClient:      k8sClient,
+		dynamicClient:  dynamicClient,
+		config:         cfg,
+		logger:         logger,
+		identitySource: pipeline.NewIdentitySource(),
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

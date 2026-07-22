@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -152,7 +153,7 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 
 	o := &Orchestrator{}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	if err := o.runRestoreJob(context.Background(), pvc, `latest"; touch /tmp/injected`, "restore-data"); err == nil || !strings.Contains(err.Error(), "invalid "+restoreTriggerAnnotation) {
+	if err := o.runRestoreJob(context.Background(), pvc, pipeline.Identity{}, `latest"; touch /tmp/injected`, "restore-data"); err == nil || !strings.Contains(err.Error(), "invalid "+restoreTriggerAnnotation) {
 		t.Fatalf("runRestoreJob error = %v, want invalid restore selector", err)
 	}
 }

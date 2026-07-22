@@ -1,0 +1,132 @@
+package kube
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
+	"strings"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+const (
+	LabelBackupEnabled       = "backup.restic.io/enabled"
+	LabelManagedBy           = "backup.restic.io/managed-by"
+	LabelOrchestratedBy      = "backup.restic.io/orchestrated-by"
+	LabelSourcePVC           = "backup.restic.io/source-pvc"
+	LabelOperation           = "backup.restic.io/operation"
+	LabelStage               = "backup.restic.io/stage"
+	LabelPipelineID          = "backup.restic.io/pipeline-id"
+	LabelSnapshotName        = "backup.restic.io/snapshot-name"
+	LabelClonePVCName        = "backup.restic.io/clone-pvc-name"
+	LabelRestorePVCName      = "backup.restic.io/restore-pvc-name"
+	LabelJobName             = "backup.restic.io/job-name"
+	LabelNFSPVName           = "backup.restic.io/nfs-pv-name"
+	LabelNFSPVCName          = "backup.restic.io/nfs-pvc-name"
+	AnnotationTimestamp      = "backup.restic.io/timestamp"
+	AnnotationOrchestratedBy = "backup.restic.io/orchestrated-by-full"
+	AnnotationSourcePVC      = "backup.restic.io/source-pvc-full"
+	AnnotationSnapshotName   = "backup.restic.io/snapshot-name-full"
+	AnnotationClonePVCName   = "backup.restic.io/clone-pvc-name-full"
+	AnnotationRestorePVCName = "backup.restic.io/restore-pvc-name-full"
+
+	AnnotationLastBackupRun         = "backup.restic.io/last-backup-run"
+	AnnotationLastBackupAt          = "backup.restic.io/last-backup-timestamp"
+	AnnotationLastBackupStatus      = "backup.restic.io/last-backup-status"
+	AnnotationLastRestoreValidation = "backup.restic.io/last-restore-validation-timestamp"
+	AnnotationSnapshotClass         = "backup.restic.io/snapshot-class"
+	AnnotationKeepDaily             = "backup.restic.io/retention-keep-daily"
+	AnnotationKeepWeekly            = "backup.restic.io/retention-keep-weekly"
+	AnnotationRestoreTrigger        = "backup.restic.io/restore-trigger"
+	AnnotationLastRestoreTimestamp  = "backup.restic.io/last-restore-timestamp"
+	AnnotationLastRestoreSnapshot   = "backup.restic.io/last-restore-snapshot"
+
+	ManagedByValue = "restic-backup-orchestrator"
+)
+
+type Relationships struct {
+	SnapshotName   string
+	ClonePVCName   string
+	RestorePVCName string
+}
+
+type Metadata struct {
+	Labels      map[string]string
+	Annotations map[string]string
+}
+
+type MetadataBuilder struct {
+	OrchestratedBy string
+	Clock          pipeline.Clock
+}
+
+func (b MetadataBuilder) Build(identity pipeline.Identity, stage pipeline.Stage, related Relationships) Metadata {
+	clock := b.Clock
+	if clock == nil {
+		clock = pipeline.RealClock{}
+	}
+	labels := map[string]string{
+		LabelManagedBy:      ManagedByValue,
+		LabelOrchestratedBy: SafeLabelValue(defaultOrchestrator(b.OrchestratedBy)),
+		LabelSourcePVC:      SafeLabelValue(identity.SourcePVC),
+		LabelOperation:      string(identity.Operation),
+		LabelStage:          string(stage),
+		LabelPipelineID:     SafeLabelValue(identity.PipelineID),
+	}
+	annotations := map[string]string{
+		AnnotationTimestamp:      strconv.FormatInt(clock.Now().Unix(), 10),
+		AnnotationOrchestratedBy: defaultOrchestrator(b.OrchestratedBy),
+		AnnotationSourcePVC:      identity.SourcePVC,
+	}
+	addRelationship(labels, annotations, LabelSnapshotName, AnnotationSnapshotName, related.SnapshotName)
+	addRelationship(labels, annotations, LabelClonePVCName, AnnotationClonePVCName, related.ClonePVCName)
+	addRelationship(labels, annotations, LabelRestorePVCName, AnnotationRestorePVCName, related.RestorePVCName)
+	return Metadata{Labels: labels, Annotations: annotations}
+}
+
+func SafeLabelValue(value string) string {
+	if len(value) <= 63 && len(validation.IsValidLabelValue(value)) == 0 {
+		return value
+	}
+	sum := sha256.Sum256([]byte(value))
+	suffix := hex.EncodeToString(sum[:6])
+	prefix := sanitizeLabelValue(value)
+	maxPrefix := 63 - len(suffix) - 1
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	prefix = strings.Trim(prefix, "-_.")
+	if prefix == "" {
+		return suffix
+	}
+	return prefix + "-" + suffix
+}
+
+func addRelationship(labels, annotations map[string]string, labelKey, annotationKey, value string) {
+	if value == "" {
+		return
+	}
+	labels[labelKey] = SafeLabelValue(value)
+	annotations[annotationKey] = value
+}
+
+func defaultOrchestrator(value string) string {
+	if value == "" {
+		return "backup-orchestrator"
+	}
+	return value
+}
+
+func sanitizeLabelValue(value string) string {
+	var builder strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+			builder.WriteRune(r)
+		default:
+			builder.WriteByte('-')
+		}
+	}
+	return builder.String()
+}

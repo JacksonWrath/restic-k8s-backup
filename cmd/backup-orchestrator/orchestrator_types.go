@@ -4,35 +4,35 @@ import (
 	"log/slog"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
 
 const (
-	backupEnabledLabel             = "backup.restic.io/enabled"
-	managedByLabel                 = "backup.restic.io/managed-by"
-	managedByValue                 = "restic-backup-orchestrator"
-	orchestratedByLabel            = "backup.restic.io/orchestrated-by"
-	sourcePVCLabel                 = "backup.restic.io/source-pvc"
-	stageLabel                     = "backup.restic.io/stage"
-	snapshotNameLabel              = "backup.restic.io/snapshot-name"
-	clonePVCNameLabel              = "backup.restic.io/clone-pvc-name"
-	restorePVCNameLabel            = "backup.restic.io/restore-pvc-name"
-	jobNameLabel                   = "backup.restic.io/job-name"
-	timestampAnnotation            = "backup.restic.io/timestamp"
-	lastBackupRunAnnotation        = "backup.restic.io/last-backup-run"
-	lastBackupAtAnnotation         = "backup.restic.io/last-backup-timestamp"
-	lastBackupStatusAnnotation     = "backup.restic.io/last-backup-status"
-	lastRestoreValidationAt        = "backup.restic.io/last-restore-validation-timestamp"
-	snapshotClassAnnotation        = "backup.restic.io/snapshot-class"
-	keepDailyAnnotation            = "backup.restic.io/retention-keep-daily"
-	keepWeeklyAnnotation           = "backup.restic.io/retention-keep-weekly"
-	restoreTriggerAnnotation       = "backup.restic.io/restore-trigger"
-	lastRestoreTimestampAnnotation = "backup.restic.io/last-restore-timestamp"
-	lastRestoreSnapshotAnnotation  = "backup.restic.io/last-restore-snapshot"
-	nfsPVNameLabel                 = "backup.restic.io/nfs-pv-name"
-	nfsPVCNameLabel                = "backup.restic.io/nfs-pvc-name"
+	backupEnabledLabel             = kube.LabelBackupEnabled
+	managedByLabel                 = kube.LabelManagedBy
+	managedByValue                 = kube.ManagedByValue
+	orchestratedByLabel            = kube.LabelOrchestratedBy
+	sourcePVCLabel                 = kube.LabelSourcePVC
+	operationLabel                 = kube.LabelOperation
+	stageLabel                     = kube.LabelStage
+	pipelineIDLabel                = kube.LabelPipelineID
+	snapshotNameLabel              = kube.LabelSnapshotName
+	clonePVCNameLabel              = kube.LabelClonePVCName
+	restorePVCNameLabel            = kube.LabelRestorePVCName
+	lastBackupRunAnnotation        = kube.AnnotationLastBackupRun
+	lastBackupAtAnnotation         = kube.AnnotationLastBackupAt
+	lastBackupStatusAnnotation     = kube.AnnotationLastBackupStatus
+	lastRestoreValidationAt        = kube.AnnotationLastRestoreValidation
+	snapshotClassAnnotation        = kube.AnnotationSnapshotClass
+	keepDailyAnnotation            = kube.AnnotationKeepDaily
+	keepWeeklyAnnotation           = kube.AnnotationKeepWeekly
+	restoreTriggerAnnotation       = kube.AnnotationRestoreTrigger
+	lastRestoreTimestampAnnotation = kube.AnnotationLastRestoreTimestamp
+	lastRestoreSnapshotAnnotation  = kube.AnnotationLastRestoreSnapshot
 )
 
 var volumeSnapshotGVR = schema.GroupVersionResource{
@@ -58,6 +58,7 @@ const (
 )
 
 type PipelineState struct {
+	Identity                   pipeline.Identity
 	State                      BackupState
 	SnapshotName               string
 	ClonePVCName               string
@@ -82,4 +83,5 @@ type Orchestrator struct {
 	config         config.Config
 	logger         *slog.Logger
 	resticPassword string
+	identitySource pipeline.IdentitySource
 }

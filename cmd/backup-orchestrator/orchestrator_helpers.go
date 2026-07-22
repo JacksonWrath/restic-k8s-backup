@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,7 +62,7 @@ func (o *Orchestrator) verificationDue(pvc *corev1.PersistentVolumeClaim) (bool,
 		return false, fmt.Errorf("invalid %s: %q", lastRestoreValidationAt, raw)
 	}
 
-	return time.Since(lastValidated) >= o.config.RestoreVerifyInterval, nil
+	return o.now().Sub(lastValidated) >= o.config.RestoreVerifyInterval, nil
 }
 
 func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
@@ -85,20 +87,11 @@ func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
 	return string(value), nil
 }
 
-func (o *Orchestrator) labelsFor(sourcePVC, stage, snapshotName, cloneName string) map[string]string {
-	labels := map[string]string{
-		sourcePVCLabel:      sourcePVC,
-		stageLabel:          stage,
-		managedByLabel:      managedByValue,
-		orchestratedByLabel: o.orchestratedByValue(),
-	}
-	if snapshotName != "" {
-		labels[snapshotNameLabel] = snapshotName
-	}
-	if cloneName != "" {
-		labels[clonePVCNameLabel] = cloneName
-	}
-	return labels
+func (o *Orchestrator) metadataFor(identity pipeline.Identity, stage pipeline.Stage, related kube.Relationships) kube.Metadata {
+	return kube.MetadataBuilder{
+		OrchestratedBy: o.orchestratedByValue(),
+		Clock:          o.clock(),
+	}.Build(identity, stage, related)
 }
 
 func (o *Orchestrator) orchestratedByValue() string {
@@ -108,19 +101,35 @@ func (o *Orchestrator) orchestratedByValue() string {
 	return "backup-orchestrator"
 }
 
-func (o *Orchestrator) resourceName(prefix, pvcName string) string {
-	name := fmt.Sprintf("%s-%s-%d", prefix, pvcName, time.Now().Unix())
-	if len(name) <= 63 {
-		return name
+func (o *Orchestrator) resourceName(prefix string, identity pipeline.Identity) string {
+	return pipeline.ResourceName(prefix, identity.SourcePVC, identity.PipelineID)
+}
+
+func (o *Orchestrator) clock() pipeline.Clock {
+	if o.identitySource.Clock != nil {
+		return o.identitySource.Clock
 	}
-	trimmedPVC := pvcName
-	excess := len(name) - 63
-	if excess < len(trimmedPVC) {
-		trimmedPVC = trimmedPVC[:len(trimmedPVC)-excess]
-	} else {
-		trimmedPVC = trimmedPVC[:1]
+	return pipeline.RealClock{}
+}
+
+func (o *Orchestrator) now() time.Time {
+	return o.clock().Now()
+}
+
+func (o *Orchestrator) ensurePipelineIdentity(state *PipelineState, pvcName string, operation pipeline.Operation) error {
+	if state.Identity.PipelineID != "" {
+		return nil
 	}
-	return fmt.Sprintf("%s-%s-%d", prefix, strings.Trim(trimmedPVC, "-"), time.Now().Unix())
+	source := o.identitySource
+	if source.Clock == nil && source.IDs == nil {
+		source = pipeline.NewIdentitySource()
+	}
+	identity, err := source.New(pvcName, operation)
+	if err != nil {
+		return err
+	}
+	state.Identity = identity
+	return nil
 }
 
 func jobCompletion(status batchv1.JobStatus) (bool, bool) {

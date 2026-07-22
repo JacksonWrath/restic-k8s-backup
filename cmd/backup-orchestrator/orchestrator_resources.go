@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
@@ -15,12 +16,13 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-func (o *Orchestrator) createSnapshot(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, snapshotName string) error {
+func (o *Orchestrator) createSnapshot(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, identity pipeline.Identity, snapshotName string) error {
 	o.logger.Info("creating VolumeSnapshot", "namespace", pvc.Namespace, "pvc", pvc.Name, "snapshot", snapshotName)
 	if o.config.DryRun {
 		return nil
 	}
 
+	metadata := o.metadataFor(identity, pipeline.StageSnapshot, kube.Relationships{SnapshotName: snapshotName})
 	snapshot := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "snapshot.storage.k8s.io/v1",
@@ -28,8 +30,8 @@ func (o *Orchestrator) createSnapshot(ctx context.Context, pvc *corev1.Persisten
 			"metadata": map[string]any{
 				"name":        snapshotName,
 				"namespace":   pvc.Namespace,
-				"labels":      o.labelsFor(pvc.Name, "snapshot", snapshotName, ""),
-				"annotations": map[string]any{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+				"labels":      metadata.Labels,
+				"annotations": metadata.Annotations,
 			},
 			"spec": map[string]any{
 				"source": map[string]any{
@@ -78,7 +80,7 @@ func (o *Orchestrator) waitForSnapshotReady(ctx context.Context, namespace, snap
 	})
 }
 
-func (o *Orchestrator) createClonePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, snapshotName, cloneName string) error {
+func (o *Orchestrator) createClonePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName string) error {
 	o.logger.Info("creating clone PVC from snapshot", "namespace", sourcePVC.Namespace, "pvc", sourcePVC.Name, "clone", cloneName, "snapshot", snapshotName)
 	if o.config.DryRun {
 		return nil
@@ -90,12 +92,13 @@ func (o *Orchestrator) createClonePVC(ctx context.Context, sourcePVC *corev1.Per
 		mode = *sourcePVC.Spec.VolumeMode
 	}
 
+	metadata := o.metadataFor(identity, pipeline.StageClone, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName})
 	clonePVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        cloneName,
 			Namespace:   sourcePVC.Namespace,
-			Labels:      o.labelsFor(sourcePVC.Name, "clone", snapshotName, cloneName),
-			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+			Labels:      metadata.Labels,
+			Annotations: metadata.Annotations,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: sourcePVC.Spec.AccessModes,
@@ -140,7 +143,7 @@ func (o *Orchestrator) waitForPVCBound(ctx context.Context, namespace, pvcName s
 	})
 }
 
-func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, snapshotName, cloneName, restorePVCName string) error {
+func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, restorePVCName string) error {
 	o.logger.Info("creating verification restore PVC", "namespace", sourcePVC.Namespace, "pvc", sourcePVC.Name, "restorePVC", restorePVCName)
 	if o.config.DryRun {
 		return nil
@@ -152,12 +155,17 @@ func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourceP
 		mode = *sourcePVC.Spec.VolumeMode
 	}
 
+	metadata := o.metadataFor(identity, pipeline.StageVerificationVolume, kube.Relationships{
+		SnapshotName:   snapshotName,
+		ClonePVCName:   cloneName,
+		RestorePVCName: restorePVCName,
+	})
 	restorePVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        restorePVCName,
 			Namespace:   sourcePVC.Namespace,
-			Labels:      o.labelsFor(sourcePVC.Name, "verify-restore", snapshotName, cloneName),
-			Annotations: map[string]string{timestampAnnotation: strconv.FormatInt(time.Now().Unix(), 10)},
+			Labels:      metadata.Labels,
+			Annotations: metadata.Annotations,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: sourcePVC.Spec.AccessModes,
@@ -252,7 +260,7 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 				Labels: map[string]string{
 					managedByLabel:      managedByValue,
 					orchestratedByLabel: "restic-backup-orchestrator",
-					stageLabel:          "nfs",
+					stageLabel:          string(pipeline.StageNFS),
 				},
 			},
 			Spec: corev1.PersistentVolumeSpec{
@@ -297,7 +305,7 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 				Labels: map[string]string{
 					managedByLabel:      managedByValue,
 					orchestratedByLabel: "restic-backup-orchestrator",
-					stageLabel:          "nfs",
+					stageLabel:          string(pipeline.StageNFS),
 				},
 			},
 			Spec: corev1.PersistentVolumeClaimSpec{
