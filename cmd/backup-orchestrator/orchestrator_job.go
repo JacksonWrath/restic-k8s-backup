@@ -28,7 +28,6 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 		TargetNamespace: pvc.Namespace,
 		TargetPVC:       pvc.Name,
 		Repository:      resticRepositoryPath(pvc),
-		Password:        o.resticPassword,
 	})
 	environment = append(environment,
 		corev1.EnvVar{Name: "RESTIC_HOST", Value: o.config.ClusterName},
@@ -78,7 +77,6 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		TargetNamespace: pvc.Namespace,
 		TargetPVC:       pvc.Name,
 		Repository:      resticRepositoryPath(pvc),
-		Password:        o.resticPassword,
 	})
 	environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: resticSnapshotID})
 	if o.config.TestHooks.MutateVerificationSnapshot {
@@ -186,7 +184,6 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 		TargetNamespace: pvc.Namespace,
 		TargetPVC:       pvc.Name,
 		Repository:      resticRepositoryPath(pvc),
-		Password:        o.resticPassword,
 	})
 	environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: snapshotID})
 	job, err := restic.BuildRunnerJob(restic.RunnerSpec{

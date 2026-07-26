@@ -84,7 +84,7 @@ Configured parameters:
 - `nfsCsiDriver`: CSI driver name (defaults to `nfs.csi.k8s.io`).
 
 #### C. Restic Encryption Secret
-Restic requires an encryption password to access repositories. Create an Opaque Secret in the orchestrator's namespace (default namespace: `backup-system`) containing the password:
+Restic requires an encryption password to access repositories. Create an Opaque source Secret in the orchestrator's namespace (default namespace: `backup-system`) containing the password:
 
 ```yaml
 apiVersion: v1
@@ -96,6 +96,13 @@ type: Opaque
 stringData:
   password: "your-secure-encryption-password-here"
 ```
+
+Before starting runners, the orchestrator copies this value into its owned
+`backup-restic-credentials` Secret in each target namespace. Runner Jobs use a
+`SecretKeyRef`; the password is never stored literally in a Job specification.
+The source Secret is operator-owned and is never adopted or removed. Target
+copies are rotated on normal runs and removed only by explicit managed-resource
+cleanup.
 
 ### 2. Enable Backups on PVCs
 
@@ -142,6 +149,7 @@ When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you 
 | `nfsSubpath` | `""` | Optional subpath appended to the NFS export path. |
 | `nfsCsiDriver` | `'nfs.csi.k8s.io'` | CSI driver name used for static NFS PersistentVolumes. |
 | `resticSecretName` | `'restic-repository-password'` | Secret name housing the Restic repository encryption password. |
+| `resticImage` | `'restic/restic:0.18.1'` | Pinned Restic runner image. Override only with a version tested by the upgrade procedure below. |
 
 ---
 
@@ -169,7 +177,16 @@ If you have annotated one or more PVCs with a restore trigger (e.g. `backup.rest
 
 Cleanup is a separate maintenance operation, not part of a successful backup run. Invoke the orchestrator image as a one-off Job using its normal ServiceAccount and the `--cleanup-managed-resources` flag. Add `--namespace=<target-namespace>` to restrict cleanup; without it, the command scans every namespace allowed by RBAC.
 
-The command deletes owned pipeline artifacts and then removes each stable managed NFS PV/PVC pair only when both resources pass ownership validation and no active Pod may still mount the claim. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
+The command deletes owned pipeline artifacts and per-target runner credential Secrets, then removes each stable managed NFS PV/PVC pair only when both resources pass ownership validation and no active Pod may still mount the claim. The operator-provisioned source credential Secret is never deleted. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
+
+### Upgrading Restic
+
+Restic runner upgrades are deliberate repository changes. Review the upstream
+release notes and repository-format compatibility, change the `resticImage`
+version in your Jsonnet environment (and the library default only when adopting
+that version repository-wide), render the manifests, then run `go test ./...`,
+`go vet ./...`, and the minikube smoke scenario before deployment. Do not use a
+floating `latest` tag.
 
 ---
 

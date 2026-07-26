@@ -53,7 +53,6 @@ func BuildRunnerJob(spec RunnerSpec) (*batchv1.Job, error) {
 	}
 
 	backoffLimit := int32(0)
-	ttlSeconds := int32(3600)
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        spec.Name,
@@ -62,8 +61,7 @@ func BuildRunnerJob(spec RunnerSpec) (*batchv1.Job, error) {
 			Annotations: spec.Metadata.Annotations,
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit:            &backoffLimit,
-			TTLSecondsAfterFinished: &ttlSeconds,
+			BackoffLimit: &backoffLimit,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: spec.Metadata.Labels},
 				Spec: corev1.PodSpec{
@@ -90,7 +88,6 @@ type EnvironmentSpec struct {
 	TargetNamespace string
 	TargetPVC       string
 	Repository      string
-	Password        string
 }
 
 func CommonEnvironment(spec EnvironmentSpec) []corev1.EnvVar {
@@ -98,7 +95,13 @@ func CommonEnvironment(spec EnvironmentSpec) []corev1.EnvVar {
 		{Name: "TARGET_NS", Value: spec.TargetNamespace},
 		{Name: "TARGET_PVC", Value: spec.TargetPVC},
 		{Name: "RESTIC_REPOSITORY", Value: spec.Repository},
-		{Name: "RESTIC_PASSWORD", Value: spec.Password},
+		{
+			Name: "RESTIC_PASSWORD",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: kube.RunnerCredentialSecretName},
+				Key:                  kube.RunnerCredentialSecretKey,
+			}},
+		},
 		{Name: "RESTIC_EXIT_SUCCESS", Value: strconv.Itoa(int(ExitCodeSuccess))},
 		{Name: "RESTIC_EXIT_REPOSITORY_EXISTS_EMPTY", Value: strconv.Itoa(int(ExitCodeRepositoryExistsEmpty))},
 		{Name: "RESTIC_EXIT_REPOSITORY_EXISTS_NOT_EMPTY", Value: strconv.Itoa(int(ExitCodeRepositoryExistsNotEmpty))},

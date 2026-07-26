@@ -90,7 +90,7 @@ local defaults = {
   image: 'homelab/backup-orchestrator:latest',
 
   // The container image used for the restic runner Jobs performing backup, forget/prune, and restore/verification.
-  resticImage: 'restic/restic:latest',
+  resticImage: 'restic/restic:0.18.1',
 
   // The cluster/host identifier tagged on restic snapshots to distinguish backup origins.
   clusterName: 'kubernetes',
@@ -137,7 +137,7 @@ local defaults = {
       {
         apiGroups: [''],
         resources: ['secrets'],
-        verbs: ['get'],
+        verbs: ['get', 'create', 'update', 'delete'],
       },
       {
         apiGroups: [''],

@@ -135,6 +135,22 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 	return nfsPvcMap, nil
 }
 
+func (o *Orchestrator) ensureRunnerCredentialsForNamespaces(ctx context.Context, targetNamespaces []string, password string) error {
+	if o.config.DryRun {
+		return nil
+	}
+	for _, namespace := range targetNamespaces {
+		secret, err := kube.BuildRunnerCredentialSecret(namespace, password)
+		if err != nil {
+			return err
+		}
+		if err := o.kubeClient.EnsureRunnerCredentialSecret(ctx, secret); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (o *Orchestrator) cleanupAllNFSVolumes(ctx context.Context, targetNamespaces []string) error {
 	o.logger.Info("cleaning up static NFS PVs and PVCs across target namespaces", "namespaces", targetNamespaces)
 	if o.config.DryRun {
@@ -211,6 +227,11 @@ func (o *Orchestrator) cleanupAllManagedResources(ctx context.Context) error {
 			if err := o.kubeClient.DeleteSnapshot(ctx, ns, snapshot.Name, ownership, false); err != nil {
 				cleanupErrs = errors.Join(cleanupErrs, err)
 			}
+		}
+
+		o.logger.Info("deleting managed runner credential Secret", "namespace", ns, "secret", kube.RunnerCredentialSecretName)
+		if err := o.kubeClient.DeleteRunnerCredentialSecret(ctx, ns); err != nil {
+			cleanupErrs = errors.Join(cleanupErrs, err)
 		}
 	}
 

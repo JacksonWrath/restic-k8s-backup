@@ -49,6 +49,5 @@ type Orchestrator struct {
 	kubeClient     *kube.Client
 	config         config.Config
 	logger         *slog.Logger
-	resticPassword string
 	identitySource pipeline.IdentitySource
 }

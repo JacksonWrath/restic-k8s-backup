@@ -45,6 +45,9 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 	if cfg.RestoreVerifyInterval != 24*time.Hour || !cfg.TestHooks.MutateVerificationSnapshot {
 		t.Fatalf("unexpected verification configuration: interval=%s hooks=%+v", cfg.RestoreVerifyInterval, cfg.TestHooks)
 	}
+	if cfg.ResticImage != DefaultResticImage || strings.HasSuffix(cfg.ResticImage, ":latest") {
+		t.Fatalf("default Restic image = %q, want pinned %q", cfg.ResticImage, DefaultResticImage)
+	}
 
 	if flag.CommandLine.Lookup("namespace") != nil {
 		t.Fatal("Load registered flags on the process-global flag set")

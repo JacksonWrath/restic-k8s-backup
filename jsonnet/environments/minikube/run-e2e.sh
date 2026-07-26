@@ -180,6 +180,7 @@ reset_test_resources() {
   kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --now
   kubectl delete pods -n "${namespace}" -l 'job-name=restore-job-test' --ignore-not-found --now
   kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
+  kubectl delete secret backup-restic-credentials -n "${namespace}" --ignore-not-found
 
   kubectl patch pv local-nfs-pv -p '{"spec":{"claimRef":null}}' --type=merge 2>/dev/null || true
 
@@ -536,6 +537,8 @@ kubectl logs -n "${namespace}" "job/${job_name}" -c backup-orchestrator
 log "Verifying backup annotations"
 wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-run}' "${job_name}"
 wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/managed-by}' 'restic-backup-orchestrator'
+wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/stage}' 'credentials'
 validation_timestamp="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-restore-validation-timestamp}')"
 if [[ -z "${validation_timestamp}" ]]; then
   printf 'Expected restore verification timestamp annotation to be set.\n' >&2
@@ -551,6 +554,7 @@ fi
 
 log "Cleaning up Kubernetes test resources"
 delete_restore_validation_resources
+kubectl delete secret backup-restic-credentials -n "${namespace}" --ignore-not-found --wait=false
 kubectl delete pvc backup-nfs-pvc global-nfs-pvc -n "${namespace}" --ignore-not-found --wait=false
 kubectl delete pv backup-nfs-pv-default --ignore-not-found --wait=false
 kubectl delete jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --wait=false

@@ -18,12 +18,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return o.cleanupAllManagedResources(ctx)
 	}
 
+	var resticPassword string
 	if !o.config.DryRun {
 		password, err := o.loadResticPassword(ctx)
 		if err != nil {
 			return err
 		}
-		o.resticPassword = password
+		resticPassword = password
 	}
 
 	pvcs, err := o.listBackupPVCs(ctx)
@@ -52,6 +53,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		targetNamespaces = append(targetNamespaces, ns)
 	}
 	sort.Strings(targetNamespaces)
+	if err := o.ensureRunnerCredentialsForNamespaces(ctx, targetNamespaces, resticPassword); err != nil {
+		return fmt.Errorf("ensure runner credentials: %w", err)
+	}
 
 	if _, err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
 		return fmt.Errorf("ensure static NFS storage: %w", err)

@@ -30,6 +30,7 @@ const (
 	StageVerification       Stage = "verify"
 	StageRestore            Stage = "restore"
 	StageNFS                Stage = "nfs"
+	StageCredentials        Stage = "credentials"
 )
 
 type Outcome string

@@ -29,7 +29,7 @@ each phase.
 | 6 | Separate workflows and transactional finalization | Complete |
 | 7 | Replace the concurrency scheduler | Complete |
 | 8 | Make NFS infrastructure behavior explicit | Complete |
-| 9 | Credential and operational hardening | Pending |
+| 9 | Credential and operational hardening | Complete |
 
 Allowed status values are `Pending`, `In progress`, `Blocked`, and `Complete`.
 An agent should change a phase to `In progress` only while implementing it and
@@ -636,3 +636,18 @@ Explicit managed-resource cleanup prevalidates ownership of both resources and
 preserves the pair when resource reads or Pod listing fail, or while any
 non-terminal Pod may still mount the claim. Normal workflow cleanup never
 removes this infrastructure.
+
+### 2026-07-25: Runner credentials are namespace-local owned infrastructure
+
+The operator-provisioned password Secret remains a read-only source in the
+controller namespace. Normal runs create or rotate a separately named, owned
+Secret in every target namespace, and runner Jobs reference its password key
+through `SecretKeyRef` so literal credentials are absent from Job specs.
+Same-named unmanaged and incompatible immutable Secrets are never adopted or
+rewritten. Target copies persist through normal workflow cleanup and are
+removed only by explicit managed-resource cleanup after ownership validation.
+The default runner image is pinned to `restic/restic:0.18.1`; future upgrades
+require an explicit version change and the documented verification workflow.
+Runner Jobs no longer set `ttlSecondsAfterFinished`: ownership-aware workflow
+cleanup removes them after durable finalization, so Kubernetes cannot expire
+the only completed evidence while finalization still needs to be retried.

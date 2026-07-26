@@ -36,8 +36,8 @@ func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
 			if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 {
 				t.Fatalf("backoff limit = %#v, want 0", job.Spec.BackoffLimit)
 			}
-			if job.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != 3600 {
-				t.Fatalf("TTL = %#v, want 3600", job.Spec.TTLSecondsAfterFinished)
+			if job.Spec.TTLSecondsAfterFinished != nil {
+				t.Fatalf("TTL = %#v, want nil so evidence persists until finalization", job.Spec.TTLSecondsAfterFinished)
 			}
 			pod := job.Spec.Template.Spec
 			if pod.RestartPolicy != corev1.RestartPolicyNever || len(pod.Containers) != 1 {
@@ -88,6 +88,25 @@ func TestCommonEnvironmentUsesNamedProtocolExitCodes(t *testing.T) {
 	t.Parallel()
 
 	environment := CommonEnvironment(EnvironmentSpec{})
+	foundPassword := false
+	for _, env := range environment {
+		if env.Name != "RESTIC_PASSWORD" {
+			continue
+		}
+		foundPassword = true
+		if env.Value != "" || env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil {
+			t.Fatalf("RESTIC_PASSWORD is not sourced from a Secret key: %#v", env)
+		}
+		if got := env.ValueFrom.SecretKeyRef.Name; got != kube.RunnerCredentialSecretName {
+			t.Fatalf("RESTIC_PASSWORD Secret name = %q, want %q", got, kube.RunnerCredentialSecretName)
+		}
+		if got := env.ValueFrom.SecretKeyRef.Key; got != kube.RunnerCredentialSecretKey {
+			t.Fatalf("RESTIC_PASSWORD Secret key = %q, want %q", got, kube.RunnerCredentialSecretKey)
+		}
+	}
+	if !foundPassword {
+		t.Fatal("RESTIC_PASSWORD environment variable is missing")
+	}
 	want := map[string]string{
 		"RESTIC_EXIT_SUCCESS":                     strconv.Itoa(int(ExitCodeSuccess)),
 		"RESTIC_EXIT_REPOSITORY_EXISTS_EMPTY":     strconv.Itoa(int(ExitCodeRepositoryExistsEmpty)),

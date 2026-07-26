@@ -41,12 +41,12 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--nfs-csi-driver`: Name of the NFS CSI driver installed on the cluster (defaults to `nfs.csi.k8s.io`).
 - `--default-snapshot-class`: Default VolumeSnapshotClass to use for provisioning snapshots (defaults to `rook-ceph-block`).
 - `--restic-secret-name` and `--restic-secret-key`: Secret name and key containing the repository password.
-- `--restic-image`: Docker image used for the restic runner jobs.
+- `--restic-image`: Version-pinned Docker image used for the restic runner jobs (default `restic/restic:0.18.1`).
 - `--cluster-name`: Host/cluster identifier tagged on snapshots.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
 - `--max-concurrent-jobs`: Maximum active Restic backup, verification, and restore Jobs. Jobs discovered during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
-- `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It deletes owned pipeline artifacts, then removes stable managed NFS infrastructure only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched.
+- `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It deletes owned pipeline artifacts and target-namespace runner credential Secrets, then removes stable managed NFS infrastructure only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched. The operator-owned source password Secret is never removed.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
 Configuration is validated before Kubernetes clients are created. Retention values must be non-negative, `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode.
@@ -85,7 +85,16 @@ For every target namespace, normal execution ensures or validates a managed stat
 ## 4. Restic Repository Operations
 
 ### Password Secret
-Restic requires an encryption password to access repositories. You must provision an Opaque `Secret` containing the repository password in the orchestrator namespace prior to deployment. The orchestrator references this Secret and forwards the password to runner jobs via the `RESTIC_PASSWORD` environment variable.
+Restic requires an encryption password to access repositories. You must provision an Opaque source `Secret` containing the repository password in the orchestrator namespace prior to deployment. Before creating Jobs, the orchestrator ensures an owned `backup-restic-credentials` Secret in every target namespace and updates its `password` key when the source value changes. A same-named unmanaged Secret or an incompatible immutable managed Secret is left untouched and fails the run. Runner Jobs populate `RESTIC_PASSWORD` with `SecretKeyRef`, so the password is absent from the Job specification. Normal workflow cleanup retains the target Secret; only `--cleanup-managed-resources` may delete it after ownership validation, and it never deletes the source Secret.
+
+### Restic image upgrades
+
+The default runner image is pinned to `restic/restic:0.18.1`. To upgrade,
+review the upstream Restic release notes and repository compatibility, set the
+new version in the environment's `resticImage` field, render and review the
+manifests, and run the Go checks plus the minikube smoke scenario. Change the
+library and CLI defaults only after that version is accepted for all new
+deployments; floating tags such as `latest` are not supported defaults.
 
 ### Automatic Initialization
 When a backup Job is created, it checks whether a restic repository already exists under the corresponding subfolder on the NFS target. If missing, it initializes the repository (`restic init`) before backing up data.
@@ -106,6 +115,12 @@ the retained artifacts, correct the underlying problem, then run
 `--cleanup-managed-resources`; the next normal run starts a fresh backup and
 verification pipeline. If durable finalization itself fails, the same evidence
 remains so a restart can retry the PVC patch before any cleanup.
+
+Runner Jobs have no automatic `ttlSecondsAfterFinished`. Successful Jobs are
+deleted by ownership-aware workflow cleanup only after durable PVC
+finalization. Completed evidence therefore remains available across an
+arbitrarily long interruption; failed verification evidence remains until
+explicit managed-resource cleanup.
 
 ### Safety Check and Auto-Restoration
 To prevent data loss on cluster recreate:
@@ -143,7 +158,7 @@ Restoration can be handled automatically, declaratively via annotations, or manu
 1. **Create a Restore PVC**: Define and apply a target `PersistentVolumeClaim` (e.g., `app-restore-pvc`) with equivalent size to mount the restored data.
 2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the managed NFS PVC in that namespace. Specify:
    - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/<namespace>-<pvc-name>`).
-   - `RESTIC_PASSWORD` sourced from the repo password Secret.
+   - `RESTIC_PASSWORD` sourced from the namespace-local `backup-restic-credentials` Secret (or another explicitly provisioned Secret for a fully manual workflow).
    - A shell command that runs `restic restore latest --target /target` to restore the backup data onto the PVC.
 3. **Verify and Update Apps**:
    - Check the Job logs to verify restic completed successfully.

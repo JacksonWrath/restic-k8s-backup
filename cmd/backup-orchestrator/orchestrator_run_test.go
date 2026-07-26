@@ -390,6 +390,15 @@ func TestCleanupAllManagedResources(t *testing.T) {
 
 	client := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-1"}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name:      kube.RunnerCredentialSecretName,
+			Namespace: "ns-1",
+			Labels: map[string]string{
+				managedByLabel: managedByValue,
+				stageLabel:     string(pipeline.StageCredentials),
+			},
+		}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "source-password", Namespace: "ns-1"}},
 		&corev1.PersistentVolume{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   "backup-nfs-pv-ns-1",
@@ -448,6 +457,13 @@ func TestCleanupAllManagedResources(t *testing.T) {
 	}
 	if len(pvcs.Items) != 1 || pvcs.Items[0].Name != "unmanaged-pvc" {
 		t.Fatalf("expected only unmanaged-pvc remaining, got %v", pvcs.Items)
+	}
+	secrets, err := client.CoreV1().Secrets("ns-1").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list Secrets returned error: %v", err)
+	}
+	if len(secrets.Items) != 1 || secrets.Items[0].Name != "source-password" {
+		t.Fatalf("expected only source-password Secret remaining, got %v", secrets.Items)
 	}
 }
 

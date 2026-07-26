@@ -28,7 +28,7 @@ backup.backupOrchestrator({
   resticSecretName: 'restic-repo-passwords',
   resticSecretKey: 'default-password',
   image: 'homelab/backup-orchestrator:' + imageTag,
-  resticImage: 'restic/restic:latest',
+  resticImage: 'restic/restic:0.18.1',
   clusterName: 'minikube',
   restoreVerificationInterval: restoreVerificationInterval,
   orchestratorRestartPolicy: orchestratorRestartPolicy,

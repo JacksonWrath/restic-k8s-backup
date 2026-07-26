@@ -187,6 +187,7 @@ stateDiagram-v2
 ```
 
 - **Detecting Completed Jobs**: If a runner Job is already complete, the resumed orchestrator reads its exact outcome and retries durable finalization before considering cleanup. Completed evidence is not discarded merely because the Job stopped running.
+- **Runner Job retention**: Runner Jobs do not set an automatic Kubernetes TTL. Successful Jobs are removed only after durable finalization; interrupted or failed evidence remains until resumption or explicit managed-resource cleanup.
 - **Independent Finalization per PVC**: Each PVC pipeline is independent. Once one pipeline has a durable result, its owned ephemeral resources can be cleaned up without waiting for other PVCs. A failed finalization preserves that pipeline's evidence.
 - **Durable Run Tracking**: Before successful cleanup, the orchestrator stamps a state marker on the **Source PVC** using annotations:
   - `backup.restic.io/last-attempt-timestamp: <rfc3339-timestamp>`
@@ -263,8 +264,11 @@ The orchestrator operates within the principle of least privilege, governed by a
 
 ### Secret Management
 - **Restic Repository Encryption**: The encryption key for each PVC repository is stored in a Kubernetes `Secret`. There will be one shared password for all repositories.
-- The secret contains a key in the format `password`.
-- The password is injected into the Restic Backup Job as an environment variable (`RESTIC_PASSWORD`).
+- An operator-owned source Secret in the controller namespace contains the configured password key. It is read but never adopted or deleted.
+- Before scheduling runners, the orchestrator creates or rotates an owned `backup-restic-credentials` Secret in each target namespace. Same-named unmanaged or incompatible immutable Secrets are rejected and left untouched.
+- Backup, verification, and restore Jobs populate `RESTIC_PASSWORD` from that target Secret with `SecretKeyRef`; the literal password is not present in Job specifications.
+- Target credential Secrets persist across normal runs and are deleted only by explicit managed-resource cleanup after ownership validation.
+- The default Restic runner image is version-pinned. Upgrades require an explicit manifest/default change followed by unit, vet, and minikube smoke verification.
 
 ### RBAC Privileges Required
 The Go Orchestrator ServiceAccount requires the following permissions:
@@ -274,7 +278,7 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 | `""` (Core) | `persistentvolumeclaims` | `get`, `list`, `create`, `patch`, `update`, `delete` | Finalize source metadata and manage derived and NFS claims |
 | `""` (Core) | `persistentvolumes` | `get`, `list`, `create`, `update`, `delete` | Ensure, repair a proven stale claim UID, and explicitly clean up managed NFS volumes |
 | `""` (Core) | `namespaces` | `get`, `list` | Discover target namespaces |
-| `""` (Core) | `secrets` | `get` | Fetch Restic repository passwords |
+| `""` (Core) | `secrets` | `get`, `create`, `update`, `delete` | Read the source password and reconcile owned target-namespace runner credentials |
 | `""` (Core) | `pods`, `pods/log` | `get`, `list`, `delete` | Monitor runner Pods, fetch logs, and perform owned cleanup |
 | `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, and restore Jobs |
 | `snapshot.storage.k8s.io` | `volumesnapshots` | `get`, `list`, `create`, `delete` | Provision and clean up CSI Volume Snapshots |

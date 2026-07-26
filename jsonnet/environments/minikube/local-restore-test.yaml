@@ -29,7 +29,7 @@ spec:
             claimName: backup-nfs-pvc
       containers:
         - name: restic-restore
-          image: restic/restic:latest
+          image: restic/restic:0.18.1
           volumeMounts:
             - name: restore-volume
               mountPath: /target

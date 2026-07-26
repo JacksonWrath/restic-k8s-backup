@@ -11,6 +11,8 @@ import (
 
 var resticSnapshotIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{1,64}$`)
 
+const DefaultResticImage = "restic/restic:0.18.1"
+
 const (
 	jobNameEnv                        = "JOB_NAME"
 	podNamespaceEnv                   = "POD_NAMESPACE"
@@ -191,7 +193,7 @@ func newFlagSet(cfg *Config, output io.Writer) *flag.FlagSet {
 	flags.StringVar(&cfg.DefaultSnapshotClass, "default-snapshot-class", "rook-ceph-block", "Default VolumeSnapshotClass to use when PVC annotations do not override it.")
 	flags.StringVar(&cfg.ResticSecretName, "restic-secret-name", "restic-repository-password", "Precreated Secret in the orchestrator namespace containing the shared restic password.")
 	flags.StringVar(&cfg.ResticSecretKey, "restic-secret-key", "password", "Key inside the precreated restic Secret that stores the password.")
-	flags.StringVar(&cfg.ResticImage, "restic-image", "restic/restic:latest", "Container image used for the restic runner Job.")
+	flags.StringVar(&cfg.ResticImage, "restic-image", DefaultResticImage, "Pinned container image used for the restic runner Job.")
 	flags.StringVar(&cfg.ClusterName, "cluster-name", "kubernetes", "Value passed to restic --host for snapshots.")
 	flags.IntVar(&cfg.DefaultKeepDaily, "default-keep-daily", 7, "Default keep-daily retention value.")
 	flags.IntVar(&cfg.DefaultKeepWeekly, "default-keep-weekly", 4, "Default keep-weekly retention value.")
