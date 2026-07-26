@@ -17,6 +17,7 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 		kubeconfigEnv:                     " /tmp/kubeconfig ",
 		restoreVerificationIntervalEnv:    "24h",
 		mutateVerificationSnapshotTestEnv: "yes",
+		runnerPendingTimeoutTestEnv:       "5s",
 	}
 	cfg, err := Load([]string{
 		"--namespace= apps ",
@@ -42,7 +43,7 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 	if cfg.CurrentJobName != "orchestrator-123" || cfg.Kubeconfig != "/tmp/kubeconfig" {
 		t.Fatalf("unexpected process environment: job=%q kubeconfig=%q", cfg.CurrentJobName, cfg.Kubeconfig)
 	}
-	if cfg.RestoreVerifyInterval != 24*time.Hour || !cfg.TestHooks.MutateVerificationSnapshot {
+	if cfg.RestoreVerifyInterval != 24*time.Hour || !cfg.TestHooks.MutateVerificationSnapshot || cfg.TestHooks.RunnerPendingTimeout != 5*time.Second {
 		t.Fatalf("unexpected verification configuration: interval=%s hooks=%+v", cfg.RestoreVerifyInterval, cfg.TestHooks)
 	}
 	if cfg.ResticImage != DefaultResticImage || strings.HasSuffix(cfg.ResticImage, ":latest") {
@@ -99,6 +100,8 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 		{name: "invalid duration", args: []string{"--dry-run"}, env: map[string]string{restoreVerificationIntervalEnv: "tomorrow"}, wantErr: restoreVerificationIntervalEnv},
 		{name: "negative duration", args: []string{"--dry-run"}, env: map[string]string{restoreVerificationIntervalEnv: "-1h"}, wantErr: "non-negative"},
 		{name: "invalid test boolean", args: []string{"--dry-run"}, env: map[string]string{mutateVerificationSnapshotTestEnv: "sometimes"}, wantErr: mutateVerificationSnapshotTestEnv},
+		{name: "invalid Pending timeout test duration", args: []string{"--dry-run"}, env: map[string]string{runnerPendingTimeoutTestEnv: "never"}, wantErr: runnerPendingTimeoutTestEnv},
+		{name: "non-positive Pending timeout test duration", args: []string{"--dry-run"}, env: map[string]string{runnerPendingTimeoutTestEnv: "0s"}, wantErr: runnerPendingTimeoutTestEnv},
 		{name: "positional argument", args: []string{"--dry-run", "extra"}, wantErr: "unexpected positional"},
 	}
 

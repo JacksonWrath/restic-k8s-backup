@@ -683,12 +683,26 @@ func TestWaitForJobCompletionPodPendingTimeout(t *testing.T) {
 		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
-	succeeded, err := o.waitForJobCompletion(context.Background(), namespace, jobName)
+	observation, err := o.waitForJobCompletion(context.Background(), namespace, jobName)
 	if err != nil {
 		t.Fatalf("expected no error from waitForJobCompletion on timeout, got %v", err)
 	}
-	if succeeded {
-		t.Fatalf("expected waitForJobCompletion to return succeeded=false on pod pending timeout")
+	if observation.State != kube.JobObservationStillActive {
+		t.Fatalf("waitForJobCompletion state = %q, want %q", observation.State, kube.JobObservationStillActive)
+	}
+
+	if _, err := o.observeRunnerCompletion(context.Background(), namespace, jobName); err == nil {
+		t.Fatal("observeRunnerCompletion returned nil error for a still-active Job")
+	} else {
+		var incomplete *runnerObservationIncompleteError
+		if !errors.As(err, &incomplete) {
+			t.Fatalf("observeRunnerCompletion error = %T %v, want runnerObservationIncompleteError", err, err)
+		}
+	}
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("still-active Job was mutated after Pending timeout: %#v", action)
+		}
 	}
 
 	failureDetail := o.describeJobFailure(context.Background(), namespace, jobName)

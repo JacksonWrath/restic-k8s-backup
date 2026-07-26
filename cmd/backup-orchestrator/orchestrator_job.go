@@ -146,10 +146,10 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 
 var podPendingTimeout = 5 * time.Minute
 
-func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobName string) (bool, error) {
+func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobName string) (kube.JobObservation, error) {
 	o.logger.Info("waiting for restic Job to complete", "namespace", namespace, "job", jobName)
 	if o.config.DryRun {
-		return true, nil
+		return kube.JobObservation{State: kube.JobObservationTerminalSucceeded}, nil
 	}
 
 	logCtx, cancelLogs := context.WithCancel(ctx)
@@ -161,18 +161,70 @@ func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobN
 		o.streamJobLogs(logCtx, namespace, jobName)
 	}()
 
-	result, err := o.kubeClient.WaitForJobCompletion(ctx, namespace, jobName, 5*time.Second, podPendingTimeout, o.now)
+	pendingTimeout := podPendingTimeout
+	if o.config.TestHooks.RunnerPendingTimeout > 0 {
+		pendingTimeout = o.config.TestHooks.RunnerPendingTimeout
+	}
+	result, err := o.kubeClient.WaitForJobCompletion(ctx, namespace, jobName, 5*time.Second, pendingTimeout, o.now)
 
 	cancelLogs()
 	<-logDone
 
 	if err != nil {
-		return false, err
+		return result, err
 	}
-	if result.PendingPodName != "" {
-		o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", result.PendingPodName, "pendingDuration", result.PendingFor, "timeout", podPendingTimeout)
+	if result.State == kube.JobObservationStillActive {
+		o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", result.PendingPodName, "pendingDuration", result.PendingFor, "timeout", pendingTimeout)
 	}
-	return result.Succeeded, nil
+	return result, nil
+}
+
+type runnerObservationIncompleteError struct {
+	namespace   string
+	jobName     string
+	observation kube.JobObservation
+	cause       error
+}
+
+func (e *runnerObservationIncompleteError) Error() string {
+	if e.observation.State == kube.JobObservationStillActive {
+		return fmt.Sprintf("runner Job %s/%s remains active after observing Pod %s Pending for %s", e.namespace, e.jobName, e.observation.PendingPodName, e.observation.PendingFor)
+	}
+	if e.cause == nil {
+		return fmt.Sprintf("runner Job %s/%s observation ended in non-terminal state %q", e.namespace, e.jobName, e.observation.State)
+	}
+	return fmt.Sprintf("runner Job %s/%s observation failed: %v", e.namespace, e.jobName, e.cause)
+}
+
+func (e *runnerObservationIncompleteError) Unwrap() error {
+	return e.cause
+}
+
+// observeRunnerCompletion converts only confirmed terminal observations to a
+// success value. A still-active or unobservable Job returns a typed error so
+// the scheduler can retain its capacity reservation for the rest of the run.
+func (o *Orchestrator) observeRunnerCompletion(ctx context.Context, namespace, jobName string) (bool, error) {
+	observation, err := o.waitForJobCompletion(ctx, namespace, jobName)
+	if err != nil {
+		return false, &runnerObservationIncompleteError{namespace: namespace, jobName: jobName, observation: observation, cause: err}
+	}
+	switch observation.State {
+	case kube.JobObservationTerminalSucceeded:
+		return true, nil
+	case kube.JobObservationTerminalFailed:
+		return false, nil
+	case kube.JobObservationStillActive, kube.JobObservationFailed:
+		return false, &runnerObservationIncompleteError{namespace: namespace, jobName: jobName, observation: observation}
+	default:
+		return false, &runnerObservationIncompleteError{
+			namespace: namespace,
+			jobName:   jobName,
+			observation: kube.JobObservation{
+				State: kube.JobObservationFailed,
+			},
+			cause: fmt.Errorf("unknown Job observation state %q", observation.State),
+		}
+	}
 }
 
 func (o *Orchestrator) streamJobLogs(ctx context.Context, namespace, jobName string) {
@@ -287,7 +339,7 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 	}
 
 	if state.Phase() == pipeline.PhaseRestoreJobActive {
-		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.RestoreJobName())
+		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.RestoreJobName())
 		if err != nil {
 			return err
 		}

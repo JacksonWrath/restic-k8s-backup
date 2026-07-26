@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -123,6 +124,85 @@ func TestPipelineSchedulerCountsActiveBootstrapProbe(t *testing.T) {
 		if result.err != nil {
 			t.Fatalf("result %d error = %v", index, result.err)
 		}
+	}
+}
+
+func TestPipelineSchedulerPreservesCapacityAfterNonTerminalObservation(t *testing.T) {
+	tests := []struct {
+		name        string
+		observation kube.JobObservation
+		cause       error
+	}{
+		{
+			name: "Pending timeout",
+			observation: kube.JobObservation{
+				State:          kube.JobObservationStillActive,
+				PendingPodName: "active-pod",
+				PendingFor:     6 * time.Minute,
+			},
+		},
+		{
+			name:        "inspection error",
+			observation: kube.JobObservation{State: kube.JobObservationFailed},
+			cause:       errors.New("transient API error"),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			active := schedulerWork(t, "active", activeBackupState(t, "active"))
+			queued := schedulerWork(t, "queued", pipeline.Reconstruct("queued", false, nil))
+			started := make(chan string, 2)
+			scheduler := pipelineScheduler{
+				maxActive: 1,
+				reconcile: func(_ context.Context, pvc *corev1.PersistentVolumeClaim, _ pipeline.State) error {
+					started <- pvc.Name
+					if pvc.Name == "active" {
+						return &runnerObservationIncompleteError{
+							namespace: pvc.Namespace, jobName: "active-job", observation: test.observation, cause: test.cause,
+						}
+					}
+					return nil
+				},
+			}
+
+			results := scheduler.Run(context.Background(), []pipelineWork{active, queued})
+			assertNextName(t, started, "active")
+			assertNotStarted(t, started, "queued")
+			if len(results) != 2 {
+				t.Fatalf("results = %d, want 2", len(results))
+			}
+			var incomplete *runnerObservationIncompleteError
+			if !errors.As(results[0].err, &incomplete) {
+				t.Fatalf("active result error = %T %v, want runnerObservationIncompleteError", results[0].err, results[0].err)
+			}
+			if results[1].err == nil || !strings.Contains(results[1].err.Error(), "capacity remains reserved") {
+				t.Fatalf("queued result error = %v, want capacity-reservation cancellation", results[1].err)
+			}
+		})
+	}
+}
+
+func TestPipelineSchedulerReleasesCapacityAfterConfirmedTerminalFailure(t *testing.T) {
+	active := schedulerWork(t, "active", activeBackupState(t, "active"))
+	queued := schedulerWork(t, "queued", pipeline.Reconstruct("queued", false, nil))
+	started := make(chan string, 2)
+	scheduler := pipelineScheduler{
+		maxActive: 1,
+		reconcile: func(_ context.Context, pvc *corev1.PersistentVolumeClaim, _ pipeline.State) error {
+			started <- pvc.Name
+			if pvc.Name == "active" {
+				return errors.New("durably finalized terminal failure")
+			}
+			return nil
+		},
+	}
+
+	results := scheduler.Run(context.Background(), []pipelineWork{active, queued})
+	assertNextName(t, started, "active")
+	assertNextName(t, started, "queued")
+	if results[0].err == nil || results[1].err != nil {
+		t.Fatalf("results = %#v, want terminal failure followed by successful queued dispatch", results)
 	}
 }
 

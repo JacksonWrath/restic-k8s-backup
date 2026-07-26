@@ -32,7 +32,7 @@ remediation tasks satisfy their acceptance criteria.
 | 4 | Introduce the Kubernetes facade | Pending |
 | 5 | Replace resource guessing with explicit state reconstruction | Pending |
 | 6 | Separate workflows and transactional finalization | Pending |
-| 7 | Replace the concurrency scheduler | Pending |
+| 7 | Replace the concurrency scheduler | Complete |
 | 8 | Make NFS infrastructure behavior explicit | Pending |
 | 9 | Credential and operational hardening | Complete |
 
@@ -534,6 +534,17 @@ available. If it is unavailable, report that clearly; do not claim E2E
 verification.
 
 ## Decision log
+
+### 2026-07-26: Scheduler capacity requires a terminal runner observation
+
+Phase 7 remediation is complete. Active runner inventory now precedes PVC
+selection, and runner waits distinguish terminal success, terminal failure,
+still-active Pending timeouts, and observation failures. Only a confirmed
+terminal state can release a runner's capacity after reconciliation and durable
+finalization; a non-terminal observation exit stops remaining queued dispatch
+for that orchestrator run while preserving the Kubernetes Job and its evidence.
+The focused scheduler tests, race detector, and minikube Pending-runner scenario
+passed.
 
 ### 2026-07-25: Reopen audited gaps through the remediation plan
 

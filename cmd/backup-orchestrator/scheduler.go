@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
@@ -107,6 +108,10 @@ func (s pipelineScheduler) Run(ctx context.Context, work []pipelineWork) []pipel
 		running--
 		results[result.index] = result.result
 		completed++
+		var incomplete *runnerObservationIncompleteError
+		if errors.As(result.result.err, &incomplete) {
+			cancelQueued(fmt.Errorf("active runner capacity remains reserved after non-terminal observation: %w", incomplete))
+		}
 	}
 
 	return results

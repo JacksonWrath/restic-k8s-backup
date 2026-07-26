@@ -70,7 +70,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Complete |
 | R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Complete |
 | R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Complete |
-| R7 | Preserve capacity after non-terminal runner observation exits | R6 | Pending |
+| R7 | Preserve capacity after non-terminal runner observation exits | R6 | Complete |
 | R8 | Make explicit NFS cleanup configuration-aware | R0 | Pending |
 | R9 | Validate per-PVC retention overrides | R0 | Pending |
 | R10 | Bound explicit managed-resource cleanup | R5, R8 | Pending |
@@ -766,6 +766,25 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Non-terminal runner observations retain capacity
+
+Task R7 replaces the ambiguous Job completion boolean with typed terminal
+success, terminal failure, still-active, and observation-failed states. A Pod
+Pending timeout now reports that its Job is still active, and API or context
+errors report an observation failure; neither path marks the runner complete,
+reads a termination result, or deletes its evidence. Reconciliation returns a
+typed capacity-preservation error that stops all remaining queued dispatch for
+the run while confirmed terminal success and failure continue through durable
+finalization before releasing capacity. Signal cancellation continues to
+detach from active Jobs and explicitly reports undispatched PVCs.
+
+Focused tests cover Pending timeouts, transient inspection failures, terminal
+success and failure, queued cancellation, and preservation of the active Job.
+The minikube harness uses an isolated test-only Pending timeout override and
+proves that the active Job remains while a queued PVC creates no Job, derived
+PVC, or VolumeSnapshot. `go test ./...`, `go vet ./...`, `go test -race ./...`,
+shell syntax validation, and the full minikube suite passed.
 
 ### 2026-07-26: Active runner inventory precedes PVC selection and filtering
 

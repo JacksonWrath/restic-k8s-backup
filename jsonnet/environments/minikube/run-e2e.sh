@@ -346,6 +346,8 @@ spec:
               fieldPath: metadata.namespace
         - name: RESTORE_VERIFICATION_INTERVAL
           value: ${restore_verification_interval}
+        - name: RUNNER_PENDING_TIMEOUT_TEST
+          value: 5s
 EOF
 
   elapsed=0
@@ -358,7 +360,16 @@ EOF
     sleep 1
     elapsed=$((elapsed + 1))
   done
-  sleep 10
+  if ! kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Failed --timeout=60s "pod/${observer_pod}"; then
+    printf 'Observer did not stop after the active runner Pending timeout.\n' >&2
+    kubectl logs -n "${namespace}" "pod/${observer_pod}" >&2 || true
+    exit 1
+  fi
+  if ! kubectl logs -n "${namespace}" "pod/${observer_pod}" 2>/dev/null | grep -q 'capacity remains reserved after non-terminal observation'; then
+    printf 'Observer did not report that Pending runner capacity remained reserved.\n' >&2
+    kubectl logs -n "${namespace}" "pod/${observer_pod}" >&2 || true
+    exit 1
+  fi
   for kind in jobs pvc volumesnapshot; do
     if kubectl get "${kind}" -n "${namespace}" -l "backup.restic.io/source-pvc=${queued_pvc}" -o name | grep -q .; then
       printf 'Queued PVC %s created %s while disabled PVC runner consumed the only slot.\n' "${queued_pvc}" "${kind}" >&2
@@ -371,7 +382,7 @@ EOF
   kubectl delete job -n "${namespace}" "${runner_job}" --ignore-not-found
   kubectl delete pvc -n "${namespace}" "${active_pvc}" "${queued_pvc}" --ignore-not-found
   kubectl label pvc -n "${namespace}" mock-app-pvc backup.restic.io/enabled=true --overwrite
-  log "Active-runner inventory validation passed"
+  log "Active-runner inventory and Pending-observation validation passed"
 }
 
 delete_restore_validation_resources() {

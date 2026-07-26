@@ -21,8 +21,17 @@ type JobStatus struct {
 	Pod       *corev1.Pod
 }
 
-type JobResult struct {
-	Succeeded      bool
+type JobObservationState string
+
+const (
+	JobObservationTerminalSucceeded JobObservationState = "terminal-succeeded"
+	JobObservationTerminalFailed    JobObservationState = "terminal-failed"
+	JobObservationStillActive       JobObservationState = "still-active"
+	JobObservationFailed            JobObservationState = "observation-failed"
+)
+
+type JobObservation struct {
+	State          JobObservationState
 	PendingPodName string
 	PendingFor     time.Duration
 }
@@ -133,19 +142,19 @@ func (c *Client) inspectJob(ctx context.Context, job *batchv1.Job) (JobStatus, e
 	return JobStatus{Pod: pod}, nil
 }
 
-func (c *Client) WaitForJobCompletion(ctx context.Context, namespace, name string, interval, pendingTimeout time.Duration, now func() time.Time) (JobResult, error) {
+func (c *Client) WaitForJobCompletion(ctx context.Context, namespace, name string, interval, pendingTimeout time.Duration, now func() time.Time) (JobObservation, error) {
 	if now == nil {
 		now = time.Now
 	}
 	job, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return JobResult{}, fmt.Errorf("get Job %s/%s before observation: %w", namespace, name, err)
+		return JobObservation{State: JobObservationFailed}, fmt.Errorf("get Job %s/%s before observation: %w", namespace, name, err)
 	}
 	if job.UID == "" {
-		return JobResult{}, fmt.Errorf("Job %s/%s has no UID", namespace, name)
+		return JobObservation{State: JobObservationFailed}, fmt.Errorf("Job %s/%s has no UID", namespace, name)
 	}
 	expectedUID := job.UID
-	var result JobResult
+	result := JobObservation{State: JobObservationFailed}
 	var pendingStart time.Time
 	err = poll(ctx, interval, func() (bool, error) {
 		current, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -160,7 +169,11 @@ func (c *Client) WaitForJobCompletion(ctx context.Context, namespace, name strin
 			return false, err
 		}
 		if status.Complete {
-			result.Succeeded = status.Succeeded
+			if status.Succeeded {
+				result.State = JobObservationTerminalSucceeded
+			} else {
+				result.State = JobObservationTerminalFailed
+			}
 			return true, nil
 		}
 		if status.Pod == nil || status.Pod.Status.Phase != corev1.PodPending {
@@ -176,12 +189,16 @@ func (c *Client) WaitForJobCompletion(ctx context.Context, namespace, name strin
 		}
 		pendingFor := now().Sub(pendingStart)
 		if pendingFor > pendingTimeout {
+			result.State = JobObservationStillActive
 			result.PendingPodName = status.Pod.Name
 			result.PendingFor = pendingFor
 			return true, nil
 		}
 		return false, nil
 	})
+	if err != nil {
+		result.State = JobObservationFailed
+	}
 	return result, err
 }
 

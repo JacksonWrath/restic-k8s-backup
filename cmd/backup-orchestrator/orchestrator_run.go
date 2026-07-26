@@ -249,7 +249,7 @@ func (o *Orchestrator) reconcileBootstrapProbe(ctx context.Context, pvc *corev1.
 	}
 
 	if state.Phase() == pipeline.PhaseBootstrapProbeActive {
-		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.BootstrapProbeJobName())
+		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.BootstrapProbeJobName())
 		if err != nil {
 			return err
 		}
@@ -380,7 +380,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 	}
 
 	if state.Phase() == pipeline.PhaseBackupJobActive {
-		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.BackupJobName())
+		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.BackupJobName())
 		if err != nil {
 			return err
 		}
@@ -487,7 +487,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 	}
 
 	if state.Phase() == pipeline.PhaseVerificationJobActive {
-		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.VerificationJobName())
+		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.VerificationJobName())
 		if err != nil {
 			return err
 		}

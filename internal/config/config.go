@@ -19,6 +19,7 @@ const (
 	kubeconfigEnv                     = "KUBECONFIG"
 	restoreVerificationIntervalEnv    = "RESTORE_VERIFICATION_INTERVAL"
 	mutateVerificationSnapshotTestEnv = "RESTORE_VERIFICATION_TEST_MUTATE_SNAPSHOT"
+	runnerPendingTimeoutTestEnv       = "RUNNER_PENDING_TIMEOUT_TEST"
 )
 
 // TestHooks contains fault injection settings used only by end-to-end tests.
@@ -26,6 +27,7 @@ const (
 // them without adding test behavior to the public CLI.
 type TestHooks struct {
 	MutateVerificationSnapshot bool
+	RunnerPendingTimeout       time.Duration
 }
 
 type Config struct {
@@ -96,6 +98,13 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (Config, error) 
 			return Config{}, fmt.Errorf("invalid %s %q: %w", mutateVerificationSnapshotTestEnv, value, err)
 		}
 		cfg.TestHooks.MutateVerificationSnapshot = enabled
+	}
+	if value := envValue(lookupEnv, runnerPendingTimeoutTestEnv); value != "" {
+		duration, err := time.ParseDuration(value)
+		if err != nil || duration <= 0 {
+			return Config{}, fmt.Errorf("invalid %s %q: expected a positive duration", runnerPendingTimeoutTestEnv, value)
+		}
+		cfg.TestHooks.RunnerPendingTimeout = duration
 	}
 
 	if err := cfg.Validate(); err != nil {

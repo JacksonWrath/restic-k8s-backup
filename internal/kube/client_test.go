@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
@@ -198,6 +199,58 @@ func TestJobObservationUsesValidatedControlledPod(t *testing.T) {
 	failure, err := client.InspectJobFailure(context.Background(), job.Namespace, job.Name)
 	if err != nil || failure.PodName != pod.Name || failure.ContainerName != "restic" {
 		t.Fatalf("InspectJobFailure = %#v, %v", failure, err)
+	}
+}
+
+func TestWaitForJobCompletionReturnsTypedTerminalObservations(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		state JobObservationState
+		set   func(*batchv1.Job)
+	}{
+		{name: "succeeded", state: JobObservationTerminalSucceeded, set: func(job *batchv1.Job) { job.Status.Succeeded = 1 }},
+		{name: "failed", state: JobObservationTerminalFailed, set: func(job *batchv1.Job) { job.Status.Failed = 1 }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			job := managedJob("backup-job")
+			test.set(job)
+			client := NewClient(fake.NewSimpleClientset(job), nil)
+
+			observation, err := client.WaitForJobCompletion(context.Background(), job.Namespace, job.Name, time.Millisecond, time.Minute, time.Now)
+			if err != nil {
+				t.Fatalf("WaitForJobCompletion returned error: %v", err)
+			}
+			if observation.State != test.state {
+				t.Fatalf("observation state = %q, want %q", observation.State, test.state)
+			}
+		})
+	}
+}
+
+func TestWaitForJobCompletionReportsObservationFailure(t *testing.T) {
+	t.Parallel()
+
+	job := managedJob("backup-job")
+	typed := fake.NewSimpleClientset(job)
+	getCount := 0
+	typed.PrependReactor("get", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		getCount++
+		if getCount == 1 {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewServiceUnavailable("transient API failure")
+	})
+	client := NewClient(typed, nil)
+
+	observation, err := client.WaitForJobCompletion(context.Background(), job.Namespace, job.Name, time.Millisecond, time.Minute, time.Now)
+	if err == nil {
+		t.Fatal("WaitForJobCompletion returned nil error")
+	}
+	if observation.State != JobObservationFailed {
+		t.Fatalf("observation state = %q, want %q", observation.State, JobObservationFailed)
 	}
 }
 
