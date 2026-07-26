@@ -66,7 +66,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R0 | Reconcile the original plan's status claims | None | Complete |
 | R1 | Correct restore layout and preserve the recorded Restic identity | R0 | Complete |
 | R2 | Restore the safety lock in restore-only mode | R0, R1 | Complete |
-| R3 | Validate immutable specifications during reconstruction | R0 | Pending |
+| R3 | Validate immutable specifications during reconstruction | R0 | Complete |
 | R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Pending |
 | R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Pending |
 | R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Pending |
@@ -766,6 +766,20 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Restart adoption validates immutable workflow contracts
+
+Task R3 adds a concrete-facade discovery description that retains only the
+workflow-relevant immutable facts needed for reconstruction. Snapshot sources,
+PVC data sources, runner scripts, stage-specific mounts, exact selector
+environment values, Pod-template metadata, and the owned credential Secret
+reference are validated before a resource group can be resumed. Mutable
+defaults such as the current runner image and retention settings are not used
+as adoption criteria. Incompatible groups become `NeedsAttention` and remain
+untouched. Focused Go tests, `go vet ./...`, and the bounded minikube
+reconstruction smoke passed; the smoke resumed a compatible pre-existing
+snapshot and rejected a metadata-correct snapshot whose spec named another
+source PVC without creating downstream resources.
 
 ### 2026-07-25: Restore-only bootstrap uses a distinct eligibility probe
 

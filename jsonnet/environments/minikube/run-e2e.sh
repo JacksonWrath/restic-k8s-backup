@@ -304,6 +304,155 @@ run_restore_validation() {
   delete_restore_validation_resources
 }
 
+run_reconstruction_spec_validation() {
+  local compatible_pipeline="r3-compatible"
+  local compatible_snapshot="r3-compatible-snapshot"
+  local compatible_job="${job_prefix}-r3-compatible-$(date '+%Y%m%d%H%M%S')"
+  local incompatible_pipeline="r3-incompatible"
+  local incompatible_snapshot="r3-incompatible-snapshot"
+  local incompatible_source="r3-other-pvc"
+  local incompatible_job="${job_prefix}-r3-incompatible-$(date '+%Y%m%d%H%M%S')"
+
+  log "Running immutable reconstruction validation"
+  kubectl delete volumesnapshot -n "${namespace}" "${compatible_snapshot}" "${incompatible_snapshot}" --ignore-not-found
+  kubectl delete pvc -n "${namespace}" "${incompatible_source}" --ignore-not-found
+
+  kubectl apply -f - <<EOF
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: ${compatible_snapshot}
+  namespace: ${namespace}
+  labels:
+    backup.restic.io/managed-by: restic-backup-orchestrator
+    backup.restic.io/source-pvc: mock-app-pvc
+    backup.restic.io/pipeline-id: ${compatible_pipeline}
+    backup.restic.io/operation: backup
+    backup.restic.io/stage: snapshot
+    backup.restic.io/snapshot-name: ${compatible_snapshot}
+  annotations:
+    backup.restic.io/source-pvc-full: mock-app-pvc
+    backup.restic.io/snapshot-name-full: ${compatible_snapshot}
+spec:
+  volumeSnapshotClassName: csi-hostpath-snapclass
+  source:
+    persistentVolumeClaimName: mock-app-pvc
+EOF
+  wait_for_jsonpath "volumesnapshot/${compatible_snapshot} -n ${namespace}" '{.status.readyToUse}' 'true'
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${compatible_job}"
+  wait_for_job_condition "${compatible_job}" "complete"
+  local compatible_logs
+  compatible_logs="$(kubectl logs -n "${namespace}" "job/${compatible_job}" -c backup-orchestrator)"
+  printf '%s\n' "${compatible_logs}"
+  if ! grep -q 'phase=snapshot-ready' <<<"${compatible_logs}"; then
+    printf 'Compatible snapshot was not reconstructed as snapshot-ready work.\n' >&2
+    exit 1
+  fi
+  if kubectl get volumesnapshot -n "${namespace}" "${compatible_snapshot}" >/dev/null 2>&1; then
+    printf 'Compatible reconstructed pipeline was not finalized and cleaned.\n' >&2
+    exit 1
+  fi
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${incompatible_source}
+  namespace: ${namespace}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: ${incompatible_snapshot}
+  namespace: ${namespace}
+  labels:
+    backup.restic.io/managed-by: restic-backup-orchestrator
+    backup.restic.io/source-pvc: mock-app-pvc
+    backup.restic.io/pipeline-id: ${incompatible_pipeline}
+    backup.restic.io/operation: backup
+    backup.restic.io/stage: snapshot
+    backup.restic.io/snapshot-name: ${incompatible_snapshot}
+  annotations:
+    backup.restic.io/source-pvc-full: mock-app-pvc
+    backup.restic.io/snapshot-name-full: ${incompatible_snapshot}
+spec:
+  volumeSnapshotClassName: csi-hostpath-snapclass
+  source:
+    persistentVolumeClaimName: ${incompatible_source}
+EOF
+  kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s "pvc/${incompatible_source}"
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${incompatible_job}
+  namespace: ${namespace}
+  labels:
+    app: backup-orchestrator-r3-reconstruction
+    backup.restic.io/source-pvc: mock-app-pvc
+spec:
+  restartPolicy: Never
+  serviceAccountName: backup-orchestrator
+  containers:
+    - name: backup-orchestrator
+      image: ${image_ref}
+      imagePullPolicy: IfNotPresent
+      args:
+        - --restic-secret-namespace=${namespace}
+        - --nfs-server=127.0.0.1
+        - --nfs-path=/tmp/restic-nfs-test
+        - --nfs-csi-driver=hostPath
+        - --default-snapshot-class=csi-hostpath-snapclass
+        - --restic-secret-name=restic-repo-passwords
+        - --restic-secret-key=default-password
+        - --restic-image=restic/restic:0.18.1
+        - --cluster-name=minikube
+        - --max-concurrent-jobs=3
+      env:
+        - name: JOB_NAME
+          value: ${incompatible_job}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: RESTORE_VERIFICATION_INTERVAL
+          value: ${restore_verification_interval}
+EOF
+  if ! kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Failed --timeout="${job_timeout}" "pod/${incompatible_job}"; then
+    printf 'Metadata-correct snapshot with the wrong source PVC was not rejected.\n' >&2
+    kubectl describe pod -n "${namespace}" "${incompatible_job}" >&2 || true
+    exit 1
+  fi
+  local incompatible_logs
+  incompatible_logs="$(kubectl logs -n "${namespace}" "pod/${incompatible_job}" -c backup-orchestrator)"
+  printf '%s\n' "${incompatible_logs}"
+  if ! grep -q 'VolumeSnapshot source PVC' <<<"${incompatible_logs}"; then
+    printf 'Wrong-source reconstruction failure was not actionable.\n' >&2
+    exit 1
+  fi
+  kubectl delete pod -n "${namespace}" "${incompatible_job}" --ignore-not-found --now
+  kubectl get volumesnapshot -n "${namespace}" "${incompatible_snapshot}" >/dev/null
+  if kubectl get pvc -n "${namespace}" -l "backup.restic.io/pipeline-id=${incompatible_pipeline}" -o name | grep -q .; then
+    printf 'Wrong-source reconstruction unexpectedly created a derived PVC.\n' >&2
+    exit 1
+  fi
+  if kubectl get jobs -n "${namespace}" -l "backup.restic.io/pipeline-id=${incompatible_pipeline}" -o name | grep -q .; then
+    printf 'Wrong-source reconstruction unexpectedly created a runner Job.\n' >&2
+    exit 1
+  fi
+
+  kubectl delete volumesnapshot -n "${namespace}" "${incompatible_snapshot}" --ignore-not-found
+  kubectl delete pvc -n "${namespace}" "${incompatible_source}" --ignore-not-found
+  log "Immutable reconstruction validation passed"
+}
+
 run_orchestrator_failure_validation() {
   local failure_job_name="${job_prefix}-verify-fail-$(date '+%Y%m%d%H%M%S')"
 
@@ -709,6 +858,8 @@ if [[ -z "${validation_timestamp}" ]]; then
   printf 'Expected restore verification timestamp annotation to be set.\n' >&2
   exit 1
 fi
+
+run_reconstruction_spec_validation
 
 if [[ "${run_restore_test}" == "1" ]]; then
   run_restore_validation

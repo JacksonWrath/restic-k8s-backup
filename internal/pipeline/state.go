@@ -49,6 +49,7 @@ type ObservedResource struct {
 	ResticSnapshotID string
 	JobComplete      bool
 	JobSucceeded     bool
+	ValidationIssues []string
 }
 
 type resourceGroup struct {
@@ -305,6 +306,11 @@ func Reconstruct(sourcePVC string, skip bool, resources []ObservedResource) Stat
 	reasons := make([]string, 0)
 	groups := make(map[string][]ObservedResource)
 	for _, resource := range resources {
+		for _, issue := range resource.ValidationIssues {
+			if issue = strings.TrimSpace(issue); issue != "" {
+				reasons = append(reasons, fmt.Sprintf("%s %s is incompatible: %s", resource.Kind, resource.Name, issue))
+			}
+		}
 		if resource.SourcePVC != sourcePVC {
 			reasons = append(reasons, fmt.Sprintf("%s %s identifies source PVC %q", resource.Kind, resource.Name, resource.SourcePVC))
 		}
@@ -430,7 +436,7 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 	if !hasSnapshot {
 		reasons = append(reasons, "backup pipeline is missing its VolumeSnapshot")
 	}
-	if hasSnapshot && snapshot.SnapshotName != "" && snapshot.SnapshotName != snapshot.Name {
+	if hasSnapshot && snapshot.SnapshotName != snapshot.Name {
 		reasons = append(reasons, fmt.Sprintf("VolumeSnapshot %s names related snapshot %s", snapshot.Name, snapshot.SnapshotName))
 	}
 	if hasClone {
@@ -439,7 +445,7 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 		} else if clone.SnapshotName != snapshot.Name {
 			reasons = append(reasons, fmt.Sprintf("clone PVC %s references snapshot %q, expected %q", clone.Name, clone.SnapshotName, snapshot.Name))
 		}
-		if clone.ClonePVCName != "" && clone.ClonePVCName != clone.Name {
+		if clone.ClonePVCName != clone.Name {
 			reasons = append(reasons, fmt.Sprintf("clone PVC %s names related clone %s", clone.Name, clone.ClonePVCName))
 		}
 	}
