@@ -61,6 +61,42 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 	return nil
 }
 
+func (o *Orchestrator) runBootstrapProbeJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, jobName string) error {
+	o.logger.Info("creating restore-only bootstrap eligibility probe Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
+	if o.config.DryRun {
+		return nil
+	}
+
+	metadata := o.metadataFor(identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: pvc.Name})
+	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
+		TargetNamespace: pvc.Namespace,
+		TargetPVC:       pvc.Name,
+		Repository:      resticRepositoryPath(pvc),
+	})
+	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
+		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
+		ContainerName: "restic-probe", Stage: pipeline.StageBootstrapProbe, Metadata: metadata,
+		Script: restic.Script(pipeline.StageBootstrapProbe), Environment: environment,
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "target-data", MountPath: "/data", ReadOnly: true},
+			restic.NFSVolumeMount(),
+		},
+		Volumes: []corev1.Volume{
+			restic.PVCVolume("target-data", pvc.Name, true),
+			restic.NFSVolume("backup-nfs-pvc"),
+		},
+		ResultExpectation: restic.ExpectBootstrapEligibility,
+	})
+	if err != nil {
+		return fmt.Errorf("build bootstrap probe Job %s: %w", jobName, err)
+	}
+
+	if err := o.kubeClient.CreateOrValidateJob(ctx, job); err != nil {
+		return fmt.Errorf("create bootstrap probe Job %s: %w", jobName, err)
+	}
+	return nil
+}
+
 func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, resticSnapshotID, restorePVCName, jobName string) error {
 	o.logger.Info("creating restore verification Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName, "restorePVC", restorePVCName)
 	if o.config.DryRun {
@@ -227,20 +263,23 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 		if state.Phase() != pipeline.PhaseReady {
 			return fmt.Errorf("restore requested for PVC %s while backup pipeline is in phase %q", pvc.Name, state.Phase())
 		}
-		var err error
-		state, err = o.newPipelineState(pvc.Name, request.operation)
-		if err != nil {
-			return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+		if state.Identity().PipelineID == "" {
+			var err error
+			state, err = o.newPipelineState(pvc.Name, request.operation)
+			if err != nil {
+				return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+			}
 		}
 		snapshotID := request.selector
 		restoreJobName := o.resourceName("restore-job", state.Identity())
 		if err := o.runRestoreJob(ctx, pvc, state.Identity(), snapshotID, restoreJobName); err != nil {
 			return err
 		}
-		state, err = state.WithRestoreJob(snapshotID, restoreJobName)
+		nextState, err := state.WithRestoreJob(snapshotID, restoreJobName)
 		if err != nil {
 			return err
 		}
+		state = nextState
 	}
 
 	if state.Phase() == pipeline.PhaseRestoreJobActive {
@@ -288,6 +327,9 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 
 func (o *Orchestrator) readRunnerResult(ctx context.Context, namespace, jobName, containerName string, stage pipeline.Stage) (restic.RunnerResult, error) {
 	if o.config.DryRun {
+		if stage == pipeline.StageBootstrapProbe {
+			return restic.RunnerResult{Version: restic.ProtocolVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, ExitCode: restic.ExitCodeSuccess, ProbeStatus: restic.BootstrapProbeEligible}, nil
+		}
 		return restic.RunnerResult{Version: restic.ProtocolVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, ExitCode: restic.ExitCodeSuccess, SnapshotID: "dry-run-snapshot"}, nil
 	}
 	termination, err := o.kubeClient.JobContainerTermination(ctx, namespace, jobName, containerName)
@@ -302,6 +344,12 @@ func (o *Orchestrator) readRunnerResult(ctx context.Context, namespace, jobName,
 		return restic.RunnerResult{}, fmt.Errorf("read structured result for Job %s: %w", jobName, err)
 	}
 	return result, nil
+}
+
+func (o *Orchestrator) deleteBootstrapProbeJobBounded(ctx context.Context, namespace string, state pipeline.State) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	return o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.BootstrapProbeJobName(), kube.PipelineOwnership(state.Identity(), pipeline.StageBootstrapProbe))
 }
 
 func (o *Orchestrator) deleteRestoreJobBounded(ctx context.Context, namespace string, state pipeline.State) error {

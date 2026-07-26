@@ -21,6 +21,8 @@ const (
 	PhaseVerificationJobCompleted Phase = "verification-job-completed"
 	PhaseRestoreJobActive         Phase = "restore-job-active"
 	PhaseRestoreJobCompleted      Phase = "restore-job-completed"
+	PhaseBootstrapProbeActive     Phase = "bootstrap-probe-active"
+	PhaseBootstrapProbeCompleted  Phase = "bootstrap-probe-completed"
 	PhaseNeedsAttention           Phase = "needs-attention"
 )
 
@@ -50,15 +52,16 @@ type ObservedResource struct {
 }
 
 type resourceGroup struct {
-	identity         Identity
-	snapshot         string
-	clonePVC         string
-	backupJob        string
-	verificationPVC  string
-	verificationJob  string
-	restoreJob       string
-	selector         string
-	resticSnapshotID string
+	identity          Identity
+	snapshot          string
+	clonePVC          string
+	backupJob         string
+	verificationPVC   string
+	verificationJob   string
+	restoreJob        string
+	bootstrapProbeJob string
+	selector          string
+	resticSnapshotID  string
 }
 
 // State is a closed, immutable pipeline state. Its implementation is private,
@@ -75,6 +78,7 @@ type State interface {
 	VerificationPVCName() string
 	VerificationJobName() string
 	RestoreJobName() string
+	BootstrapProbeJobName() string
 	RestoreSelector() string
 	ResticSnapshotID() string
 	Reasons() []string
@@ -85,6 +89,7 @@ type State interface {
 	WithVerificationPVC(string, string) (State, error)
 	WithVerificationJob(string) (State, error)
 	WithRestoreJob(string, string) (State, error)
+	WithBootstrapProbeJob(string) (State, error)
 	CompleteRunner(bool) (State, error)
 }
 
@@ -140,6 +145,8 @@ func (s *state) VerificationJobName() string { return s.group.verificationJob }
 
 func (s *state) RestoreJobName() string { return s.group.restoreJob }
 
+func (s *state) BootstrapProbeJobName() string { return s.group.bootstrapProbeJob }
+
 func (s *state) RestoreSelector() string { return s.group.selector }
 
 func (s *state) ResticSnapshotID() string { return s.group.resticSnapshotID }
@@ -147,7 +154,7 @@ func (s *state) ResticSnapshotID() string { return s.group.resticSnapshotID }
 func (s *state) Reasons() []string { return append([]string(nil), s.reasons...) }
 
 func (s *state) ActiveRunner() bool {
-	return s.phase == PhaseBackupJobActive || s.phase == PhaseVerificationJobActive || s.phase == PhaseRestoreJobActive
+	return s.phase == PhaseBackupJobActive || s.phase == PhaseVerificationJobActive || s.phase == PhaseRestoreJobActive || s.phase == PhaseBootstrapProbeActive
 }
 
 func (s *state) WithSnapshot(name string) (State, error) {
@@ -231,6 +238,19 @@ func (s *state) WithRestoreJob(selector, name string) (State, error) {
 	return next, nil
 }
 
+func (s *state) WithBootstrapProbeJob(name string) (State, error) {
+	if s.phase != PhaseReady || s.group.identity.Operation != OperationBootstrapProbe {
+		return nil, fmt.Errorf("cannot create bootstrap probe Job from phase %q for operation %q", s.phase, s.group.identity.Operation)
+	}
+	if name == "" {
+		return nil, fmt.Errorf("bootstrap probe Job name is required")
+	}
+	next := s.copy()
+	next.phase = PhaseBootstrapProbeActive
+	next.group.bootstrapProbeJob = name
+	return next, nil
+}
+
 func (s *state) CompleteRunner(succeeded bool) (State, error) {
 	next := s.copy()
 	if succeeded {
@@ -245,6 +265,8 @@ func (s *state) CompleteRunner(succeeded bool) (State, error) {
 		next.phase = PhaseVerificationJobCompleted
 	case PhaseRestoreJobActive:
 		next.phase = PhaseRestoreJobCompleted
+	case PhaseBootstrapProbeActive:
+		next.phase = PhaseBootstrapProbeCompleted
 	default:
 		return nil, fmt.Errorf("cannot complete runner from phase %q", s.phase)
 	}
@@ -261,7 +283,7 @@ func validateIdentity(identity Identity) error {
 	if identity.SourcePVC == "" || identity.PipelineID == "" {
 		return fmt.Errorf("source PVC and pipeline ID are required")
 	}
-	if identity.Operation != OperationBackup && !IsRestoreOperation(identity.Operation) {
+	if identity.Operation != OperationBackup && identity.Operation != OperationBootstrapProbe && !IsRestoreOperation(identity.Operation) {
 		return fmt.Errorf("unsupported pipeline operation %q", identity.Operation)
 	}
 	return nil
@@ -316,7 +338,7 @@ func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource
 	byStage := make(map[Stage]ObservedResource)
 	var operation Operation
 	for _, resource := range resources {
-		if resource.Operation != OperationBackup && !IsRestoreOperation(resource.Operation) {
+		if resource.Operation != OperationBackup && resource.Operation != OperationBootstrapProbe && !IsRestoreOperation(resource.Operation) {
 			reasons = append(reasons, fmt.Sprintf("%s %s has unsupported operation %q", resource.Kind, resource.Name, resource.Operation))
 		} else if operation == "" {
 			operation = resource.Operation
@@ -341,10 +363,34 @@ func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource
 	if IsRestoreOperation(operation) {
 		return reconstructRestore(identity, byStage, reasons)
 	}
+	if operation == OperationBootstrapProbe {
+		return reconstructBootstrapProbe(identity, byStage, reasons)
+	}
 	if operation == OperationBackup {
 		return reconstructBackup(identity, byStage, reasons)
 	}
 	return NeedsAttention(sourcePVC, reasons...)
+}
+
+func reconstructBootstrapProbe(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
+	if len(byStage) != 1 {
+		reasons = append(reasons, "bootstrap probe pipeline must contain exactly one probe Job")
+	}
+	job, found := byStage[StageBootstrapProbe]
+	if !found {
+		reasons = append(reasons, "bootstrap probe pipeline is missing its probe Job")
+	} else if job.RestorePVCName != identity.SourcePVC {
+		reasons = append(reasons, fmt.Sprintf("bootstrap probe Job %s targets PVC %q, expected %q", job.Name, job.RestorePVCName, identity.SourcePVC))
+	}
+	if len(reasons) > 0 {
+		return NeedsAttention(identity.SourcePVC, reasons...)
+	}
+	state, _ := Ready(identity)
+	state, _ = state.WithBootstrapProbeJob(job.Name)
+	if job.JobComplete {
+		state, _ = state.CompleteRunner(job.JobSucceeded)
+	}
+	return state
 }
 
 func reconstructRestore(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
@@ -483,7 +529,7 @@ func kindForStage(stage Stage) ResourceKind {
 		return ResourceSnapshot
 	case StageClone, StageVerificationVolume:
 		return ResourcePVC
-	case StageBackup, StageVerification, StageRestore:
+	case StageBackup, StageVerification, StageRestore, StageBootstrapProbe:
 		return ResourceJob
 	default:
 		return ""

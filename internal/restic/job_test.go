@@ -20,6 +20,7 @@ func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
 		{stage: pipeline.StageBackup, expectation: ExpectBackupSnapshotID},
 		{stage: pipeline.StageVerification, expectation: ExpectVerificationID},
 		{stage: pipeline.StageRestore, expectation: ExpectRestoreSnapshotID},
+		{stage: pipeline.StageBootstrapProbe, expectation: ExpectBootstrapEligibility},
 	}
 	for _, test := range tests {
 		test := test
@@ -74,13 +75,38 @@ func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {
 		t.Errorf("verification script does not restore the exact pipeline snapshot ID")
 	}
 	for stage, script := range map[pipeline.Stage]string{
-		pipeline.StageBackup:       Script(pipeline.StageBackup),
-		pipeline.StageVerification: verification,
-		pipeline.StageRestore:      restore,
+		pipeline.StageBackup:         Script(pipeline.StageBackup),
+		pipeline.StageVerification:   verification,
+		pipeline.StageRestore:        restore,
+		pipeline.StageBootstrapProbe: Script(pipeline.StageBootstrapProbe),
 	} {
 		if !strings.Contains(script, "/dev/termination-log") {
 			t.Errorf("%s script does not write a structured termination result", stage)
 		}
+	}
+}
+
+func TestBootstrapProbeScriptIsNonMutatingAndStructured(t *testing.T) {
+	t.Parallel()
+
+	probe := Script(pipeline.StageBootstrapProbe)
+	for _, forbidden := range []string{"restic backup", "restic init", "mkdir -p \"$RESTIC_REPOSITORY\""} {
+		if strings.Contains(probe, forbidden) {
+			t.Errorf("bootstrap probe contains repository mutation %q:\n%s", forbidden, probe)
+		}
+	}
+	for _, status := range []BootstrapProbeStatus{
+		BootstrapProbeRepositoryMissing,
+		BootstrapProbeEligible,
+		BootstrapProbeSafetyLockRejected,
+		BootstrapProbeFailed,
+	} {
+		if !strings.Contains(probe, `"probeStatus":"`+string(status)+`"`) {
+			t.Errorf("bootstrap probe script does not emit status %q", status)
+		}
+	}
+	if !strings.Contains(probe, `[ ! -f "$RESTIC_REPOSITORY/config" ]`) {
+		t.Errorf("bootstrap probe does not distinguish a missing repository before invoking Restic")
 	}
 }
 

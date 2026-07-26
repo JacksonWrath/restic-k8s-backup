@@ -16,6 +16,7 @@ const (
 	attemptVerificationFailed = "VerificationFailed"
 	attemptBootstrapRequired  = "BootstrapRequired"
 	attemptSafetyLockRejected = "SafetyLockRejected"
+	attemptRepositoryMissing  = "RepositoryMissing"
 )
 
 func (o *Orchestrator) persistBackupAttempt(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State, result restic.RunnerResult, status string, verified bool) error {
@@ -44,6 +45,25 @@ func (o *Orchestrator) persistBackupAttempt(ctx context.Context, pvc *corev1.Per
 		if verified {
 			annotations[lastRestoreValidationAt] = now
 		}
+	}
+	if err := o.kubeClient.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, annotations); err != nil {
+		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
+	}
+	return nil
+}
+
+func (o *Orchestrator) persistBootstrapProbeAttempt(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State, status string) error {
+	if o.config.DryRun {
+		return nil
+	}
+	if state.Identity().Operation != pipeline.OperationBootstrapProbe {
+		return fmt.Errorf("refuse to finalize bootstrap probe for operation %q", state.Identity().Operation)
+	}
+	annotations := map[string]string{
+		lastAttemptAtAnnotation:        o.now().Format(time.RFC3339),
+		lastAttemptStatusAnnotation:    status,
+		lastAttemptOperationAnnotation: string(pipeline.OperationBootstrapProbe),
+		lastAttemptPipelineAnnotation:  state.Identity().PipelineID,
 	}
 	if err := o.kubeClient.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, annotations); err != nil {
 		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)

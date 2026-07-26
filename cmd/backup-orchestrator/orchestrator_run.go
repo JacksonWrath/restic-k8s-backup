@@ -75,14 +75,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		hasBackupState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastBackupAtAnnotation] != ""
 		hasRestoreState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastRestoreStatusAnnotation] == attemptSucceeded
 
-		if o.config.RestoreOnly && !hasRestoreTrigger && (hasBackupState || hasRestoreState) {
-			o.logger.Debug("skipping PVC with durable backup or restore state in restore-only mode", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name)
-			continue
-		}
-
 		state, err := o.detectPipelineState(ctx, &pvcCopy)
 		if err != nil {
 			return fmt.Errorf("detect state for PVC %s: %w", pvcCopy.Name, err)
+		}
+		if o.config.RestoreOnly && !hasRestoreTrigger && (hasBackupState || hasRestoreState) && state.Identity().PipelineID == "" && state.Phase() != pipeline.PhaseNeedsAttention {
+			o.logger.Debug("skipping PVC with durable backup or restore state in restore-only mode", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name)
+			continue
 		}
 
 		o.logger.Info("detected pipeline state", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name, "phase", state.Phase(), "outcome", state.Outcome())
@@ -157,11 +156,20 @@ func (o *Orchestrator) scanScope() string {
 
 func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
 	hasRestoreTrigger := pvc.Annotations != nil && pvc.Annotations[restoreTriggerAnnotation] != ""
-	if state.Phase() == pipeline.PhaseRestoreJobActive || state.Phase() == pipeline.PhaseRestoreJobCompleted {
+	if state.Phase() == pipeline.PhaseNeedsAttention {
+		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
+	}
+	if pipeline.IsRestoreOperation(state.Identity().Operation) {
 		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
 			operation: state.Identity().Operation,
 			selector:  state.RestoreSelector(),
 		})
+	}
+	if state.Identity().Operation == pipeline.OperationBootstrapProbe {
+		return o.reconcileBootstrapProbe(ctx, pvc, state)
+	}
+	if state.Identity().Operation == pipeline.OperationBackup && state.Identity().PipelineID != "" {
+		return o.reconcileBackup(ctx, pvc, state)
 	}
 	if hasRestoreTrigger {
 		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
@@ -170,12 +178,98 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 		})
 	}
 	if o.config.RestoreOnly {
-		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
-			operation: pipeline.OperationBootstrapRestore,
-			selector:  "latest",
-		})
+		return o.reconcileBootstrapProbe(ctx, pvc, state)
 	}
 	return o.reconcileBackup(ctx, pvc, state)
+}
+
+func (o *Orchestrator) reconcileBootstrapProbe(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
+	if state.Phase() == pipeline.PhaseReady && state.Identity().PipelineID == "" {
+		var err error
+		state, err = o.newPipelineState(pvc.Name, pipeline.OperationBootstrapProbe)
+		if err != nil {
+			return fmt.Errorf("create bootstrap probe pipeline identity for PVC %s: %w", pvc.Name, err)
+		}
+	}
+
+	if state.Phase() == pipeline.PhaseReady {
+		jobName := o.resourceName("bootstrap-probe", state.Identity())
+		if err := o.runBootstrapProbeJob(ctx, pvc, state.Identity(), jobName); err != nil {
+			return err
+		}
+		var err error
+		state, err = state.WithBootstrapProbeJob(jobName)
+		if err != nil {
+			return err
+		}
+	}
+
+	if state.Phase() == pipeline.PhaseBootstrapProbeActive {
+		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.BootstrapProbeJobName())
+		if err != nil {
+			return err
+		}
+		state, err = state.CompleteRunner(jobSucceeded)
+		if err != nil {
+			return err
+		}
+	}
+
+	if state.Phase() != pipeline.PhaseBootstrapProbeCompleted {
+		return fmt.Errorf("bootstrap probe for PVC %s is in unsupported phase %q", pvc.Name, state.Phase())
+	}
+
+	result, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.BootstrapProbeJobName(), "restic-probe", pipeline.StageBootstrapProbe)
+	if resultErr != nil {
+		return resultErr
+	}
+
+	status := attemptFailed
+	switch result.ProbeStatus {
+	case restic.BootstrapProbeRepositoryMissing:
+		status = attemptRepositoryMissing
+	case restic.BootstrapProbeEligible:
+		status = attemptBootstrapRequired
+	case restic.BootstrapProbeSafetyLockRejected:
+		status = attemptSafetyLockRejected
+	case restic.BootstrapProbeFailed, restic.BootstrapProbeUnknown:
+		status = attemptFailed
+	default:
+		return fmt.Errorf("bootstrap probe Job %s returned unsupported status %q", state.BootstrapProbeJobName(), result.ProbeStatus)
+	}
+	failureDetail := ""
+	if result.ProbeStatus == restic.BootstrapProbeFailed || result.ProbeStatus == restic.BootstrapProbeUnknown {
+		failureDetail = o.describeJobFailure(ctx, pvc.Namespace, state.BootstrapProbeJobName())
+	}
+	if err := o.persistBootstrapProbeAttempt(ctx, pvc, state, status); err != nil {
+		return fmt.Errorf("persist bootstrap probe attempt before cleanup: %w", err)
+	}
+	if err := o.deleteBootstrapProbeJobBounded(ctx, pvc.Namespace, state); err != nil {
+		return fmt.Errorf("clean up bootstrap probe Job %s: %w", state.BootstrapProbeJobName(), err)
+	}
+	if selector := strings.TrimSpace(pvc.Annotations[restoreTriggerAnnotation]); selector != "" {
+		restoreState, err := o.newPipelineState(pvc.Name, pipeline.OperationRestore)
+		if err != nil {
+			return fmt.Errorf("create explicit restore pipeline identity for PVC %s: %w", pvc.Name, err)
+		}
+		return o.reconcileRestore(ctx, pvc, restoreState, restoreRequest{operation: pipeline.OperationRestore, selector: selector})
+	}
+
+	switch result.ProbeStatus {
+	case restic.BootstrapProbeRepositoryMissing:
+		o.logger.Info("restore-only bootstrap skipped because the Restic repository is missing", "namespace", pvc.Namespace, "pvc", pvc.Name)
+		return nil
+	case restic.BootstrapProbeEligible:
+		restoreState, err := o.newPipelineState(pvc.Name, pipeline.OperationBootstrapRestore)
+		if err != nil {
+			return fmt.Errorf("create bootstrap restore pipeline identity for PVC %s: %w", pvc.Name, err)
+		}
+		return o.reconcileRestore(ctx, pvc, restoreState, restoreRequest{operation: pipeline.OperationBootstrapRestore, selector: "latest"})
+	case restic.BootstrapProbeSafetyLockRejected:
+		return fmt.Errorf("safety lock: Restic repository exists and target PVC %s/%s is not empty; refusing bootstrap restore", pvc.Namespace, pvc.Name)
+	default:
+		return fmt.Errorf("bootstrap eligibility probe Job %s failed for PVC %s: %s", state.BootstrapProbeJobName(), pvc.Name, failureDetail)
+	}
 }
 
 func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {

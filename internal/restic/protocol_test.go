@@ -45,3 +45,57 @@ func TestResultFromTerminationRequiresExactSnapshotIdentity(t *testing.T) {
 		t.Fatalf("missing snapshot result error = %v", err)
 	}
 }
+
+func TestResultFromTerminationParsesBootstrapProbeOutcomes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		code        ExitCode
+		message     string
+		wantStatus  BootstrapProbeStatus
+		wantOutcome pipeline.Outcome
+	}{
+		{
+			name: "repository missing", code: ExitCodeSuccess,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"no-op","probeStatus":"repository-missing"}`,
+			wantStatus: BootstrapProbeRepositoryMissing, wantOutcome: pipeline.OutcomeNoOp,
+		},
+		{
+			name: "eligible", code: ExitCodeSuccess,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"succeeded","probeStatus":"eligible"}`,
+			wantStatus: BootstrapProbeEligible, wantOutcome: pipeline.OutcomeSucceeded,
+		},
+		{
+			name: "safety lock", code: ExitCodeRepositoryExistsNotEmpty,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"needs-attention","probeStatus":"safety-lock-rejected"}`,
+			wantStatus: BootstrapProbeSafetyLockRejected, wantOutcome: pipeline.OutcomeNeedsAttention,
+		},
+		{
+			name: "probe failure", code: ExitCodeFailure,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"failed","probeStatus":"failed"}`,
+			wantStatus: BootstrapProbeFailed, wantOutcome: pipeline.OutcomeFailed,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			result, err := ResultFromTermination(pipeline.StageBootstrapProbe, test.code, test.message)
+			if err != nil {
+				t.Fatalf("ResultFromTermination returned error: %v", err)
+			}
+			if result.ProbeStatus != test.wantStatus || result.Outcome != test.wantOutcome || result.SnapshotID != "" {
+				t.Fatalf("probe result = %#v, want status %q outcome %q and no snapshot", result, test.wantStatus, test.wantOutcome)
+			}
+		})
+	}
+}
+
+func TestResultFromTerminationRejectsConflictingBootstrapProbeResult(t *testing.T) {
+	t.Parallel()
+
+	message := `{"version":1,"stage":"bootstrap-probe","outcome":"succeeded","probeStatus":"safety-lock-rejected"}`
+	if _, err := ResultFromTermination(pipeline.StageBootstrapProbe, ExitCodeSuccess, message); err == nil || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("conflicting bootstrap probe result error = %v, want conflict", err)
+	}
+}

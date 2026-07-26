@@ -96,6 +96,36 @@ func TestPipelineSchedulerLimitsNewRunnerCapacity(t *testing.T) {
 	}
 }
 
+func TestPipelineSchedulerCountsActiveBootstrapProbe(t *testing.T) {
+	active := schedulerWork(t, "probe", activeBootstrapProbeState(t, "probe"))
+	queued := schedulerWork(t, "queued", pipeline.Reconstruct("queued", false, nil))
+	started := make(chan string, 2)
+	releaseProbe := make(chan struct{})
+	scheduler := pipelineScheduler{
+		maxActive: 1,
+		reconcile: func(_ context.Context, pvc *corev1.PersistentVolumeClaim, _ pipeline.State) error {
+			started <- pvc.Name
+			if pvc.Name == "probe" {
+				<-releaseProbe
+			}
+			return nil
+		},
+	}
+
+	done := make(chan []pipelineWorkResult, 1)
+	go func() { done <- scheduler.Run(context.Background(), []pipelineWork{active, queued}) }()
+	assertNextName(t, started, "probe")
+	assertNotStarted(t, started, "queued")
+	close(releaseProbe)
+	assertNextName(t, started, "queued")
+
+	for index, result := range <-done {
+		if result.err != nil {
+			t.Fatalf("result %d error = %v", index, result.err)
+		}
+	}
+}
+
 func TestPipelineSchedulerReportsQueuedCancellation(t *testing.T) {
 	active := schedulerWork(t, "active", activeBackupState(t, "active"))
 	queuedA := schedulerWork(t, "queued-a", pipeline.Reconstruct("queued-a", false, nil))
@@ -153,6 +183,19 @@ func activeBackupState(t *testing.T, sourcePVC string) pipeline.State {
 		t.Fatal(err)
 	}
 	state, err = state.WithBackupJob("job-" + sourcePVC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func activeBootstrapProbeState(t *testing.T, sourcePVC string) pipeline.State {
+	t.Helper()
+	state, err := pipeline.Ready(pipeline.Identity{SourcePVC: sourcePVC, PipelineID: "pipeline-" + sourcePVC, Operation: pipeline.OperationBootstrapProbe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = state.WithBootstrapProbeJob("probe-" + sourcePVC)
 	if err != nil {
 		t.Fatal(err)
 	}

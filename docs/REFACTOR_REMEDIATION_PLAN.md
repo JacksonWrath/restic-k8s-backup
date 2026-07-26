@@ -65,7 +65,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 |---|---|---|---|
 | R0 | Reconcile the original plan's status claims | None | Complete |
 | R1 | Correct restore layout and preserve the recorded Restic identity | R0 | Complete |
-| R2 | Restore the safety lock in restore-only mode | R0, R1 | Pending |
+| R2 | Restore the safety lock in restore-only mode | R0, R1 | Complete |
 | R3 | Validate immutable specifications during reconstruction | R0 | Pending |
 | R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Pending |
 | R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Pending |
@@ -766,6 +766,20 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-25: Restore-only bootstrap uses a distinct eligibility probe
+
+Task R2 introduces a `bootstrap-probe` operation and runner stage before an
+untriggered restore-only bootstrap. Its static script never initializes or
+backs up a repository and durably reports one of four structured outcomes:
+repository missing, eligible empty PVC, safety-lock rejection for a non-empty
+PVC, or probe failure. Only the eligible outcome starts a separate
+`bootstrap-restore` pipeline; explicit validated restore triggers continue to
+start an explicit restore directly. Probe Jobs are identity-bound, resumable,
+ownership-validated during cleanup, and count as active scheduler work. Go
+tests, `go vet ./...`, and the full minikube smoke suite passed, including new
+checks that a missing repository remains uninitialized and a non-empty PVC is
+not restored or stamped with backup success.
 
 ### 2026-07-25: Restore the archived data subtree without mutating its snapshot
 

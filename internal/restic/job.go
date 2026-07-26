@@ -19,9 +19,10 @@ const (
 type ResultExpectation string
 
 const (
-	ExpectBackupSnapshotID  ResultExpectation = "backup-snapshot-id"
-	ExpectVerificationID    ResultExpectation = "verification-snapshot-id"
-	ExpectRestoreSnapshotID ResultExpectation = "restore-snapshot-id"
+	ExpectBackupSnapshotID     ResultExpectation = "backup-snapshot-id"
+	ExpectVerificationID       ResultExpectation = "verification-snapshot-id"
+	ExpectRestoreSnapshotID    ResultExpectation = "restore-snapshot-id"
+	ExpectBootstrapEligibility ResultExpectation = "bootstrap-eligibility"
 )
 
 type RunnerSpec struct {
@@ -139,6 +140,8 @@ func validateResultExpectation(stage pipeline.Stage, expectation ResultExpectati
 		want = ExpectVerificationID
 	case pipeline.StageRestore:
 		want = ExpectRestoreSnapshotID
+	case pipeline.StageBootstrapProbe:
+		want = ExpectBootstrapEligibility
 	default:
 		return fmt.Errorf("unsupported runner stage %q", stage)
 	}

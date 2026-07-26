@@ -78,6 +78,41 @@ func TestReconstructRestoreJob(t *testing.T) {
 	}
 }
 
+func TestReconstructBootstrapProbeJob(t *testing.T) {
+	t.Parallel()
+
+	job := observed(ResourceJob, StageBootstrapProbe, "bootstrap-probe")
+	job.Operation = OperationBootstrapProbe
+	job.RestorePVCName = "data"
+	active := Reconstruct("data", false, []ObservedResource{job})
+	if active.Phase() != PhaseBootstrapProbeActive || !active.ActiveRunner() {
+		t.Fatalf("active probe = phase %q active %t, want active probe runner; reasons: %v", active.Phase(), active.ActiveRunner(), active.Reasons())
+	}
+	if active.BootstrapProbeJobName() != job.Name {
+		t.Fatalf("probe Job name = %q, want %q", active.BootstrapProbeJobName(), job.Name)
+	}
+
+	completedState := Reconstruct("data", false, []ObservedResource{completed(job, true)})
+	if completedState.Phase() != PhaseBootstrapProbeCompleted || completedState.Outcome() != OutcomeSucceeded {
+		t.Fatalf("completed probe = phase %q outcome %q, want completed success; reasons: %v", completedState.Phase(), completedState.Outcome(), completedState.Reasons())
+	}
+}
+
+func TestReconstructBootstrapProbeRejectsDifferentTargetPVC(t *testing.T) {
+	t.Parallel()
+
+	job := observed(ResourceJob, StageBootstrapProbe, "bootstrap-probe")
+	job.Operation = OperationBootstrapProbe
+	job.RestorePVCName = "other-data"
+	state := Reconstruct("data", false, []ObservedResource{job})
+	if state.Phase() != PhaseNeedsAttention {
+		t.Fatalf("probe with mismatched target phase = %q, want needs attention", state.Phase())
+	}
+	if reasons := strings.Join(state.Reasons(), " "); !strings.Contains(reasons, "other-data") || !strings.Contains(reasons, "data") {
+		t.Fatalf("probe target mismatch is not actionable: %q", reasons)
+	}
+}
+
 func TestReconstructRejectsMultiplePipelinesWithoutNewestSelection(t *testing.T) {
 	t.Parallel()
 

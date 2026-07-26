@@ -444,6 +444,97 @@ EOF
   delete_restore_validation_resources
 }
 
+run_restore_only_probe_validation() {
+  local missing_pvc="restore-only-missing-pvc"
+
+  log "Running restore-only bootstrap probe validation"
+  tk apply "${script_dir}" \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="false" \
+    --ext-str restoreOnly="true" \
+    --auto-approve=always
+
+  kubectl delete pvc -n "${namespace}" "${missing_pvc}" --ignore-not-found
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${missing_pvc}
+  namespace: ${namespace}
+  labels:
+    backup.restic.io/enabled: "true"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+
+  local missing_job_name="${job_prefix}-restore-only-missing-$(date '+%Y%m%d%H%M%S')"
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${missing_job_name}"
+  wait_for_job_condition "${missing_job_name}" "complete"
+  wait_for_jsonpath "pvc/${missing_pvc} -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-attempt-operation}' 'bootstrap-probe'
+  wait_for_jsonpath "pvc/${missing_pvc} -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-attempt-status}' 'RepositoryMissing'
+
+  local missing_backup_status
+  missing_backup_status="$(kubectl get pvc "${missing_pvc}" -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-status}')"
+  if [[ -n "${missing_backup_status}" ]]; then
+    printf 'Missing-repository probe must not stamp backup success, got last-backup-status=%s\n' "${missing_backup_status}" >&2
+    exit 1
+  fi
+  if minikube ssh --profile="${profile}" "test -e /tmp/restic-nfs-test/${namespace}-${missing_pvc}/config"; then
+    printf 'Restore-only probe unexpectedly initialized repository for PVC %s.\n' "${missing_pvc}" >&2
+    exit 1
+  fi
+  if kubectl get jobs -n "${namespace}" -l "backup.restic.io/source-pvc=${missing_pvc}" -o name | grep -q .; then
+    printf 'Missing-repository probe left a runner Job or started a restore.\n' >&2
+    exit 1
+  fi
+  kubectl delete pvc -n "${namespace}" "${missing_pvc}" --ignore-not-found
+
+  kubectl annotate pvc -n "${namespace}" mock-app-pvc \
+    backup.restic.io/last-backup-run- \
+    backup.restic.io/last-backup-timestamp- \
+    backup.restic.io/last-backup-status- \
+    backup.restic.io/last-backup-snapshot- \
+    backup.restic.io/last-restore-timestamp- \
+    backup.restic.io/last-restore-status- \
+    backup.restic.io/last-restore-snapshot- \
+    backup.restic.io/last-restore-operation- >/dev/null 2>&1 || true
+
+  tk apply "${script_dir}" \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="true" \
+    --ext-str restoreOnly="true" \
+    --auto-approve=always
+
+  local safety_job_name="${job_prefix}-restore-only-safety-$(date '+%Y%m%d%H%M%S')"
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${safety_job_name}"
+  if ! wait_for_job_condition "${safety_job_name}" "failed"; then
+    printf 'Restore-only safety probe did not reject the non-empty PVC.\n' >&2
+    dump_job_debug "${safety_job_name}"
+    exit 1
+  fi
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-attempt-operation}' 'bootstrap-probe'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-attempt-status}' 'SafetyLockRejected'
+  if kubectl get jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=restore' -o name | grep -q .; then
+    printf 'Restore-only safety rejection unexpectedly started a restore Job.\n' >&2
+    exit 1
+  fi
+
+  tk apply "${script_dir}" \
+    --ext-str imageTag="${image_tag}" \
+    --ext-str restoreVerificationInterval="${restore_verification_interval}" \
+    --ext-str forceVerificationFailure="false" \
+    --ext-str restoreOnly="false" \
+    --auto-approve=always
+  log "Restore-only bootstrap probe validation passed"
+}
+
 run_manual_restore_trigger_validation() {
   log "Running manual-restore-trigger validation"
   delete_restore_validation_resources
@@ -621,6 +712,7 @@ fi
 
 if [[ "${run_restore_test}" == "1" ]]; then
   run_restore_validation
+  run_restore_only_probe_validation
   run_auto_restore_validation
   run_manual_restore_trigger_validation
   run_orchestrator_failure_validation

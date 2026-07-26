@@ -14,6 +14,7 @@ const (
 	OperationBackup           Operation = "backup"
 	OperationRestore          Operation = "restore"
 	OperationBootstrapRestore Operation = "bootstrap-restore"
+	OperationBootstrapProbe   Operation = "bootstrap-probe"
 )
 
 func IsRestoreOperation(operation Operation) bool {
@@ -29,6 +30,7 @@ const (
 	StageVerificationVolume Stage = "verify-restore"
 	StageVerification       Stage = "verify"
 	StageRestore            Stage = "restore"
+	StageBootstrapProbe     Stage = "bootstrap-probe"
 	StageNFS                Stage = "nfs"
 	StageCredentials        Stage = "credentials"
 )

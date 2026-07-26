@@ -225,7 +225,7 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 	}
 }
 
-func TestRestoreOnlyStartsBootstrapRestoreInsteadOfBackup(t *testing.T) {
+func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 	t.Parallel()
 
 	client := fake.NewSimpleClientset()
@@ -253,8 +253,167 @@ func TestRestoreOnlyStartsBootstrapRestoreInsteadOfBackup(t *testing.T) {
 		t.Fatalf("created Jobs = %d, want one restore Job", len(jobs.Items))
 	}
 	job := jobs.Items[0]
-	if job.Labels[stageLabel] != string(pipeline.StageRestore) || job.Labels[operationLabel] != string(pipeline.OperationBootstrapRestore) {
+	if job.Labels[stageLabel] != string(pipeline.StageBootstrapProbe) || job.Labels[operationLabel] != string(pipeline.OperationBootstrapProbe) {
 		t.Fatalf("restore-only created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[operationLabel])
+	}
+	container := job.Spec.Template.Spec.Containers[0]
+	if container.Name != "restic-probe" || strings.Contains(container.Args[0], "restic backup") || strings.Contains(container.Args[0], "restic -r \"$RESTIC_REPOSITORY\" init") {
+		t.Fatalf("restore-only probe can mutate repository contents: %#v", container)
+	}
+	for _, mount := range container.VolumeMounts {
+		if mount.Name == "target-data" && mount.MountPath == "/data" && mount.ReadOnly {
+			return
+		}
+	}
+	t.Fatalf("restore-only probe does not mount the source PVC read-only: %#v", container.VolumeMounts)
+}
+
+func TestExplicitRestoreTriggerBypassesBootstrapProbe(t *testing.T) {
+	t.Parallel()
+
+	client := fake.NewSimpleClientset()
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, nil),
+		config: config.Config{
+			RestoreOnly: true,
+			ResticImage: "restic:test",
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "data", Namespace: "apps", Annotations: map[string]string{restoreTriggerAnnotation: "abc123"},
+	}}
+	state := pipeline.Reconstruct(pvc.Name, false, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := o.reconcilePVC(ctx, pvc, state); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcilePVC error = %v, want canceled after runner creation", err)
+	}
+
+	jobs, err := client.BatchV1().Jobs(pvc.Namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("created Jobs = %d, want one restore Job", len(jobs.Items))
+	}
+	job := jobs.Items[0]
+	if job.Labels[stageLabel] != string(pipeline.StageRestore) || job.Labels[operationLabel] != string(pipeline.OperationRestore) {
+		t.Fatalf("explicit trigger created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[operationLabel])
+	}
+}
+
+func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		exitCode       int32
+		message        string
+		jobSucceeded   bool
+		wantStatus     string
+		wantError      string
+		wantRestoreJob bool
+	}{
+		{
+			name: "repository missing is a no-op", exitCode: 0, jobSucceeded: true,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"no-op","probeStatus":"repository-missing"}`,
+			wantStatus: attemptRepositoryMissing,
+		},
+		{
+			name: "empty PVC is eligible", exitCode: 0, jobSucceeded: true,
+			message:        `{"version":1,"stage":"bootstrap-probe","outcome":"succeeded","probeStatus":"eligible"}`,
+			wantStatus:     attemptBootstrapRequired,
+			wantError:      context.Canceled.Error(),
+			wantRestoreJob: true,
+		},
+		{
+			name: "non-empty PVC is rejected", exitCode: int32(restic.ExitCodeRepositoryExistsNotEmpty), jobSucceeded: false,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"needs-attention","probeStatus":"safety-lock-rejected"}`,
+			wantStatus: attemptSafetyLockRejected,
+			wantError:  "safety lock",
+		},
+		{
+			name: "probe failure does not restore", exitCode: int32(restic.ExitCodeFailure), jobSucceeded: false,
+			message:    `{"version":1,"stage":"bootstrap-probe","outcome":"failed","probeStatus":"failed","detail":"repository config could not be read"}`,
+			wantStatus: attemptFailed,
+			wantError:  "bootstrap eligibility probe",
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+			identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: "probe-pipeline", Operation: pipeline.OperationBootstrapProbe}
+			metadata := kube.MetadataBuilder{}.Build(identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: pvc.Name})
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "probe-job", Namespace: pvc.Namespace, Labels: metadata.Labels, Annotations: metadata.Annotations},
+			}
+			if test.jobSucceeded {
+				job.Status.Succeeded = 1
+			} else {
+				job.Status.Failed = 1
+			}
+			pod := terminatedRunnerPod("probe-pod", pvc.Namespace, job.Name, "restic-probe", test.exitCode, test.message)
+			client := fake.NewSimpleClientset(pvc, job, pod)
+			o := &Orchestrator{
+				kubeClient: kube.NewClient(client, nil),
+				config:     config.Config{RestoreOnly: true, ResticImage: "restic:test"},
+				logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			state, err := pipeline.Ready(identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err = state.WithBootstrapProbeJob(job.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err = state.CompleteRunner(test.jobSucceeded)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			if test.wantRestoreJob {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			err = o.reconcilePVC(ctx, pvc, state)
+			if test.wantError == "" && err != nil {
+				t.Fatalf("reconcilePVC returned error: %v", err)
+			}
+			if test.wantError != "" && (err == nil || !strings.Contains(err.Error(), test.wantError)) {
+				t.Fatalf("reconcilePVC error = %v, want substring %q", err, test.wantError)
+			}
+
+			updated, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.Annotations[lastAttemptStatusAnnotation] != test.wantStatus || updated.Annotations[lastAttemptOperationAnnotation] != string(pipeline.OperationBootstrapProbe) {
+				t.Fatalf("durable probe result = %#v, want status %q and operation %q", updated.Annotations, test.wantStatus, pipeline.OperationBootstrapProbe)
+			}
+			for _, key := range []string{lastBackupAtAnnotation, lastBackupStatusAnnotation, lastBackupSnapshotAnnotation} {
+				if _, found := updated.Annotations[key]; found {
+					t.Fatalf("probe stamped backup annotation %s: %#v", key, updated.Annotations)
+				}
+			}
+
+			jobs, err := client.BatchV1().Jobs(pvc.Namespace).List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.wantRestoreJob {
+				if len(jobs.Items) != 1 || jobs.Items[0].Labels[stageLabel] != string(pipeline.StageRestore) {
+					t.Fatalf("jobs after eligible probe = %#v, want one restore Job", jobs.Items)
+				}
+			} else if len(jobs.Items) != 0 {
+				t.Fatalf("jobs after terminal probe = %#v, want no restore Job", jobs.Items)
+			}
+		})
 	}
 }
 
