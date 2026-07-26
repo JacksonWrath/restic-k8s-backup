@@ -121,6 +121,9 @@ func (cfg Config) Validate() error {
 	if cfg.DefaultKeepWeekly < 0 {
 		problems = append(problems, "--default-keep-weekly must be non-negative")
 	}
+	if cfg.DefaultKeepDaily == 0 && cfg.DefaultKeepWeekly == 0 {
+		problems = append(problems, "--default-keep-daily and --default-keep-weekly cannot both be zero because Restic requires at least one retention policy")
+	}
 	if cfg.MaxConcurrentJobs < 1 {
 		problems = append(problems, "--max-concurrent-jobs must be at least 1")
 	}

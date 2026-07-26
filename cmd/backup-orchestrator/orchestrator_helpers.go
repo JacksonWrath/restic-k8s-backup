@@ -28,16 +28,28 @@ func (o *Orchestrator) settingsFromPVC(pvc *corev1.PersistentVolumeClaim) (PVCSe
 	if value := strings.TrimSpace(pvc.Annotations[keepDailyAnnotation]); value != "" {
 		parsed, err := strconv.Atoi(value)
 		if err != nil {
-			return settings, fmt.Errorf("invalid %s: %q", keepDailyAnnotation, value)
+			return settings, fmt.Errorf("PVC %s/%s annotation %s must be an integer: %q", pvc.Namespace, pvc.Name, keepDailyAnnotation, value)
+		}
+		if parsed < 0 {
+			return settings, fmt.Errorf("PVC %s/%s annotation %s must be non-negative: %q", pvc.Namespace, pvc.Name, keepDailyAnnotation, value)
 		}
 		settings.KeepDaily = parsed
 	}
 	if value := strings.TrimSpace(pvc.Annotations[keepWeeklyAnnotation]); value != "" {
 		parsed, err := strconv.Atoi(value)
 		if err != nil {
-			return settings, fmt.Errorf("invalid %s: %q", keepWeeklyAnnotation, value)
+			return settings, fmt.Errorf("PVC %s/%s annotation %s must be an integer: %q", pvc.Namespace, pvc.Name, keepWeeklyAnnotation, value)
+		}
+		if parsed < 0 {
+			return settings, fmt.Errorf("PVC %s/%s annotation %s must be non-negative: %q", pvc.Namespace, pvc.Name, keepWeeklyAnnotation, value)
 		}
 		settings.KeepWeekly = parsed
+	}
+	if settings.KeepDaily == 0 && settings.KeepWeekly == 0 {
+		return settings, fmt.Errorf(
+			"PVC %s/%s retention annotations %s and %s cannot both resolve to zero: Restic requires at least one retention policy",
+			pvc.Namespace, pvc.Name, keepDailyAnnotation, keepWeeklyAnnotation,
+		)
 	}
 	return settings, nil
 }

@@ -72,7 +72,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Complete |
 | R7 | Preserve capacity after non-terminal runner observation exits | R6 | Complete |
 | R8 | Make explicit NFS cleanup configuration-aware | R0 | Complete |
-| R9 | Validate per-PVC retention overrides | R0 | Pending |
+| R9 | Validate per-PVC retention overrides | R0 | Complete |
 | R10 | Bound explicit managed-resource cleanup | R5, R8 | Pending |
 | R11 | Reconcile documentation and run final integrated verification | R1-R10 | Pending |
 
@@ -766,6 +766,19 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Retention overrides are validated before pipeline creation
+
+Task R9 now rejects negative daily and weekly retention annotations while
+naming the affected namespace/PVC and annotation key. Individual zero values
+remain valid when the other retention dimension is positive, but an all-zero
+daily/weekly policy is rejected for both global defaults and resolved PVC
+settings because the pinned Restic 0.18.1 command treats it as no retention
+policy and exits unsuccessfully. Valid PVC annotations continue to override
+the validated global defaults. Focused tests cover negative and non-integer
+values, override precedence, the all-zero policy, and prove that invalid
+retention creates no Kubernetes resource. `go test ./...` and `go vet ./...`
+passed.
 
 ### 2026-07-26: Explicit NFS cleanup validates the configured immutable pair
 

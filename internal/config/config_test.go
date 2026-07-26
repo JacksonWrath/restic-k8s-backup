@@ -95,6 +95,7 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 	}{
 		{name: "negative daily retention", args: []string{"--dry-run", "--default-keep-daily=-1"}, wantErr: "default-keep-daily"},
 		{name: "negative weekly retention", args: []string{"--dry-run", "--default-keep-weekly=-1"}, wantErr: "default-keep-weekly"},
+		{name: "all-zero retention policy", args: []string{"--dry-run", "--default-keep-daily=0", "--default-keep-weekly=0"}, wantErr: "cannot both be zero"},
 		{name: "zero concurrency", args: []string{"--dry-run", "--max-concurrent-jobs=0"}, wantErr: "max-concurrent-jobs"},
 		{name: "invalid log level", args: []string{"--dry-run", "--log-level=verbose"}, wantErr: "log-level"},
 		{name: "invalid duration", args: []string{"--dry-run"}, env: map[string]string{restoreVerificationIntervalEnv: "tomorrow"}, wantErr: restoreVerificationIntervalEnv},

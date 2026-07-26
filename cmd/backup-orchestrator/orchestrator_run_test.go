@@ -231,6 +231,125 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 	}
 }
 
+func TestSettingsFromPVCValidatesRetentionOverrides(t *testing.T) {
+	t.Parallel()
+
+	o := &Orchestrator{config: config.Config{DefaultKeepDaily: 7, DefaultKeepWeekly: 4}}
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		wantDaily   int
+		wantWeekly  int
+		wantErr     []string
+	}{
+		{
+			name:        "negative daily",
+			annotations: map[string]string{keepDailyAnnotation: "-1"},
+			wantErr:     []string{"apps/data", keepDailyAnnotation, "non-negative"},
+		},
+		{
+			name:        "negative weekly",
+			annotations: map[string]string{keepWeeklyAnnotation: "-2"},
+			wantErr:     []string{"apps/data", keepWeeklyAnnotation, "non-negative"},
+		},
+		{
+			name:        "non-integer daily",
+			annotations: map[string]string{keepDailyAnnotation: "seven"},
+			wantErr:     []string{"apps/data", keepDailyAnnotation, "integer"},
+		},
+		{
+			name:        "non-integer weekly",
+			annotations: map[string]string{keepWeeklyAnnotation: "four"},
+			wantErr:     []string{"apps/data", keepWeeklyAnnotation, "integer"},
+		},
+		{
+			name: "all zero",
+			annotations: map[string]string{
+				keepDailyAnnotation:  "0",
+				keepWeeklyAnnotation: "0",
+			},
+			wantErr: []string{"apps/data", keepDailyAnnotation, keepWeeklyAnnotation, "cannot both resolve to zero"},
+		},
+		{
+			name: "valid overrides take precedence",
+			annotations: map[string]string{
+				keepDailyAnnotation:  "0",
+				keepWeeklyAnnotation: "2",
+			},
+			wantDaily:  0,
+			wantWeekly: 2,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "data", Namespace: "apps", Annotations: test.annotations,
+			}}
+			settings, err := o.settingsFromPVC(pvc)
+			if len(test.wantErr) != 0 {
+				if err == nil {
+					t.Fatal("settingsFromPVC returned nil error")
+				}
+				for _, part := range test.wantErr {
+					if !strings.Contains(err.Error(), part) {
+						t.Errorf("settingsFromPVC error = %q, want it to contain %q", err, part)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("settingsFromPVC returned error: %v", err)
+			}
+			if settings.KeepDaily != test.wantDaily || settings.KeepWeekly != test.wantWeekly {
+				t.Fatalf("settingsFromPVC retention = (%d, %d), want (%d, %d)", settings.KeepDaily, settings.KeepWeekly, test.wantDaily, test.wantWeekly)
+			}
+		})
+	}
+}
+
+func TestReconcileBackupRejectsInvalidRetentionBeforeResourceCreation(t *testing.T) {
+	t.Parallel()
+
+	typed := fake.NewSimpleClientset()
+	dynamic := newSnapshotDynamicClient()
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(typed, dynamic),
+		config: config.Config{
+			DefaultSnapshotClass: "snapshots",
+			DefaultKeepDaily:     7,
+			DefaultKeepWeekly:    4,
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "data", Namespace: "apps", Annotations: map[string]string{keepDailyAnnotation: "-1"},
+	}}
+	state, err := pipeline.Ready(pipeline.Identity{
+		SourcePVC: pvc.Name, PipelineID: "pipeline-1", Operation: pipeline.OperationBackup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = o.reconcileBackup(context.Background(), pvc, state)
+	if err == nil || !strings.Contains(err.Error(), keepDailyAnnotation) {
+		t.Fatalf("reconcileBackup error = %v, want invalid daily retention", err)
+	}
+	for _, action := range typed.Actions() {
+		if action.GetVerb() == "create" {
+			t.Fatalf("invalid retention created typed resource %s", action.GetResource().Resource)
+		}
+	}
+	for _, action := range dynamic.Actions() {
+		if action.GetVerb() == "create" {
+			t.Fatalf("invalid retention created dynamic resource %s", action.GetResource().Resource)
+		}
+	}
+}
+
 func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 	t.Parallel()
 
