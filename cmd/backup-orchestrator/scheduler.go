@@ -24,8 +24,9 @@ type pipelineWorkResult struct {
 // reserves capacity before reconciliation because reconciliation may create a
 // backup, verification, or restore runner.
 type pipelineScheduler struct {
-	maxActive int
-	reconcile func(context.Context, *corev1.PersistentVolumeClaim, pipeline.State) error
+	maxActive      int
+	reservedActive int
+	reconcile      func(context.Context, *corev1.PersistentVolumeClaim, pipeline.State) error
 }
 
 func (s pipelineScheduler) Run(ctx context.Context, work []pipelineWork) []pipelineWorkResult {
@@ -81,11 +82,14 @@ func (s pipelineScheduler) Run(ctx context.Context, work []pipelineWork) []pipel
 		if err := ctx.Err(); err != nil {
 			cancelQueued(err)
 		}
-		for !queueCanceled && nextQueued < len(queued) && running < limit {
+		for !queueCanceled && nextQueued < len(queued) && running+s.reservedActive < limit {
 			launch(queued[nextQueued])
 			nextQueued++
 		}
 		if running == 0 {
+			if nextQueued < len(queued) {
+				cancelQueued(fmt.Errorf("%d active runner capacity reservation(s) leave no dispatch capacity", s.reservedActive))
+			}
 			break
 		}
 

@@ -27,12 +27,20 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		resticPassword = password
 	}
 
-	pvcs, err := o.listBackupPVCs(ctx)
+	namespaces, err := o.listTargetNamespaces(ctx)
+	if err != nil {
+		return err
+	}
+	activeRunners, err := o.inventoryActiveRunners(ctx, namespaces)
+	if err != nil {
+		return err
+	}
+	pvcs, err := o.listBackupPVCsInNamespaces(ctx, namespaces)
 	if err != nil {
 		return err
 	}
 
-	if len(pvcs.Items) == 0 {
+	if len(pvcs.Items) == 0 && len(activeRunners) == 0 {
 		o.logger.Info("no PVCs matched backup selector", "scope", o.scanScope())
 		return nil
 	}
@@ -67,30 +75,17 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		skipped   int
 	}
 
-	work := make([]pipelineWork, 0, len(pvcs.Items))
-
-	for _, pvc := range pvcs.Items {
-		pvcCopy := pvc
-		hasRestoreTrigger := pvcCopy.Annotations != nil && pvcCopy.Annotations[restoreTriggerAnnotation] != ""
-		hasBackupState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastBackupAtAnnotation] != ""
-		hasRestoreState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastRestoreStatusAnnotation] == attemptSucceeded
-
-		state, err := o.detectPipelineState(ctx, &pvcCopy)
-		if err != nil {
-			return fmt.Errorf("detect state for PVC %s: %w", pvcCopy.Name, err)
-		}
-		if o.config.RestoreOnly && !hasRestoreTrigger && (hasBackupState || hasRestoreState) && state.Identity().PipelineID == "" && state.Phase() != pipeline.PhaseNeedsAttention {
-			o.logger.Debug("skipping PVC with durable backup or restore state in restore-only mode", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name)
-			continue
-		}
-
-		o.logger.Info("detected pipeline state", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name, "phase", state.Phase(), "outcome", state.Outcome())
-		work = append(work, pipelineWork{pvc: pvcCopy, state: state})
+	work, reservedActive, inventoryProblems, err := o.preparePipelineWork(ctx, pvcs.Items, activeRunners)
+	if err != nil {
+		return err
 	}
-
 	var runErrs error
-	stats := runStats{}
-	scheduler := pipelineScheduler{maxActive: o.config.MaxConcurrentJobs, reconcile: o.reconcilePVC}
+	stats := runStats{failed: len(inventoryProblems)}
+	for _, problem := range inventoryProblems {
+		o.logger.Error("active runner inventory needs attention", "error", problem)
+		runErrs = errors.Join(runErrs, problem)
+	}
+	scheduler := pipelineScheduler{maxActive: o.config.MaxConcurrentJobs, reservedActive: reservedActive, reconcile: o.reconcilePVC}
 	for _, result := range scheduler.Run(ctx, work) {
 		if result.err != nil {
 			o.logger.Error("PVC reconciliation failed", "namespace", result.work.pvc.Namespace, "pvc", result.work.pvc.Name, "error", result.err)
@@ -104,7 +99,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			stats.succeeded++
 		}
 	}
-	o.logger.Info("backup reconciliation summary", "scope", o.scanScope(), "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "total", len(pvcs.Items))
+	o.logger.Info("backup reconciliation summary", "scope", o.scanScope(), "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "activeReservations", reservedActive, "total", len(work)+reservedActive)
 	if runErrs != nil {
 		return runErrs
 	}
@@ -117,7 +112,10 @@ func (o *Orchestrator) listBackupPVCs(ctx context.Context) (*corev1.PersistentVo
 	if err != nil {
 		return nil, err
 	}
+	return o.listBackupPVCsInNamespaces(ctx, namespaces)
+}
 
+func (o *Orchestrator) listBackupPVCsInNamespaces(ctx context.Context, namespaces []string) (*corev1.PersistentVolumeClaimList, error) {
 	result := &corev1.PersistentVolumeClaimList{}
 	for _, namespace := range namespaces {
 		pvcs, err := o.kubeClient.ListPVCs(ctx, namespace, backupEnabledLabel+"=true")

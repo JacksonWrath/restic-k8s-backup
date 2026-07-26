@@ -160,6 +160,25 @@ func TestPipelineSchedulerReportsQueuedCancellation(t *testing.T) {
 	}
 }
 
+func TestPipelineSchedulerKeepsOrphanReservationForRun(t *testing.T) {
+	queued := schedulerWork(t, "queued", pipeline.Reconstruct("queued", false, nil))
+	started := make(chan string, 1)
+	scheduler := pipelineScheduler{
+		maxActive:      1,
+		reservedActive: 1,
+		reconcile: func(_ context.Context, pvc *corev1.PersistentVolumeClaim, _ pipeline.State) error {
+			started <- pvc.Name
+			return nil
+		},
+	}
+
+	results := scheduler.Run(context.Background(), []pipelineWork{queued})
+	assertNotStarted(t, started, "queued")
+	if len(results) != 1 || results[0].err == nil || !strings.Contains(results[0].err.Error(), "capacity reservation") {
+		t.Fatalf("results = %#v, want queued capacity-reservation error", results)
+	}
+}
+
 func schedulerWork(t *testing.T, name string, state pipeline.State) pipelineWork {
 	t.Helper()
 	return pipelineWork{

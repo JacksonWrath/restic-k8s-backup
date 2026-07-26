@@ -178,6 +178,7 @@ reset_test_resources() {
   kubectl delete pods -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found --now
   kubectl delete pod mock-app -n "${namespace}" --ignore-not-found --now
   kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --now
+  kubectl delete pod r6-active-seeder r6-inventory-observer -n "${namespace}" --ignore-not-found --now
   kubectl delete pods -n "${namespace}" -l 'job-name=restore-job-test' --ignore-not-found --now
   kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
   kubectl delete jobs -n "${namespace}" -l 'app=restic-snapshot-inspection' --ignore-not-found
@@ -189,12 +190,188 @@ reset_test_resources() {
 
   kubectl delete pvc -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' --ignore-not-found
   kubectl delete pvc mock-app-restore-pvc -n "${namespace}" --ignore-not-found
+  kubectl delete pvc r6-active-pvc r6-queued-pvc -n "${namespace}" --ignore-not-found
   kubectl delete pvc backup-nfs-pvc -n "${namespace}" --ignore-not-found
   kubectl delete pvc global-nfs-pvc -n "${namespace}" --ignore-not-found
 
   kubectl delete pv local-nfs-pv backup-nfs-pv-default --ignore-not-found
 
   minikube ssh --profile="${profile}" "sudo rm -rf /tmp/restic-nfs-test" || true
+}
+
+run_active_runner_inventory_validation() {
+  local active_pvc="r6-active-pvc"
+  local queued_pvc="r6-queued-pvc"
+  local seeder_pod="r6-active-seeder"
+  local observer_pod="r6-inventory-observer"
+  local runner_job=""
+
+  log "Running active-runner inventory validation"
+  kubectl delete pod -n "${namespace}" "${seeder_pod}" "${observer_pod}" --ignore-not-found --now
+  kubectl delete jobs -n "${namespace}" -l "backup.restic.io/source-pvc in (${active_pvc},${queued_pvc})" --ignore-not-found
+  kubectl delete volumesnapshot -n "${namespace}" -l "backup.restic.io/source-pvc in (${active_pvc},${queued_pvc})" --ignore-not-found
+  kubectl delete pvc -n "${namespace}" -l "backup.restic.io/source-pvc in (${active_pvc},${queued_pvc})" --ignore-not-found
+  kubectl delete pvc -n "${namespace}" "${active_pvc}" "${queued_pvc}" --ignore-not-found
+  kubectl label pvc -n "${namespace}" mock-app-pvc backup.restic.io/enabled=false --overwrite
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${active_pvc}
+  namespace: ${namespace}
+  labels:
+    backup.restic.io/enabled: "true"
+  annotations:
+    backup.restic.io/restore-trigger: "latest"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+  kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s "pvc/${active_pvc}"
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${seeder_pod}
+  namespace: ${namespace}
+spec:
+  restartPolicy: Never
+  serviceAccountName: backup-orchestrator
+  containers:
+    - name: backup-orchestrator
+      image: ${image_ref}
+      imagePullPolicy: IfNotPresent
+      args:
+        - --namespace=${namespace}
+        - --restic-secret-namespace=${namespace}
+        - --nfs-server=127.0.0.1
+        - --nfs-path=/tmp/restic-nfs-test
+        - --nfs-csi-driver=hostPath
+        - --default-snapshot-class=csi-hostpath-snapclass
+        - --restic-secret-name=restic-repo-passwords
+        - --restic-secret-key=default-password
+        - --restic-image=invalid.example/r6-pending:never
+        - --cluster-name=minikube
+        - --max-concurrent-jobs=1
+      env:
+        - name: JOB_NAME
+          value: ${seeder_pod}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: RESTORE_VERIFICATION_INTERVAL
+          value: ${restore_verification_interval}
+EOF
+
+  local elapsed=0
+  while [[ -z "${runner_job}" && "${elapsed}" -lt 90 ]]; do
+    runner_job="$(kubectl get jobs -n "${namespace}" -l "backup.restic.io/source-pvc=${active_pvc},backup.restic.io/stage=restore" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+    if [[ -n "${runner_job}" ]]; then
+      break
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  if [[ -z "${runner_job}" ]]; then
+    printf 'Seeder did not create the active restore runner for %s.\n' "${active_pvc}" >&2
+    kubectl logs -n "${namespace}" "pod/${seeder_pod}" >&2 || true
+    exit 1
+  fi
+  wait_for_job_pod "${runner_job}"
+  if kubectl get job -n "${namespace}" "${runner_job}" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; then
+    printf 'Inventory fixture runner %s became terminal before restart validation.\n' "${runner_job}" >&2
+    exit 1
+  fi
+
+  kubectl delete pod -n "${namespace}" "${seeder_pod}" --ignore-not-found --now
+  kubectl label pvc -n "${namespace}" "${active_pvc}" backup.restic.io/enabled=false --overwrite
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${queued_pvc}
+  namespace: ${namespace}
+  labels:
+    backup.restic.io/enabled: "true"
+  annotations:
+    backup.restic.io/snapshot-class: "csi-hostpath-snapclass"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: csi-hostpath-sc
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+  kubectl wait -n "${namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s "pvc/${queued_pvc}"
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${observer_pod}
+  namespace: ${namespace}
+spec:
+  restartPolicy: Never
+  serviceAccountName: backup-orchestrator
+  containers:
+    - name: backup-orchestrator
+      image: ${image_ref}
+      imagePullPolicy: IfNotPresent
+      args:
+        - --namespace=${namespace}
+        - --restic-secret-namespace=${namespace}
+        - --nfs-server=127.0.0.1
+        - --nfs-path=/tmp/restic-nfs-test
+        - --nfs-csi-driver=hostPath
+        - --default-snapshot-class=csi-hostpath-snapclass
+        - --restic-secret-name=restic-repo-passwords
+        - --restic-secret-key=default-password
+        - --restic-image=restic/restic:0.18.1
+        - --cluster-name=minikube
+        - --max-concurrent-jobs=1
+      env:
+        - name: JOB_NAME
+          value: ${observer_pod}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: RESTORE_VERIFICATION_INTERVAL
+          value: ${restore_verification_interval}
+EOF
+
+  elapsed=0
+  while ! kubectl logs -n "${namespace}" "pod/${observer_pod}" 2>/dev/null | grep -q 'reattaching inventoried active runner'; do
+    if (( elapsed >= 90 )); then
+      printf 'Restarted orchestrator did not reattach the disabled PVC runner.\n' >&2
+      kubectl logs -n "${namespace}" "pod/${observer_pod}" >&2 || true
+      exit 1
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  sleep 10
+  for kind in jobs pvc volumesnapshot; do
+    if kubectl get "${kind}" -n "${namespace}" -l "backup.restic.io/source-pvc=${queued_pvc}" -o name | grep -q .; then
+      printf 'Queued PVC %s created %s while disabled PVC runner consumed the only slot.\n' "${queued_pvc}" "${kind}" >&2
+      exit 1
+    fi
+  done
+  kubectl get job -n "${namespace}" "${runner_job}" >/dev/null
+
+  kubectl delete pod -n "${namespace}" "${observer_pod}" --ignore-not-found --now
+  kubectl delete job -n "${namespace}" "${runner_job}" --ignore-not-found
+  kubectl delete pvc -n "${namespace}" "${active_pvc}" "${queued_pvc}" --ignore-not-found
+  kubectl label pvc -n "${namespace}" mock-app-pvc backup.restic.io/enabled=true --overwrite
+  log "Active-runner inventory validation passed"
 }
 
 delete_restore_validation_resources() {
@@ -925,6 +1102,7 @@ fi
 
 run_finalized_cleanup_reconstruction
 run_reconstruction_spec_validation
+run_active_runner_inventory_validation
 
 if [[ "${run_restore_test}" == "1" ]]; then
   run_restore_validation

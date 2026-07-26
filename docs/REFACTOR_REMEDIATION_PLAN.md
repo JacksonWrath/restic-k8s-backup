@@ -69,7 +69,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R3 | Validate immutable specifications during reconstruction | R0 | Complete |
 | R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Complete |
 | R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Complete |
-| R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Pending |
+| R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Complete |
 | R7 | Preserve capacity after non-terminal runner observation exits | R6 | Pending |
 | R8 | Make explicit NFS cleanup configuration-aware | R0 | Pending |
 | R9 | Validate per-PVC retention overrides | R0 | Pending |
@@ -766,6 +766,29 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Active runner inventory precedes PVC selection and filtering
+
+Task R6 now lists every non-terminal managed Job in each configured namespace
+before selecting enabled PVCs or taking the no-work early return. Candidate
+Jobs must have an exact Kubernetes UID and pass the existing immutable runner
+contract before they can be attached. A compatible pipeline is reconstructed
+and observed even when its source PVC is disabled or would otherwise be
+filtered in restore-only mode. Jobs with missing sources, incompatible
+contracts, or ambiguous reconstruction remain untouched, are reported as
+needs-attention work, and retain one fixed capacity reservation each for the
+entire run. Attached Jobs are not also reserved, so every active runner is
+counted exactly once. Job-list and credential-inspection failures stop dispatch
+instead of assuming that capacity is empty. Pending-timeout and observation
+exit behavior remains assigned to R7.
+
+Focused tests cover disabled and restore-only-filtered sources, missing source
+PVCs, zero enabled PVCs, list failure before PVC selection, exact single
+counting, UID validation, and fixed orphan reservations. `go test ./...`,
+`go vet ./...`, shell syntax validation, and the full minikube suite passed.
+The new minikube restart scenario preserved a Pending restore Job for a disabled
+PVC, reattached it under a one-runner limit, and proved that a queued PVC
+created no Job, derived PVC, or VolumeSnapshot while that slot was occupied.
 
 ### 2026-07-26: Job and Pod operations are bound to controller UIDs
 

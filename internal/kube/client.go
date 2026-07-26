@@ -67,6 +67,10 @@ func (c *Client) ListPVCs(ctx context.Context, namespace, selector string) (*cor
 	return items, nil
 }
 
+func (c *Client) GetPVC(ctx context.Context, namespace, name string) (*corev1.PersistentVolumeClaim, error) {
+	return c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
 func (c *Client) ListPVs(ctx context.Context, selector string) (*corev1.PersistentVolumeList, error) {
 	items, err := c.typed.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
@@ -103,4 +107,8 @@ func (c *Client) PatchPVCAnnotations(ctx context.Context, namespace, name string
 
 func IsAccessDenied(err error) bool {
 	return apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err)
+}
+
+func IsNotFound(err error) bool {
+	return apierrors.IsNotFound(err)
 }

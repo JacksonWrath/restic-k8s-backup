@@ -129,6 +129,44 @@ func (c *Client) DiscoverPipelineResources(ctx context.Context, namespace, selec
 	return resources, nil
 }
 
+// DiscoverActiveRunnerJobs inventories every non-terminal managed runner in a
+// namespace before source-PVC selection. Candidate Jobs remain visible with
+// validation issues so callers can reserve capacity without adopting them.
+func (c *Client) DiscoverActiveRunnerJobs(ctx context.Context, namespace string) ([]PipelineResourceDescription, error) {
+	jobs, err := c.typed.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: LabelManagedBy + "=" + ManagedByValue,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list active runner Jobs: %w", err)
+	}
+
+	active := make([]*batchv1.Job, 0, len(jobs.Items))
+	for index := range jobs.Items {
+		job := &jobs.Items[index]
+		complete, _ := JobCompletion(job.Status)
+		if !complete {
+			active = append(active, job)
+		}
+	}
+	if len(active) == 0 {
+		return nil, nil
+	}
+
+	credentialIssue, err := c.runnerCredentialIssue(ctx, namespace)
+	if err != nil {
+		return nil, err
+	}
+	descriptions := make([]PipelineResourceDescription, 0, len(active))
+	for _, job := range active {
+		description := describeJob(job, credentialIssue)
+		if job.UID == "" {
+			description.ValidationIssues = append(description.ValidationIssues, "active runner Job has no UID")
+		}
+		descriptions = append(descriptions, description)
+	}
+	return descriptions, nil
+}
+
 func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescription {
 	metadata, issues := describePipelineMetadata(job)
 	if credentialIssue != "" {
