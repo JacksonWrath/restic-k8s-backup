@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
@@ -58,19 +57,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return fmt.Errorf("ensure static NFS storage: %w", err)
 	}
 
-	type workItem struct {
-		pvc   corev1.PersistentVolumeClaim
-		state pipeline.State
-	}
-
 	type runStats struct {
 		succeeded int
 		failed    int
 		skipped   int
 	}
 
-	var runningItems []workItem
-	var queuedItems []workItem
+	work := make([]pipelineWork, 0, len(pvcs.Items))
 
 	for _, pvc := range pvcs.Items {
 		pvcCopy := pvc
@@ -89,78 +82,25 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 
 		o.logger.Info("detected pipeline state", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name, "phase", state.Phase(), "outcome", state.Outcome())
-		item := workItem{pvc: pvcCopy, state: state}
-		if state.ActiveRunner() {
-			runningItems = append(runningItems, item)
-			continue
-		}
-		queuedItems = append(queuedItems, item)
+		work = append(work, pipelineWork{pvc: pvcCopy, state: state})
 	}
 
 	var runErrs error
-	var errMu sync.Mutex
 	stats := runStats{}
-	var wg sync.WaitGroup
-
-	for _, item := range runningItems {
-		item := item
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := o.reconcilePVC(ctx, &item.pvc, item.state); err != nil {
-				o.logger.Error("PVC reconciliation failed", "namespace", item.pvc.Namespace, "pvc", item.pvc.Name, "error", err)
-				errMu.Lock()
-				stats.failed++
-				runErrs = errors.Join(runErrs, err)
-				errMu.Unlock()
-				return
-			}
-			errMu.Lock()
-			if item.state.Phase() == pipeline.PhaseSkipped {
-				stats.skipped++
-			} else {
-				stats.succeeded++
-			}
-			errMu.Unlock()
-		}()
+	scheduler := pipelineScheduler{maxActive: o.config.MaxConcurrentJobs, reconcile: o.reconcilePVC}
+	for _, result := range scheduler.Run(ctx, work) {
+		if result.err != nil {
+			o.logger.Error("PVC reconciliation failed", "namespace", result.work.pvc.Namespace, "pvc", result.work.pvc.Name, "error", result.err)
+			stats.failed++
+			runErrs = errors.Join(runErrs, result.err)
+			continue
+		}
+		if result.work.state.Phase() == pipeline.PhaseSkipped {
+			stats.skipped++
+		} else {
+			stats.succeeded++
+		}
 	}
-
-	semSize := o.config.MaxConcurrentJobs
-	if semSize < 1 {
-		semSize = 1
-	}
-	sem := make(chan struct{}, semSize)
-
-	for _, item := range queuedItems {
-		item := item
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			if err := o.reconcilePVC(ctx, &item.pvc, item.state); err != nil {
-				o.logger.Error("PVC reconciliation failed", "namespace", item.pvc.Namespace, "pvc", item.pvc.Name, "error", err)
-				errMu.Lock()
-				stats.failed++
-				runErrs = errors.Join(runErrs, err)
-				errMu.Unlock()
-				return
-			}
-			errMu.Lock()
-			if item.state.Phase() == pipeline.PhaseSkipped {
-				stats.skipped++
-			} else {
-				stats.succeeded++
-			}
-			errMu.Unlock()
-		}()
-	}
-
-	wg.Wait()
 	o.logger.Info("backup reconciliation summary", "scope", o.scanScope(), "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "total", len(pvcs.Items))
 	if runErrs != nil {
 		return runErrs

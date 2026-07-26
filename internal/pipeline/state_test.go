@@ -31,13 +31,14 @@ func TestReconstructBackupPhases(t *testing.T) {
 		resources []ObservedResource
 		phase     Phase
 		outcome   Outcome
+		active    bool
 	}{
 		{name: "snapshot", resources: []ObservedResource{snapshot}, phase: PhaseSnapshotReady, outcome: OutcomeUnknown},
 		{name: "clone", resources: []ObservedResource{snapshot, clone}, phase: PhaseCloneReady, outcome: OutcomeUnknown},
-		{name: "backup active", resources: []ObservedResource{snapshot, clone, backup}, phase: PhaseBackupJobActive, outcome: OutcomeUnknown},
+		{name: "backup active", resources: []ObservedResource{snapshot, clone, backup}, phase: PhaseBackupJobActive, outcome: OutcomeUnknown, active: true},
 		{name: "backup completed", resources: []ObservedResource{snapshot, clone, completed(backup, true)}, phase: PhaseBackupJobCompleted, outcome: OutcomeSucceeded},
 		{name: "verification volume", resources: []ObservedResource{snapshot, clone, completed(backup, true), verificationPVC}, phase: PhaseVerificationVolumeReady, outcome: OutcomeUnknown},
-		{name: "verification active", resources: []ObservedResource{snapshot, clone, completed(backup, true), verificationPVC, verificationJob}, phase: PhaseVerificationJobActive, outcome: OutcomeUnknown},
+		{name: "verification active", resources: []ObservedResource{snapshot, clone, completed(backup, true), verificationPVC, verificationJob}, phase: PhaseVerificationJobActive, outcome: OutcomeUnknown, active: true},
 		{name: "verification completed", resources: []ObservedResource{snapshot, clone, completed(backup, true), verificationPVC, completed(verificationJob, true)}, phase: PhaseVerificationJobCompleted, outcome: OutcomeSucceeded},
 	}
 
@@ -49,6 +50,9 @@ func TestReconstructBackupPhases(t *testing.T) {
 			if state.Phase() != test.phase || state.Outcome() != test.outcome {
 				t.Fatalf("Reconstruct() = phase %q outcome %q, want phase %q outcome %q; reasons: %v", state.Phase(), state.Outcome(), test.phase, test.outcome, state.Reasons())
 			}
+			if state.ActiveRunner() != test.active {
+				t.Fatalf("ActiveRunner() = %t, want %t for phase %q", state.ActiveRunner(), test.active, state.Phase())
+			}
 		})
 	}
 }
@@ -59,6 +63,11 @@ func TestReconstructRestoreJob(t *testing.T) {
 	job := observed(ResourceJob, StageRestore, "restore")
 	job.Operation = OperationRestore
 	job.SnapshotName = "snapshot-id"
+	active := Reconstruct("data", false, []ObservedResource{job})
+	if active.Phase() != PhaseRestoreJobActive || !active.ActiveRunner() {
+		t.Fatalf("active restore = phase %q active %t, want active restore runner; reasons: %v", active.Phase(), active.ActiveRunner(), active.Reasons())
+	}
+
 	state := Reconstruct("data", false, []ObservedResource{completed(job, false)})
 
 	if state.Phase() != PhaseRestoreJobCompleted || state.Outcome() != OutcomeFailed {

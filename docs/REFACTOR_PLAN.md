@@ -27,7 +27,7 @@ each phase.
 | 4 | Introduce the Kubernetes facade | Complete |
 | 5 | Replace resource guessing with explicit state reconstruction | Complete |
 | 6 | Separate workflows and transactional finalization | Complete |
-| 7 | Replace the concurrency scheduler | Pending |
+| 7 | Replace the concurrency scheduler | Complete |
 | 8 | Make NFS infrastructure behavior explicit | Pending |
 | 9 | Credential and operational hardening | Pending |
 
@@ -614,3 +614,14 @@ completed attempt is patched onto the source PVC before cleanup, and restore
 success never stamps backup success. Failed verification preserves the full
 pipeline evidence group until explicit managed-resource cleanup, after which a
 normal run starts a fresh pipeline.
+
+### 2026-07-25: Reconstructed and queued runners share one scheduler
+
+The scheduler reattaches every reconstructed active backup, verification, and
+restore runner, even when those runners already exceed a reduced concurrency
+limit. Their observations consume the same capacity budget reserved before a
+queued pipeline may reconcile and create another runner. Capacity is released
+only when that pipeline's reconciliation returns, so transitions to a follow-up
+verification or bootstrap-restore runner remain within the same slot. Queued
+PVCs left undispatched by cancellation produce explicit failed results and are
+included in the run summary and joined error.

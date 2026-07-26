@@ -195,7 +195,7 @@ func newFlagSet(cfg *Config, output io.Writer) *flag.FlagSet {
 	flags.StringVar(&cfg.ClusterName, "cluster-name", "kubernetes", "Value passed to restic --host for snapshots.")
 	flags.IntVar(&cfg.DefaultKeepDaily, "default-keep-daily", 7, "Default keep-daily retention value.")
 	flags.IntVar(&cfg.DefaultKeepWeekly, "default-keep-weekly", 4, "Default keep-weekly retention value.")
-	flags.IntVar(&cfg.MaxConcurrentJobs, "max-concurrent-jobs", 3, "Maximum number of new pipelines to run concurrently.")
+	flags.IntVar(&cfg.MaxConcurrentJobs, "max-concurrent-jobs", 3, "Maximum number of active Restic backup, verification, and restore Jobs.")
 	flags.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error.")
 	flags.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flags.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
