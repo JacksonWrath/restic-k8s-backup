@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type JobStatus struct {
@@ -118,11 +118,15 @@ func (c *Client) InspectJob(ctx context.Context, namespace, name string) (JobSta
 	if err != nil {
 		return JobStatus{}, err
 	}
+	return c.inspectJob(ctx, job)
+}
+
+func (c *Client) inspectJob(ctx context.Context, job *batchv1.Job) (JobStatus, error) {
 	complete, succeeded := JobCompletion(job.Status)
 	if complete {
 		return JobStatus{Complete: true, Succeeded: succeeded}, nil
 	}
-	pod, err := c.JobPod(ctx, namespace, name)
+	pod, err := c.jobPod(ctx, job)
 	if err != nil {
 		return JobStatus{}, err
 	}
@@ -133,10 +137,25 @@ func (c *Client) WaitForJobCompletion(ctx context.Context, namespace, name strin
 	if now == nil {
 		now = time.Now
 	}
+	job, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return JobResult{}, fmt.Errorf("get Job %s/%s before observation: %w", namespace, name, err)
+	}
+	if job.UID == "" {
+		return JobResult{}, fmt.Errorf("Job %s/%s has no UID", namespace, name)
+	}
+	expectedUID := job.UID
 	var result JobResult
 	var pendingStart time.Time
-	err := poll(ctx, interval, func() (bool, error) {
-		status, err := c.InspectJob(ctx, namespace, name)
+	err = poll(ctx, interval, func() (bool, error) {
+		current, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("get Job %s/%s during observation: %w", namespace, name, err)
+		}
+		if current.UID != expectedUID {
+			return false, fmt.Errorf("Job %s/%s UID changed from %q to %q during observation", namespace, name, expectedUID, current.UID)
+		}
+		status, err := c.inspectJob(ctx, current)
 		if err != nil {
 			return false, err
 		}
@@ -184,35 +203,61 @@ func JobCompletion(status batchv1.JobStatus) (bool, bool) {
 	return false, false
 }
 
-// JobPod consistently selects the newest non-deleting pod. This handles Job
-// retries while keeping logs, exit codes, and failure details on one attempt.
+// JobPod returns the sole Pod controlled by the exact current Job UID. A label
+// narrows discovery but never proves ownership, and ambiguity is an error.
 func (c *Client) JobPod(ctx context.Context, namespace, jobName string) (*corev1.Pod, error) {
-	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + jobName})
+	job, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("list pods for Job %s/%s: %w", namespace, jobName, err)
+		return nil, fmt.Errorf("get Job %s/%s before Pod discovery: %w", namespace, jobName, err)
 	}
-	active := pods.Items[:0]
-	for _, pod := range pods.Items {
-		if pod.DeletionTimestamp == nil {
-			active = append(active, pod)
+	return c.jobPod(ctx, job)
+}
+
+func (c *Client) jobPod(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
+	if job.UID == "" {
+		return nil, fmt.Errorf("Job %s/%s has no UID", job.Namespace, job.Name)
+	}
+	pods, err := c.typed.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
+	if err != nil {
+		return nil, fmt.Errorf("list pods for Job %s/%s: %w", job.Namespace, job.Name, err)
+	}
+	var selected *corev1.Pod
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		controller := metav1.GetControllerOf(pod)
+		if controller == nil {
+			return nil, fmt.Errorf("Pod %s/%s labeled for Job %s has no controlling owner reference", pod.Namespace, pod.Name, job.Name)
 		}
-	}
-	if len(active) == 0 {
-		return nil, nil
-	}
-	sort.Slice(active, func(i, j int) bool {
-		if active[i].CreationTimestamp.Equal(&active[j].CreationTimestamp) {
-			return active[i].Name > active[j].Name
+		if controller.UID != job.UID || controller.Name != job.Name || controller.Kind != "Job" {
+			return nil, fmt.Errorf("Pod %s/%s labeled for Job %s is controlled by %s %q UID %q, expected Job %q UID %q", pod.Namespace, pod.Name, job.Name, controller.Kind, controller.Name, controller.UID, job.Name, job.UID)
 		}
-		return active[i].CreationTimestamp.After(active[j].CreationTimestamp.Time)
-	})
-	return active[0].DeepCopy(), nil
+		if pod.UID == "" {
+			return nil, fmt.Errorf("Pod %s/%s controlled by Job %s has no UID", pod.Namespace, pod.Name, job.Name)
+		}
+		if selected != nil {
+			return nil, fmt.Errorf("Job %s/%s UID %q has multiple controlled Pods %q and %q", job.Namespace, job.Name, job.UID, selected.Name, pod.Name)
+		}
+		selected = pod.DeepCopy()
+	}
+	return selected, nil
+}
+
+func (c *Client) jobPodByUID(ctx context.Context, namespace, jobName string, jobUID types.UID) (*corev1.Pod, error) {
+	return c.jobPod(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: namespace, UID: jobUID}})
 }
 
 func (c *Client) WaitForJobPod(ctx context.Context, namespace, jobName string, interval time.Duration) (*corev1.Pod, error) {
+	job, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get Job %s/%s before waiting for Pod: %w", namespace, jobName, err)
+	}
+	if job.UID == "" {
+		return nil, fmt.Errorf("Job %s/%s has no UID", namespace, jobName)
+	}
+	jobUID := job.UID
 	var selected *corev1.Pod
-	err := poll(ctx, interval, func() (bool, error) {
-		pod, err := c.JobPod(ctx, namespace, jobName)
+	err = poll(ctx, interval, func() (bool, error) {
+		pod, err := c.jobPodByUID(ctx, namespace, jobName, jobUID)
 		if err != nil {
 			return false, err
 		}
@@ -235,21 +280,25 @@ func (c *Client) OpenJobLogs(ctx context.Context, namespace, jobName string, fol
 	return stream, pod.Name, nil
 }
 
-func (c *Client) InspectJobFailure(ctx context.Context, namespace, jobName string) JobFailure {
+func (c *Client) InspectJobFailure(ctx context.Context, namespace, jobName string) (JobFailure, error) {
 	job, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
-	if err == nil {
-		for _, condition := range job.Status.Conditions {
-			if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
-				if condition.Reason != "" || condition.Message != "" {
-					return JobFailure{JobReason: condition.Reason, Message: condition.Message}
-				}
+	if err != nil {
+		return JobFailure{}, fmt.Errorf("get Job %s/%s before failure inspection: %w", namespace, jobName, err)
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
+			if condition.Reason != "" || condition.Message != "" {
+				return JobFailure{JobReason: condition.Reason, Message: condition.Message}, nil
 			}
 		}
 	}
 
-	pod, podErr := c.JobPod(ctx, namespace, jobName)
-	if podErr != nil || pod == nil {
-		return JobFailure{}
+	pod, err := c.jobPod(ctx, job)
+	if err != nil {
+		return JobFailure{}, err
+	}
+	if pod == nil {
+		return JobFailure{}, nil
 	}
 	failure := JobFailure{PodName: pod.Name, PodPhase: pod.Status.Phase}
 	if pod.Status.Phase == corev1.PodPending {
@@ -265,7 +314,7 @@ func (c *Client) InspectJobFailure(ctx context.Context, namespace, jobName strin
 				failure.PodConditionMessages = append(failure.PodConditionMessages, condition.Message)
 			}
 		}
-		return failure
+		return failure, nil
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.State.Terminated != nil {
@@ -273,10 +322,10 @@ func (c *Client) InspectJobFailure(ctx context.Context, namespace, jobName strin
 			failure.ContainerReason = status.State.Terminated.Reason
 			failure.ContainerMessage = status.State.Terminated.Message
 			failure.ContainerTerminated = true
-			return failure
+			return failure, nil
 		}
 	}
-	return failure
+	return failure, nil
 }
 
 func (c *Client) JobContainerExitCode(ctx context.Context, namespace, jobName, containerName string) (int32, bool, error) {
@@ -316,26 +365,27 @@ func (c *Client) DeleteJobAndPods(ctx context.Context, namespace, jobName string
 	if err := validateOwnership(job, ownership); err != nil {
 		return fmt.Errorf("refuse to delete Job %s/%s: %w", namespace, jobName, err)
 	}
+	pod, err := c.jobPod(ctx, job)
+	if err != nil {
+		return fmt.Errorf("preflight Pods before deleting Job %s/%s: %w", namespace, jobName, err)
+	}
 	background := metav1.DeletePropagationBackground
-	if err := jobs.Delete(ctx, jobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
+	jobUID := job.UID
+	if err := jobs.Delete(ctx, jobName, metav1.DeleteOptions{PropagationPolicy: &background, Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete Job %s/%s: %w", namespace, jobName, err)
 	}
-	selector := "job-name=" + jobName
-	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil {
-		return fmt.Errorf("list pods for Job %s/%s: %w", namespace, jobName, err)
-	}
-	for _, pod := range pods.Items {
-		if err := c.typed.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	if pod != nil {
+		podUID := pod.UID
+		if err := c.typed.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete pod %s/%s for Job %s: %w", namespace, pod.Name, jobName, err)
 		}
 	}
 	return poll(ctx, 2*time.Second, func() (bool, error) {
-		remaining, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+		remaining, err := c.jobPodByUID(ctx, namespace, jobName, jobUID)
 		if err != nil {
 			return false, err
 		}
-		return len(remaining.Items) == 0, nil
+		return remaining == nil, nil
 	})
 }
 
@@ -351,8 +401,12 @@ func (c *Client) DeleteJob(ctx context.Context, namespace, name string, ownershi
 	if err := validateOwnership(job, ownership); err != nil {
 		return fmt.Errorf("refuse to delete Job %s/%s: %w", namespace, name, err)
 	}
+	if _, err := c.jobPod(ctx, job); err != nil {
+		return fmt.Errorf("preflight Pods before deleting Job %s/%s: %w", namespace, name, err)
+	}
 	background := metav1.DeletePropagationBackground
-	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
+	jobUID := job.UID
+	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background, Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete Job %s/%s: %w", namespace, name, err)
 	}
 	return nil

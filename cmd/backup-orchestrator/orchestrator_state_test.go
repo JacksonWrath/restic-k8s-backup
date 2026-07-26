@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -440,6 +441,7 @@ func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeli
 	if err != nil {
 		t.Fatal(err)
 	}
+	job.UID = types.UID(job.Name + "-uid")
 	return job
 }
 

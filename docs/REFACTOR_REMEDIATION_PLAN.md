@@ -68,7 +68,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R2 | Restore the safety lock in restore-only mode | R0, R1 | Complete |
 | R3 | Validate immutable specifications during reconstruction | R0 | Complete |
 | R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Complete |
-| R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Pending |
+| R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Complete |
 | R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Pending |
 | R7 | Preserve capacity after non-terminal runner observation exits | R6 | Pending |
 | R8 | Make explicit NFS cleanup configuration-aware | R0 | Pending |
@@ -766,6 +766,23 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Job and Pod operations are bound to controller UIDs
+
+Task R5 resolves the exact Job object and UID before listing candidate Pods,
+then accepts only the single Pod whose controlling owner reference names that
+Job and carries the same UID. Missing or mismatched ownership, an ambiguous
+set of controlled Pods, and list failures now stop observation or deletion
+instead of falling back to labels or creation time. Job waits pin the original
+UID so a same-named replacement cannot be observed as the prior runner. Log,
+termination-result, and failure-detail paths share the same validated Pod
+selection. Both Job deletion entry points preflight the full candidate list
+before mutation; manual Job and Pod deletes carry UID preconditions, and
+ordinary background-propagation Job deletion uses the same ownership
+preflight. Focused tests cover label-only impostors, controller mismatches,
+multiple candidates, list failures with no mutation, consistent result
+inspection, and exact delete preconditions. `go test ./...` and `go vet ./...`
+passed.
 
 ### 2026-07-26: Matching durable results close pipelines into cleanup-only work
 

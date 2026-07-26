@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -28,7 +29,8 @@ func TestReconcileCompletedBackupPreservesEvidenceWhenFinalizationFails(t *testi
 	t.Parallel()
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	client := fake.NewSimpleClientset(pvc, terminatedRunnerPod(
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: pvc.Namespace, UID: types.UID("backup-uid")}}
+	client := fake.NewSimpleClientset(pvc, job, terminatedRunnerPod(
 		"backup-pod", pvc.Namespace, "backup", "restic", 0,
 		`{"version":1,"stage":"backup","outcome":"succeeded","snapshotId":"abc123"}`,
 	))
@@ -96,8 +98,12 @@ func TestRestoreFinalizationDoesNotStampBackupSuccess(t *testing.T) {
 }
 
 func terminatedRunnerPod(name, namespace, jobName, containerName string, exitCode int32, message string) *corev1.Pod {
+	controller := true
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: map[string]string{"job-name": jobName}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: namespace, UID: types.UID(name + "-uid"), Labels: map[string]string{"job-name": jobName},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: types.UID(jobName + "-uid"), Controller: &controller}},
+		},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
 			Name: containerName,
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
@@ -228,7 +234,7 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 	t.Parallel()
 
-	client := fake.NewSimpleClientset()
+	client := newUIDAssigningClient()
 	o := &Orchestrator{
 		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
@@ -271,7 +277,7 @@ func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 func TestExplicitRestoreTriggerBypassesBootstrapProbe(t *testing.T) {
 	t.Parallel()
 
-	client := fake.NewSimpleClientset()
+	client := newUIDAssigningClient()
 	o := &Orchestrator{
 		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
@@ -348,7 +354,7 @@ func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
 			identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: "probe-pipeline", Operation: pipeline.OperationBootstrapProbe}
 			metadata := kube.MetadataBuilder{}.Build(identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: pvc.Name})
 			job := &batchv1.Job{
-				ObjectMeta: metav1.ObjectMeta{Name: "probe-job", Namespace: pvc.Namespace, Labels: metadata.Labels, Annotations: metadata.Annotations},
+				ObjectMeta: metav1.ObjectMeta{Name: "probe-job", Namespace: pvc.Namespace, UID: types.UID("probe-job-uid"), Labels: metadata.Labels, Annotations: metadata.Annotations},
 			}
 			if test.jobSucceeded {
 				job.Status.Succeeded = 1
@@ -356,7 +362,7 @@ func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
 				job.Status.Failed = 1
 			}
 			pod := terminatedRunnerPod("probe-pod", pvc.Namespace, job.Name, "restic-probe", test.exitCode, test.message)
-			client := fake.NewSimpleClientset(pvc, job, pod)
+			client := newUIDAssigningClient(pvc, job, pod)
 			o := &Orchestrator{
 				kubeClient: kube.NewClient(client, nil),
 				config:     config.Config{RestoreOnly: true, ResticImage: "restic:test"},
@@ -640,14 +646,19 @@ func TestWaitForJobCompletionPodPendingTimeout(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      jobName,
 				Namespace: namespace,
+				UID:       types.UID(jobName + "-uid"),
 			},
 		},
 		&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              podName,
 				Namespace:         namespace,
+				UID:               types.UID(podName + "-uid"),
 				Labels:            map[string]string{"job-name": jobName},
 				CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Minute)),
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: types.UID(jobName + "-uid"), Controller: func() *bool { value := true; return &value }(),
+				}},
 			},
 			Status: corev1.PodStatus{
 				Phase: corev1.PodPending,
@@ -687,4 +698,20 @@ func TestWaitForJobCompletionPodPendingTimeout(t *testing.T) {
 	if !strings.Contains(failureDetail, "ImagePullBackOff") {
 		t.Errorf("expected describeJobFailure to contain containerReason 'ImagePullBackOff', got %q", failureDetail)
 	}
+}
+
+func newUIDAssigningClient(objects ...runtime.Object) *fake.Clientset {
+	client := fake.NewSimpleClientset(objects...)
+	client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(k8stesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		job, ok := create.GetObject().(*batchv1.Job)
+		if ok && job.UID == "" {
+			job.UID = types.UID(job.Name + "-uid")
+		}
+		return false, nil, nil
+	})
+	return client
 }

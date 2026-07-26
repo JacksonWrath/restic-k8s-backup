@@ -203,7 +203,11 @@ func (o *Orchestrator) waitForJobPod(ctx context.Context, namespace, jobName str
 }
 
 func (o *Orchestrator) describeJobFailure(ctx context.Context, namespace, jobName string) string {
-	return o.kubeClient.InspectJobFailure(ctx, namespace, jobName).String()
+	failure, err := o.kubeClient.InspectJobFailure(ctx, namespace, jobName)
+	if err != nil {
+		return fmt.Sprintf("unable to inspect Job failure: %v", err)
+	}
+	return failure.String()
 }
 
 func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotID, jobName string) error {

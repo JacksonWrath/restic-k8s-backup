@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
@@ -14,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -105,24 +105,177 @@ func TestCleanupNFSResourcesFailsClosedWhenPodListFails(t *testing.T) {
 	}
 }
 
-func TestJobPodSelectsNewestNonDeletingAttempt(t *testing.T) {
+func TestJobPodRejectsSameLabeledPodWithoutJobOwner(t *testing.T) {
 	t.Parallel()
 
-	now := time.Now()
-	deleting := metav1.NewTime(now.Add(time.Minute))
-	typed := fake.NewSimpleClientset(
-		jobPod("old", now.Add(-time.Minute), nil),
-		jobPod("new", now, nil),
-		jobPod("deleting", now.Add(time.Minute), &deleting),
-	)
+	job := managedJob("backup-job")
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "unrelated", Namespace: job.Namespace, UID: types.UID("unrelated-uid"), Labels: map[string]string{"job-name": job.Name},
+	}}
+	typed := fake.NewSimpleClientset(job, pod)
 	client := NewClient(typed, nil)
 
-	pod, err := client.JobPod(context.Background(), "apps", "backup-job")
-	if err != nil {
-		t.Fatalf("JobPod returned error: %v", err)
+	if selected, err := client.JobPod(context.Background(), job.Namespace, job.Name); err == nil || !strings.Contains(err.Error(), "no controlling owner") {
+		t.Fatalf("JobPod = %#v, %v; want owner-reference error", selected, err)
 	}
-	if pod == nil || pod.Name != "new" {
-		t.Fatalf("JobPod selected %#v, want new", pod)
+}
+
+func TestJobPodRejectsOwnerUIDMismatch(t *testing.T) {
+	t.Parallel()
+
+	job := managedJob("backup-job")
+	pod := ownedJobPod(job, "wrong-owner")
+	pod.OwnerReferences[0].UID = types.UID("another-job-uid")
+	typed := fake.NewSimpleClientset(job, pod)
+	client := NewClient(typed, nil)
+
+	if selected, err := client.JobPod(context.Background(), job.Namespace, job.Name); err == nil || !strings.Contains(err.Error(), "expected Job") {
+		t.Fatalf("JobPod = %#v, %v; want owner UID mismatch", selected, err)
+	}
+}
+
+func TestJobPodRejectsMultipleControlledPods(t *testing.T) {
+	t.Parallel()
+
+	job := managedJob("backup-job")
+	typed := fake.NewSimpleClientset(job, ownedJobPod(job, "first"), ownedJobPod(job, "second"))
+	client := NewClient(typed, nil)
+
+	if selected, err := client.JobPod(context.Background(), job.Namespace, job.Name); err == nil || !strings.Contains(err.Error(), "multiple controlled Pods") {
+		t.Fatalf("JobPod = %#v, %v; want ambiguity error", selected, err)
+	}
+}
+
+func TestJobObservationUsesValidatedControlledPod(t *testing.T) {
+	t.Parallel()
+
+	job := managedJob("backup-job")
+	pod := ownedJobPod(job, "backup-pod")
+	pod.Status.Phase = corev1.PodFailed
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "restic", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 17, Reason: "Error", Message: "structured-result",
+		}},
+	}}
+	client := NewClient(fake.NewSimpleClientset(job, pod), nil)
+
+	selected, err := client.JobPod(context.Background(), job.Namespace, job.Name)
+	if err != nil || selected == nil || selected.UID != pod.UID {
+		t.Fatalf("JobPod = %#v, %v; want Pod UID %q", selected, err, pod.UID)
+	}
+	termination, err := client.JobContainerTermination(context.Background(), job.Namespace, job.Name, "restic")
+	if err != nil || !termination.Found || termination.ExitCode != 17 || termination.Message != "structured-result" {
+		t.Fatalf("JobContainerTermination = %#v, %v", termination, err)
+	}
+	failure, err := client.InspectJobFailure(context.Background(), job.Namespace, job.Name)
+	if err != nil || failure.PodName != pod.Name || failure.ContainerName != "restic" {
+		t.Fatalf("InspectJobFailure = %#v, %v", failure, err)
+	}
+}
+
+func TestDeleteJobAndPodsFailsClosedBeforeMutation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		prepare func(*fake.Clientset, *batchv1.Job) error
+	}{
+		{
+			name: "pod list failure",
+			prepare: func(typed *fake.Clientset, _ *batchv1.Job) error {
+				typed.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
+				})
+				return nil
+			},
+		},
+		{
+			name: "owner mismatch",
+			prepare: func(typed *fake.Clientset, job *batchv1.Job) error {
+				pod := ownedJobPod(job, "mismatched")
+				pod.OwnerReferences[0].UID = types.UID("another-job-uid")
+				_, err := typed.CoreV1().Pods(job.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+				return err
+			},
+		},
+	}
+	deletions := []struct {
+		name string
+		run  func(*Client, *batchv1.Job) error
+	}{
+		{
+			name: "Job and Pod deletion",
+			run: func(client *Client, job *batchv1.Job) error {
+				return client.DeleteJobAndPods(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup))
+			},
+		},
+		{
+			name: "ordinary Job deletion",
+			run: func(client *Client, job *batchv1.Job) error {
+				return client.DeleteJob(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup))
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		for _, deletion := range deletions {
+			deletion := deletion
+			t.Run(test.name+"/"+deletion.name, func(t *testing.T) {
+				job := managedJob("backup-job")
+				typed := fake.NewSimpleClientset(job)
+				if err := test.prepare(typed, job); err != nil {
+					t.Fatal(err)
+				}
+				actionStart := len(typed.Actions())
+				client := NewClient(typed, nil)
+
+				err := deletion.run(client, job)
+				if err == nil {
+					t.Fatal("deletion returned nil error")
+				}
+				for _, action := range typed.Actions()[actionStart:] {
+					if action.GetVerb() == "delete" {
+						t.Fatalf("cleanup mutated resources after failed preflight: %#v", typed.Actions()[actionStart:])
+					}
+				}
+				if _, getErr := typed.BatchV1().Jobs(job.Namespace).Get(context.Background(), job.Name, metav1.GetOptions{}); getErr != nil {
+					t.Fatalf("Job was deleted after failed preflight: %v", getErr)
+				}
+			})
+		}
+	}
+}
+
+func TestDeleteJobAndPodsUsesExactUIDPreconditions(t *testing.T) {
+	t.Parallel()
+
+	job := managedJob("backup-job")
+	pod := ownedJobPod(job, "backup-pod")
+	typed := fake.NewSimpleClientset(job, pod)
+	client := NewClient(typed, nil)
+
+	if err := client.DeleteJobAndPods(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup)); err != nil {
+		t.Fatalf("DeleteJobAndPods returned error: %v", err)
+	}
+	wantUIDs := map[string]types.UID{"jobs": job.UID, "pods": pod.UID}
+	for _, action := range typed.Actions() {
+		if action.GetVerb() != "delete" {
+			continue
+		}
+		deleteAction, ok := action.(k8stesting.DeleteAction)
+		if !ok {
+			t.Fatalf("delete action has unexpected type %T", action)
+		}
+		resource := action.GetResource().Resource
+		options := deleteAction.GetDeleteOptions()
+		if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != wantUIDs[resource] {
+			t.Fatalf("delete %s preconditions = %#v, want UID %q", resource, options.Preconditions, wantUIDs[resource])
+		}
+		delete(wantUIDs, resource)
+	}
+	if len(wantUIDs) != 0 {
+		t.Fatalf("missing UID-bound deletes for %v", wantUIDs)
 	}
 }
 
@@ -136,9 +289,16 @@ func managedPipelineLabels(source, pipelineID string, operation pipeline.Operati
 	}
 }
 
-func jobPod(name string, created time.Time, deletionTimestamp *metav1.Time) *corev1.Pod {
+func managedJob(name string) *batchv1.Job {
+	return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "apps", UID: types.UID(name + "-uid"),
+		Labels: managedPipelineLabels("data", "pipeline-1", pipeline.OperationBackup, pipeline.StageBackup),
+	}}
+}
+
+func ownedJobPod(job *batchv1.Job, name string) *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: name, Namespace: "apps", Labels: map[string]string{"job-name": "backup-job"},
-		CreationTimestamp: metav1.NewTime(created), DeletionTimestamp: deletionTimestamp,
+		Name: name, Namespace: job.Namespace, UID: types.UID(name + "-uid"), Labels: map[string]string{"job-name": job.Name},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
 	}}
 }
