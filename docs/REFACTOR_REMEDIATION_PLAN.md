@@ -67,7 +67,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R1 | Correct restore layout and preserve the recorded Restic identity | R0 | Complete |
 | R2 | Restore the safety lock in restore-only mode | R0, R1 | Complete |
 | R3 | Validate immutable specifications during reconstruction | R0 | Complete |
-| R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Pending |
+| R4 | Reconstruct durably finalized pipelines as cleanup-only work | R3 | Complete |
 | R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Pending |
 | R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Pending |
 | R7 | Preserve capacity after non-terminal runner observation exits | R6 | Pending |
@@ -766,6 +766,25 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Matching durable results close pipelines into cleanup-only work
+
+Task R4 derives a typed finalization record from the source PVC's attempt and
+operation-specific result annotations, then validates it against the remaining
+identity-bound resource group. A matching finalized pipeline reconstructs as a
+closed `cleanup-only` phase that can only resume idempotent deletion; it cannot
+create another Restic runner. Terminating resources remain part of matching
+cleanup-only work instead of being mistaken for an empty pipeline. Successful
+records require their exact durable Restic snapshot identity, contradictory
+matching records become
+`NeedsAttention`, and a complete record for an older pipeline remains history
+rather than authorizing cleanup of newer work. `VerificationFailed` requires
+the complete failed verification evidence group and preserves it until
+explicit managed cleanup. Focused tests injected a failure at every successive
+normal cleanup deletion and proved each restart remained cleanup-only. Go
+tests, `go vet ./...`, and the full minikube suite passed; the minikube restart
+scenario reconstructed a remaining finalized VolumeSnapshot as cleanup-only,
+deleted it, and created no derived PVC or Restic Job.
 
 ### 2026-07-26: Restart adoption validates immutable workflow contracts
 

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
@@ -22,17 +24,98 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 	}
 	resources := make([]pipeline.ObservedResource, 0, len(descriptions))
 	for _, description := range descriptions {
-		if description.Deleting {
-			continue
-		}
 		resources = append(resources, observedResource(description, pvc.Namespace))
 	}
 
-	state := pipeline.Reconstruct(pvc.Name, skip, resources)
-	if hasRestoreTrigger && state.Identity().Operation == pipeline.OperationBackup {
+	state := pipeline.ReconstructWithFinalization(pvc.Name, skip, resources, durableFinalizationRecord(pvc))
+	if hasRestoreTrigger && state.Identity().Operation == pipeline.OperationBackup && state.Phase() != pipeline.PhaseCleanupOnly {
 		return pipeline.NeedsAttention(pvc.Name, fmt.Sprintf("restore requested while backup pipeline %s is in phase %s", state.Identity().PipelineID, state.Phase())), nil
 	}
 	return state, nil
+}
+
+func durableFinalizationRecord(pvc *corev1.PersistentVolumeClaim) *pipeline.FinalizationRecord {
+	if pvc == nil || pvc.Annotations == nil {
+		return nil
+	}
+	annotations := pvc.Annotations
+	keys := []string{
+		lastAttemptAtAnnotation,
+		lastAttemptStatusAnnotation,
+		lastAttemptOperationAnnotation,
+		lastAttemptPipelineAnnotation,
+	}
+	hasAttemptRecord := false
+	for _, key := range keys {
+		if strings.TrimSpace(annotations[key]) != "" {
+			hasAttemptRecord = true
+			break
+		}
+	}
+	if !hasAttemptRecord {
+		return nil
+	}
+
+	record := &pipeline.FinalizationRecord{
+		PipelineID: strings.TrimSpace(annotations[lastAttemptPipelineAnnotation]),
+		Operation:  pipeline.Operation(strings.TrimSpace(annotations[lastAttemptOperationAnnotation])),
+		Status:     pipeline.FinalizationStatus(strings.TrimSpace(annotations[lastAttemptStatusAnnotation])),
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{name: lastAttemptPipelineAnnotation, value: record.PipelineID},
+		{name: lastAttemptOperationAnnotation, value: string(record.Operation)},
+		{name: lastAttemptStatusAnnotation, value: string(record.Status)},
+		{name: lastAttemptAtAnnotation, value: strings.TrimSpace(annotations[lastAttemptAtAnnotation])},
+	} {
+		if field.value == "" {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("missing %s", field.name))
+		}
+	}
+	if raw := strings.TrimSpace(annotations[lastAttemptAtAnnotation]); raw != "" {
+		if _, err := time.Parse(time.RFC3339, raw); err != nil {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is not RFC3339: %v", lastAttemptAtAnnotation, err))
+		}
+	}
+
+	switch {
+	case record.Operation == pipeline.OperationBackup:
+		if record.Status == pipeline.FinalizationSucceeded {
+			record.ResticSnapshotID = strings.TrimSpace(annotations[lastBackupSnapshotAnnotation])
+			if annotations[lastBackupStatusAnnotation] != attemptSucceeded {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastBackupStatusAnnotation, annotations[lastBackupStatusAnnotation], attemptSucceeded))
+			}
+			if strings.TrimSpace(annotations[lastBackupAtAnnotation]) == "" {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("missing %s", lastBackupAtAnnotation))
+			} else if annotations[lastBackupAtAnnotation] != annotations[lastAttemptAtAnnotation] {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s does not match %s", lastBackupAtAnnotation, lastAttemptAtAnnotation))
+			}
+			if strings.TrimSpace(annotations[lastBackupRunAnnotation]) == "" {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("missing %s", lastBackupRunAnnotation))
+			}
+		}
+	case pipeline.IsRestoreOperation(record.Operation):
+		if annotations[lastRestoreStatusAnnotation] != string(record.Status) {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastRestoreStatusAnnotation, annotations[lastRestoreStatusAnnotation], record.Status))
+		}
+		if pipeline.Operation(annotations[lastRestoreOperationAnnotation]) != record.Operation {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastRestoreOperationAnnotation, annotations[lastRestoreOperationAnnotation], record.Operation))
+		}
+		if strings.TrimSpace(annotations[lastRestoreTimestampAnnotation]) == "" {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("missing %s", lastRestoreTimestampAnnotation))
+		} else if annotations[lastRestoreTimestampAnnotation] != annotations[lastAttemptAtAnnotation] {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s does not match %s", lastRestoreTimestampAnnotation, lastAttemptAtAnnotation))
+		}
+		if record.Status == pipeline.FinalizationSucceeded {
+			record.ResticSnapshotID = strings.TrimSpace(annotations[lastRestoreSnapshotAnnotation])
+		}
+	}
+	if record.Status == pipeline.FinalizationSucceeded && record.ResticSnapshotID == "" && (record.Operation == pipeline.OperationBackup || pipeline.IsRestoreOperation(record.Operation)) {
+		record.ValidationIssues = append(record.ValidationIssues, "successful attempt is missing its exact Restic snapshot ID")
+	}
+	return record
 }
 
 func observedResource(description kube.PipelineResourceDescription, namespace string) pipeline.ObservedResource {
@@ -48,6 +131,7 @@ func observedResource(description kube.PipelineResourceDescription, namespace st
 		ClonePVCName:     metadata.ClonePVCName,
 		RestorePVCName:   metadata.RestorePVCName,
 		ResticSnapshotID: metadata.ResticSnapshotID,
+		Deleting:         description.Deleting,
 		ValidationIssues: append([]string(nil), description.ValidationIssues...),
 	}
 

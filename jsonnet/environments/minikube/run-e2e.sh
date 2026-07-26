@@ -453,6 +453,70 @@ EOF
   log "Immutable reconstruction validation passed"
 }
 
+run_finalized_cleanup_reconstruction() {
+  local finalized_pipeline
+  finalized_pipeline="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-attempt-pipeline-id}')"
+  local partial_snapshot="r4-finalized-snapshot"
+  local cleanup_job="${job_prefix}-r4-cleanup-$(date '+%Y%m%d%H%M%S')"
+
+  if [[ -z "${finalized_pipeline}" ]]; then
+    printf 'Successful backup did not record a durable pipeline identity.\n' >&2
+    exit 1
+  fi
+
+  log "Running durable-finalization partial-cleanup reconstruction"
+  kubectl delete volumesnapshot -n "${namespace}" "${partial_snapshot}" --ignore-not-found
+  kubectl apply -f - <<EOF
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: ${partial_snapshot}
+  namespace: ${namespace}
+  labels:
+    backup.restic.io/managed-by: restic-backup-orchestrator
+    backup.restic.io/source-pvc: mock-app-pvc
+    backup.restic.io/pipeline-id: ${finalized_pipeline}
+    backup.restic.io/operation: backup
+    backup.restic.io/stage: snapshot
+    backup.restic.io/snapshot-name: ${partial_snapshot}
+  annotations:
+    backup.restic.io/source-pvc-full: mock-app-pvc
+    backup.restic.io/snapshot-name-full: ${partial_snapshot}
+spec:
+  volumeSnapshotClassName: csi-hostpath-snapclass
+  source:
+    persistentVolumeClaimName: mock-app-pvc
+EOF
+  wait_for_jsonpath "volumesnapshot/${partial_snapshot} -n ${namespace}" '{.status.readyToUse}' 'true'
+
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${cleanup_job}"
+  wait_for_job_condition "${cleanup_job}" "complete"
+  local cleanup_logs
+  cleanup_logs="$(kubectl logs -n "${namespace}" "job/${cleanup_job}" -c backup-orchestrator)"
+  printf '%s\n' "${cleanup_logs}"
+  if ! grep -q 'phase=cleanup-only' <<<"${cleanup_logs}"; then
+    printf 'Durably finalized partial pipeline was not reconstructed as cleanup-only.\n' >&2
+    exit 1
+  fi
+  if ! grep -q 'resuming cleanup for durably finalized pipeline' <<<"${cleanup_logs}"; then
+    printf 'Durably finalized partial pipeline did not enter resumed cleanup.\n' >&2
+    exit 1
+  fi
+  if kubectl get volumesnapshot -n "${namespace}" "${partial_snapshot}" >/dev/null 2>&1; then
+    printf 'Durably finalized partial pipeline left its VolumeSnapshot behind.\n' >&2
+    exit 1
+  fi
+  if kubectl get pvc -n "${namespace}" -l "backup.restic.io/pipeline-id=${finalized_pipeline}" -o name | grep -q .; then
+    printf 'Cleanup-only reconstruction unexpectedly created a derived PVC.\n' >&2
+    exit 1
+  fi
+  if kubectl get jobs -n "${namespace}" -l "backup.restic.io/pipeline-id=${finalized_pipeline}" -o name | grep -q .; then
+    printf 'Cleanup-only reconstruction unexpectedly created a Restic runner.\n' >&2
+    exit 1
+  fi
+  log "Durable-finalization partial-cleanup reconstruction passed"
+}
+
 run_orchestrator_failure_validation() {
   local failure_job_name="${job_prefix}-verify-fail-$(date '+%Y%m%d%H%M%S')"
 
@@ -859,6 +923,7 @@ if [[ -z "${validation_timestamp}" ]]; then
   exit 1
 fi
 
+run_finalized_cleanup_reconstruction
 run_reconstruction_spec_validation
 
 if [[ "${run_restore_test}" == "1" ]]; then

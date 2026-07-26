@@ -193,6 +193,174 @@ func TestReconstructAppliesLegacyMigrationBoundary(t *testing.T) {
 	}
 }
 
+func TestReconstructFinalizedBackupIsCleanupOnlyAcrossPartialCleanup(t *testing.T) {
+	t.Parallel()
+
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	clone := observed(ResourcePVC, StageClone, "clone")
+	clone.SnapshotName = snapshot.Name
+	clone.ClonePVCName = clone.Name
+	backup := completed(observed(ResourceJob, StageBackup, "backup"), true)
+	backup.SnapshotName = snapshot.Name
+	backup.ClonePVCName = clone.Name
+	verificationPVC := observed(ResourcePVC, StageVerificationVolume, "verification-pvc")
+	verificationPVC.SnapshotName = snapshot.Name
+	verificationPVC.ClonePVCName = clone.Name
+	verificationPVC.RestorePVCName = verificationPVC.Name
+	verificationPVC.ResticSnapshotID = "restic-snapshot-id"
+	verificationJob := completed(observed(ResourceJob, StageVerification, "verification"), true)
+	verificationJob.SnapshotName = snapshot.Name
+	verificationJob.ClonePVCName = clone.Name
+	verificationJob.RestorePVCName = verificationPVC.Name
+	verificationJob.ResticSnapshotID = verificationPVC.ResticSnapshotID
+
+	full := []ObservedResource{snapshot, clone, backup, verificationPVC, verificationJob}
+	finalization := &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBackup,
+		Status: FinalizationSucceeded, ResticSnapshotID: verificationPVC.ResticSnapshotID,
+	}
+	for _, remaining := range [][]ObservedResource{
+		full,
+		{snapshot, clone, backup, verificationPVC},
+		{snapshot, clone, verificationPVC},
+		{snapshot, clone},
+		{snapshot},
+		{clone},
+		{verificationJob},
+	} {
+		state := ReconstructWithFinalization("data", false, remaining, finalization)
+		if state.Phase() != PhaseCleanupOnly || state.FinalizationStatus() != FinalizationSucceeded {
+			t.Fatalf("remaining stages %v reconstructed as phase %q status %q, want cleanup-only success; reasons: %v", stages(remaining), state.Phase(), state.FinalizationStatus(), state.Reasons())
+		}
+		if _, err := state.WithBackupJob("new-runner"); err == nil {
+			t.Fatalf("cleanup-only state for remaining stages %v allowed a runner transition", stages(remaining))
+		}
+	}
+
+	state := ReconstructWithFinalization("data", false, nil, finalization)
+	if state.Phase() != PhaseReady {
+		t.Fatalf("fully cleaned finalized pipeline phase = %q, want ready", state.Phase())
+	}
+}
+
+func TestReconstructFinalizedVerificationFailurePreservesCompleteEvidence(t *testing.T) {
+	t.Parallel()
+
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	clone := observed(ResourcePVC, StageClone, "clone")
+	clone.SnapshotName, clone.ClonePVCName = snapshot.Name, clone.Name
+	backup := completed(observed(ResourceJob, StageBackup, "backup"), true)
+	backup.SnapshotName, backup.ClonePVCName = snapshot.Name, clone.Name
+	verificationPVC := observed(ResourcePVC, StageVerificationVolume, "verification-pvc")
+	verificationPVC.SnapshotName, verificationPVC.ClonePVCName = snapshot.Name, clone.Name
+	verificationPVC.RestorePVCName, verificationPVC.ResticSnapshotID = verificationPVC.Name, "restic-snapshot-id"
+	verificationJob := completed(observed(ResourceJob, StageVerification, "verification"), false)
+	verificationJob.SnapshotName, verificationJob.ClonePVCName = snapshot.Name, clone.Name
+	verificationJob.RestorePVCName, verificationJob.ResticSnapshotID = verificationPVC.Name, verificationPVC.ResticSnapshotID
+	finalization := &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBackup, Status: FinalizationVerificationFailed,
+	}
+
+	state := ReconstructWithFinalization("data", false, []ObservedResource{snapshot, clone, backup, verificationPVC, verificationJob}, finalization)
+	if state.Phase() != PhaseCleanupOnly || !state.PreserveEvidence() {
+		t.Fatalf("failed verification = phase %q preserve=%t, want cleanup-only preserved evidence; reasons: %v", state.Phase(), state.PreserveEvidence(), state.Reasons())
+	}
+
+	state = ReconstructWithFinalization("data", false, []ObservedResource{snapshot, clone, backup, verificationPVC}, finalization)
+	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "complete failed verification evidence") {
+		t.Fatalf("partial failed-verification evidence = phase %q reasons %v, want needs attention", state.Phase(), state.Reasons())
+	}
+}
+
+func TestReconstructFinalizationMustMatchCurrentPipelineAndResult(t *testing.T) {
+	t.Parallel()
+
+	job := completed(observed(ResourceJob, StageRestore, "restore"), true)
+	job.Operation = OperationRestore
+	job.SnapshotName = "latest"
+
+	historical := &FinalizationRecord{
+		PipelineID: "older-pipeline", Operation: OperationRestore,
+		Status: FinalizationSucceeded, ResticSnapshotID: "resolved-id",
+	}
+	state := ReconstructWithFinalization("data", false, []ObservedResource{job}, historical)
+	if state.Phase() != PhaseRestoreJobCompleted {
+		t.Fatalf("historical record authorized cleanup or blocked adoption: phase %q reasons %v", state.Phase(), state.Reasons())
+	}
+
+	verificationPVC := observed(ResourcePVC, StageVerificationVolume, "verification-pvc")
+	verificationPVC.SnapshotName = "snapshot"
+	verificationPVC.ClonePVCName = "clone"
+	verificationPVC.RestorePVCName = verificationPVC.Name
+	verificationPVC.ResticSnapshotID = "actual-id"
+	finalization := &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBackup,
+		Status: FinalizationSucceeded, ResticSnapshotID: "different-id",
+	}
+	state = ReconstructWithFinalization("data", false, []ObservedResource{verificationPVC}, finalization)
+	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "different-id") {
+		t.Fatalf("mismatched durable result = phase %q reasons %v, want needs attention", state.Phase(), state.Reasons())
+	}
+}
+
+func TestReconstructRejectsIncompleteMatchingFinalization(t *testing.T) {
+	t.Parallel()
+
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	state := ReconstructWithFinalization("data", false, []ObservedResource{snapshot}, &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBackup,
+		ValidationIssues: []string{"missing backup.restic.io/last-attempt-status"},
+	})
+	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "incomplete or contradictory") {
+		t.Fatalf("incomplete durable record = phase %q reasons %v, want needs attention", state.Phase(), state.Reasons())
+	}
+}
+
+func TestReconstructTerminatingResourceRequiresMatchingFinalization(t *testing.T) {
+	t.Parallel()
+
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	snapshot.Deleting = true
+	state := ReconstructWithFinalization("data", false, []ObservedResource{snapshot}, nil)
+	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "terminating") {
+		t.Fatalf("unfinalized terminating resource = phase %q reasons %v, want needs attention", state.Phase(), state.Reasons())
+	}
+
+	state = ReconstructWithFinalization("data", false, []ObservedResource{snapshot}, &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBackup,
+		Status: FinalizationSucceeded, ResticSnapshotID: "restic-snapshot-id",
+	})
+	if state.Phase() != PhaseCleanupOnly || state.SnapshotName() != snapshot.Name {
+		t.Fatalf("finalized terminating resource = phase %q snapshot %q, want cleanup-only; reasons: %v", state.Phase(), state.SnapshotName(), state.Reasons())
+	}
+}
+
+func TestReconstructFinalizedRestoreAndProbeAreCleanupOnly(t *testing.T) {
+	t.Parallel()
+
+	restore := completed(observed(ResourceJob, StageRestore, "restore"), true)
+	restore.Operation = OperationBootstrapRestore
+	restore.SnapshotName = "latest"
+	state := ReconstructWithFinalization("data", false, []ObservedResource{restore}, &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBootstrapRestore,
+		Status: FinalizationSucceeded, ResticSnapshotID: "resolved-id",
+	})
+	if state.Phase() != PhaseCleanupOnly || state.RestoreJobName() != restore.Name {
+		t.Fatalf("finalized restore = phase %q job %q, want cleanup-only %q; reasons: %v", state.Phase(), state.RestoreJobName(), restore.Name, state.Reasons())
+	}
+
+	probe := completed(observed(ResourceJob, StageBootstrapProbe, "probe"), true)
+	probe.Operation = OperationBootstrapProbe
+	probe.RestorePVCName = "data"
+	state = ReconstructWithFinalization("data", false, []ObservedResource{probe}, &FinalizationRecord{
+		PipelineID: "pipeline-1", Operation: OperationBootstrapProbe,
+		Status: FinalizationRepositoryMissing,
+	})
+	if state.Phase() != PhaseCleanupOnly || state.BootstrapProbeJobName() != probe.Name || state.Outcome() != OutcomeNoOp {
+		t.Fatalf("finalized probe = phase %q job %q outcome %q, want cleanup-only no-op; reasons: %v", state.Phase(), state.BootstrapProbeJobName(), state.Outcome(), state.Reasons())
+	}
+}
+
 func TestStateRejectsInvalidTransition(t *testing.T) {
 	t.Parallel()
 
@@ -220,4 +388,12 @@ func completed(resource ObservedResource, succeeded bool) ObservedResource {
 	resource.JobComplete = true
 	resource.JobSucceeded = succeeded
 	return resource
+}
+
+func stages(resources []ObservedResource) []Stage {
+	result := make([]Stage, 0, len(resources))
+	for _, resource := range resources {
+		result = append(result, resource.Stage)
+	}
+	return result
 }

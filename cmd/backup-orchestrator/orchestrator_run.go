@@ -159,6 +159,9 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	if state.Phase() == pipeline.PhaseNeedsAttention {
 		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
 	}
+	if state.Phase() == pipeline.PhaseCleanupOnly {
+		return o.reconcileFinalizedCleanup(ctx, pvc, state)
+	}
 	if pipeline.IsRestoreOperation(state.Identity().Operation) {
 		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
 			operation: state.Identity().Operation,
@@ -181,6 +184,49 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 		return o.reconcileBootstrapProbe(ctx, pvc, state)
 	}
 	return o.reconcileBackup(ctx, pvc, state)
+}
+
+func (o *Orchestrator) reconcileFinalizedCleanup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
+	status := state.FinalizationStatus()
+	if state.PreserveEvidence() {
+		o.logger.Warn(
+			"preserving durably recorded failed verification evidence until explicit managed cleanup",
+			"namespace", pvc.Namespace,
+			"pvc", pvc.Name,
+			"pipelineID", state.Identity().PipelineID,
+		)
+		return fmt.Errorf("pipeline %s for PVC %s has a durably recorded verification failure; evidence is preserved for explicit managed cleanup", state.Identity().PipelineID, pvc.Name)
+	}
+
+	o.logger.Info(
+		"resuming cleanup for durably finalized pipeline",
+		"namespace", pvc.Namespace,
+		"pvc", pvc.Name,
+		"pipelineID", state.Identity().PipelineID,
+		"operation", state.Identity().Operation,
+		"status", status,
+	)
+	var err error
+	switch {
+	case state.Identity().Operation == pipeline.OperationBackup:
+		err = o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{})
+	case pipeline.IsRestoreOperation(state.Identity().Operation):
+		err = o.deleteRestoreJobBounded(ctx, pvc.Namespace, state)
+	case state.Identity().Operation == pipeline.OperationBootstrapProbe:
+		err = o.deleteBootstrapProbeJobBounded(ctx, pvc.Namespace, state)
+	default:
+		return fmt.Errorf("cleanup-only pipeline %s has unsupported operation %q", state.Identity().PipelineID, state.Identity().Operation)
+	}
+	if err != nil {
+		return fmt.Errorf("resume cleanup for finalized pipeline %s: %w", state.Identity().PipelineID, err)
+	}
+
+	switch status {
+	case pipeline.FinalizationFailed, pipeline.FinalizationSafetyLockRejected:
+		return fmt.Errorf("pipeline %s for PVC %s was durably finalized with status %s; remaining evidence was cleaned", state.Identity().PipelineID, pvc.Name, status)
+	default:
+		return nil
+	}
 }
 
 func (o *Orchestrator) reconcileBootstrapProbe(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {

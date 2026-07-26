@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestDetectPipelineStateValidatesSnapshotCloneAndBackupJobSpecs(t *testing.T) {
@@ -178,6 +180,138 @@ func TestDetectPipelineStateValidatesRestoreTargetAndSelector(t *testing.T) {
 			assertDetectedState(t, state, test.wantPhase, test.wantReason)
 		})
 	}
+}
+
+func TestDurablyFinalizedBackupResumesCleanupAfterEachDeletionFailure(t *testing.T) {
+	targets := []struct {
+		name     string
+		resource string
+	}{
+		{name: "job-verify", resource: "jobs"},
+		{name: "job-backup", resource: "jobs"},
+		{name: "verify-pvc", resource: "persistentvolumeclaims"},
+		{name: "clone", resource: "persistentvolumeclaims"},
+		{name: "snapshot", resource: "volumesnapshots"},
+	}
+
+	for _, target := range targets {
+		target := target
+		t.Run("failure deleting "+target.name, func(t *testing.T) {
+			fixture := newVerificationDiscoveryFixture(t)
+			fixture.verificationJob.Status.Succeeded = 1
+			fixture.source.Annotations = successfulBackupFinalization(fixture.identity.PipelineID, "restic-snapshot-id")
+
+			typed := fake.NewSimpleClientset(
+				fixture.source, fixture.clone, fixture.backupJob,
+				fixture.verificationPVC, fixture.verificationJob, fixture.secret,
+			)
+			dynamic := newSnapshotDynamicClient(fixture.snapshot)
+			failed := false
+			reactor := func(action k8stesting.Action) (bool, runtime.Object, error) {
+				deleteAction, ok := action.(k8stesting.DeleteAction)
+				if !ok || deleteAction.GetName() != target.name || failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, fmt.Errorf("injected deletion failure for %s", target.name)
+			}
+			if target.resource == "volumesnapshots" {
+				dynamic.PrependReactor("delete", target.resource, reactor)
+			} else {
+				typed.PrependReactor("delete", target.resource, reactor)
+			}
+
+			orchestrator := &Orchestrator{
+				kubeClient: kube.NewClient(typed, dynamic), config: config.Config{},
+				logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			state, err := orchestrator.detectPipelineState(context.Background(), fixture.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Phase() != pipeline.PhaseCleanupOnly {
+				t.Fatalf("initial phase = %q, want cleanup-only; reasons: %v", state.Phase(), state.Reasons())
+			}
+			if err := orchestrator.reconcilePVC(context.Background(), fixture.source, state); err == nil || !strings.Contains(err.Error(), "injected deletion failure") {
+				t.Fatalf("first cleanup error = %v, want injected deletion failure", err)
+			}
+
+			state, err = orchestrator.detectPipelineState(context.Background(), fixture.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Phase() != pipeline.PhaseCleanupOnly {
+				t.Fatalf("restart after partial cleanup phase = %q, want cleanup-only; reasons: %v", state.Phase(), state.Reasons())
+			}
+			typedActionStart, dynamicActionStart := len(typed.Actions()), len(dynamic.Actions())
+			if err := orchestrator.reconcilePVC(context.Background(), fixture.source, state); err != nil {
+				t.Fatalf("resumed cleanup returned error: %v", err)
+			}
+			assertNoCreates(t, typed.Actions()[typedActionStart:])
+			assertNoCreates(t, dynamic.Actions()[dynamicActionStart:])
+
+			state, err = orchestrator.detectPipelineState(context.Background(), fixture.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.Phase() != pipeline.PhaseReady {
+				t.Fatalf("fully cleaned pipeline phase = %q, want ready; reasons: %v", state.Phase(), state.Reasons())
+			}
+		})
+	}
+}
+
+func TestDurableFinalizationRecordRejectsPartialAnnotations(t *testing.T) {
+	t.Parallel()
+
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+		lastAttemptPipelineAnnotation:  "pipeline-1",
+		lastAttemptOperationAnnotation: string(pipeline.OperationBackup),
+	}}}
+	record := durableFinalizationRecord(pvc)
+	if record == nil {
+		t.Fatal("partial attempt annotations did not produce a typed record")
+	}
+	issues := strings.Join(record.ValidationIssues, " ")
+	if !strings.Contains(issues, lastAttemptStatusAnnotation) || !strings.Contains(issues, lastAttemptAtAnnotation) {
+		t.Fatalf("partial record issues = %q, want missing status and timestamp", issues)
+	}
+}
+
+func TestDurablyFinalizedVerificationFailurePreservesEvidence(t *testing.T) {
+	t.Parallel()
+
+	fixture := newVerificationDiscoveryFixture(t)
+	fixture.verificationJob.Status.Failed = 1
+	fixture.source.Annotations = map[string]string{
+		lastAttemptAtAnnotation:        "2026-07-26T12:00:00Z",
+		lastAttemptStatusAnnotation:    attemptVerificationFailed,
+		lastAttemptOperationAnnotation: string(pipeline.OperationBackup),
+		lastAttemptPipelineAnnotation:  fixture.identity.PipelineID,
+	}
+	typed := fake.NewSimpleClientset(
+		fixture.source, fixture.clone, fixture.backupJob,
+		fixture.verificationPVC, fixture.verificationJob, fixture.secret,
+	)
+	dynamic := newSnapshotDynamicClient(fixture.snapshot)
+	orchestrator := &Orchestrator{
+		kubeClient: kube.NewClient(typed, dynamic), config: config.Config{},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	state, err := orchestrator.detectPipelineState(context.Background(), fixture.source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Phase() != pipeline.PhaseCleanupOnly || !state.PreserveEvidence() {
+		t.Fatalf("phase = %q preserve=%t, want preserved cleanup-only evidence; reasons: %v", state.Phase(), state.PreserveEvidence(), state.Reasons())
+	}
+	typedActionStart, dynamicActionStart := len(typed.Actions()), len(dynamic.Actions())
+	if err := orchestrator.reconcilePVC(context.Background(), fixture.source, state); err == nil || !strings.Contains(err.Error(), "evidence is preserved") {
+		t.Fatalf("reconcile failed verification error = %v, want preservation error", err)
+	}
+	assertNoMutations(t, typed.Actions()[typedActionStart:])
+	assertNoMutations(t, dynamic.Actions()[dynamicActionStart:])
 }
 
 type backupDiscoveryFixture struct {
@@ -340,6 +474,48 @@ func detectFixtureState(t *testing.T, source *corev1.PersistentVolumeClaim, type
 		}
 	}
 	return state
+}
+
+func newSnapshotDynamicClient(snapshots ...*unstructured.Unstructured) *dynamicfake.FakeDynamicClient {
+	dynamicObjects := make([]runtime.Object, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		dynamicObjects = append(dynamicObjects, snapshot)
+	}
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}: "VolumeSnapshotList",
+	}, dynamicObjects...)
+}
+
+func successfulBackupFinalization(pipelineID, snapshotID string) map[string]string {
+	return map[string]string{
+		lastAttemptAtAnnotation:        "2026-07-26T12:00:00Z",
+		lastAttemptStatusAnnotation:    attemptSucceeded,
+		lastAttemptOperationAnnotation: string(pipeline.OperationBackup),
+		lastAttemptPipelineAnnotation:  pipelineID,
+		lastBackupRunAnnotation:        "orchestrator-run",
+		lastBackupAtAnnotation:         "2026-07-26T12:00:00Z",
+		lastBackupStatusAnnotation:     attemptSucceeded,
+		lastBackupSnapshotAnnotation:   snapshotID,
+	}
+}
+
+func assertNoCreates(t *testing.T, actions []k8stesting.Action) {
+	t.Helper()
+	for _, action := range actions {
+		if action.GetVerb() == "create" {
+			t.Fatalf("cleanup-only reconciliation created %s", action.GetResource().Resource)
+		}
+	}
+}
+
+func assertNoMutations(t *testing.T, actions []k8stesting.Action) {
+	t.Helper()
+	for _, action := range actions {
+		switch action.GetVerb() {
+		case "create", "update", "patch", "delete":
+			t.Fatalf("preserved evidence reconciliation mutated %s with %s", action.GetResource().Resource, action.GetVerb())
+		}
+	}
 }
 
 func assertDetectedState(t *testing.T, state pipeline.State, wantPhase pipeline.Phase, wantReason string) {

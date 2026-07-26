@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	attemptSucceeded          = "Succeeded"
-	attemptFailed             = "Failed"
-	attemptVerificationFailed = "VerificationFailed"
-	attemptBootstrapRequired  = "BootstrapRequired"
-	attemptSafetyLockRejected = "SafetyLockRejected"
-	attemptRepositoryMissing  = "RepositoryMissing"
+	attemptSucceeded          = string(pipeline.FinalizationSucceeded)
+	attemptFailed             = string(pipeline.FinalizationFailed)
+	attemptVerificationFailed = string(pipeline.FinalizationVerificationFailed)
+	attemptBootstrapRequired  = string(pipeline.FinalizationBootstrapRequired)
+	attemptSafetyLockRejected = string(pipeline.FinalizationSafetyLockRejected)
+	attemptRepositoryMissing  = string(pipeline.FinalizationRepositoryMissing)
 )
 
 func (o *Orchestrator) persistBackupAttempt(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State, result restic.RunnerResult, status string, verified bool) error {
