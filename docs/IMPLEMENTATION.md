@@ -20,6 +20,7 @@ The project layout separates the Go implementation from the deployment configura
   - Helper functions ([orchestrator_helpers.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_helpers.go))
   - Types and labels configuration ([orchestrator_types.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_types.go))
 * **[internal/config](file:///Users/daleajackson/Developer/restic-k8s-backup/internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
+* **[internal/pipeline](file:///Users/daleajackson/Developer/restic-k8s-backup/internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, validated resource-group reconstruction, and legal in-process transitions. State values are opaque so orchestration code cannot assemble incompatible resource combinations.
 * **[jsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet)**: Templates defining the `CronJob`, `RBAC` roles, and default configuration parameters used to deploy the backup orchestrator in a production environment.
 * **[testing/minikube](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube)**: Setup configurations, simulated resources, E2E runner scripts, and validation resources for local validation.
 
@@ -48,6 +49,15 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
 Configuration is validated before Kubernetes clients are created. Retention values must be non-negative, `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode.
+
+### Upgrade boundary for legacy pipeline resources
+
+Ephemeral resources created before the `backup.restic.io/pipeline-id` metadata
+was introduced are deliberately not resumed. Discovery reports them as a
+`NeedsAttention` state because their relationship cannot be proven without
+guessing. Run explicit managed-resource cleanup before deploying across that
+upgrade boundary. Resources with a pipeline ID are grouped and validated and
+remain resumable across ordinary upgrades.
 
 ### Environment Variables
 - `JOB_NAME`: Populated from the parent Kubernetes Job via the Downward API so the orchestrator can detect work already completed in the current run.

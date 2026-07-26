@@ -240,59 +240,71 @@ func resticRepositoryPath(pvc *corev1.PersistentVolumeClaim) string {
 	return "/mnt/restic-nfs/" + pvc.Namespace + "-" + pvc.Name
 }
 
-func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state *PipelineState, hasTrigger bool) error {
-	if err := o.ensurePipelineIdentity(state, pvc.Name, pipeline.OperationRestore); err != nil {
-		return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State, hasTrigger bool) error {
+	if state.Phase() == pipeline.PhaseNeedsAttention {
+		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
 	}
-	if state.State != StateRestoreJobActive && state.State != StateRestoreJobCompleted {
+	if state.Phase() != pipeline.PhaseRestoreJobActive && state.Phase() != pipeline.PhaseRestoreJobCompleted {
+		if state.Phase() != pipeline.PhaseReady {
+			return fmt.Errorf("restore requested for PVC %s while backup pipeline is in phase %q", pvc.Name, state.Phase())
+		}
+		var err error
+		state, err = o.newPipelineState(pvc.Name, pipeline.OperationRestore)
+		if err != nil {
+			return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+		}
 		snapshotID := "latest"
 		if hasTrigger {
 			snapshotID = pvc.Annotations[restoreTriggerAnnotation]
 		}
-		state.BackupJobName = o.resourceName("restore-job", state.Identity)
-		state.SnapshotName = snapshotID // Store original snapshotID target
-		if err := o.runRestoreJob(ctx, pvc, state.Identity, snapshotID, state.BackupJobName); err != nil {
+		restoreJobName := o.resourceName("restore-job", state.Identity())
+		if err := o.runRestoreJob(ctx, pvc, state.Identity(), snapshotID, restoreJobName); err != nil {
 			return err
 		}
-		state.State = StateRestoreJobActive
-	}
-
-	if state.State == StateRestoreJobActive {
-		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.BackupJobName)
+		state, err = state.WithRestoreJob(snapshotID, restoreJobName)
 		if err != nil {
 			return err
 		}
-		state.BackupJobSucceeded = jobSucceeded
-		state.State = StateRestoreJobCompleted
 	}
 
-	if state.State == StateRestoreJobCompleted {
-		if !state.BackupJobSucceeded {
-			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.BackupJobName)
-			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName, "detail", failureDetail)
+	if state.Phase() == pipeline.PhaseRestoreJobActive {
+		jobSucceeded, err := o.waitForJobCompletion(ctx, pvc.Namespace, state.RestoreJobName())
+		if err != nil {
+			return err
+		}
+		state, err = state.CompleteRunner(jobSucceeded)
+		if err != nil {
+			return err
+		}
+	}
 
-			if err := o.stampRestoreResult(ctx, pvc, false, state.SnapshotName, ""); err != nil {
-				o.logger.Warn("failed to stamp restore failure annotations", "namespace", pvc.Namespace, "pvc", pvc.Name, "error", err)
+	if state.Phase() == pipeline.PhaseRestoreJobCompleted {
+		if state.Outcome() != pipeline.OutcomeSucceeded {
+			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.RestoreJobName())
+			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.RestoreJobName(), "detail", failureDetail)
+
+			if err := o.stampRestoreResult(ctx, pvc, false, state.RestoreSelector(), ""); err != nil {
+				return fmt.Errorf("persist restore failure before cleanup: %w", err)
 			}
 
 			if err := o.deleteRestoreJobBounded(ctx, pvc.Namespace, state); err != nil {
-				o.logger.Warn("failed to clean up failed restore job", "namespace", pvc.Namespace, "job", state.BackupJobName, "error", err)
+				o.logger.Warn("failed to clean up failed restore job", "namespace", pvc.Namespace, "job", state.RestoreJobName(), "error", err)
 			}
-			return fmt.Errorf("restore job %s failed for PVC %s: %s", state.BackupJobName, pvc.Name, failureDetail)
+			return fmt.Errorf("restore job %s failed for PVC %s: %s", state.RestoreJobName(), pvc.Name, failureDetail)
 		}
 
-		resolvedSnapshotID := o.parseRestoredSnapshotID(ctx, pvc.Namespace, state.BackupJobName)
+		resolvedSnapshotID := o.parseRestoredSnapshotID(ctx, pvc.Namespace, state.RestoreJobName())
 		if resolvedSnapshotID == "" {
-			resolvedSnapshotID = state.SnapshotName
+			resolvedSnapshotID = state.RestoreSelector()
 		}
 
-		if err := o.stampRestoreResult(ctx, pvc, true, state.SnapshotName, resolvedSnapshotID); err != nil {
+		if err := o.stampRestoreResult(ctx, pvc, true, state.RestoreSelector(), resolvedSnapshotID); err != nil {
 			return fmt.Errorf("failed to stamp restore success annotations: %w", err)
 		}
 
-		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName)
+		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.RestoreJobName())
 		if err := o.deleteRestoreJobBounded(ctx, pvc.Namespace, state); err != nil {
-			o.logger.Warn("failed to clean up completed restore job", "namespace", pvc.Namespace, "job", state.BackupJobName, "error", err)
+			o.logger.Warn("failed to clean up completed restore job", "namespace", pvc.Namespace, "job", state.RestoreJobName(), "error", err)
 		}
 	}
 
@@ -350,8 +362,8 @@ func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName st
 	return restic.ExitCode(exitCode)
 }
 
-func (o *Orchestrator) deleteRestoreJobBounded(ctx context.Context, namespace string, state *PipelineState) error {
+func (o *Orchestrator) deleteRestoreJobBounded(ctx context.Context, namespace string, state pipeline.State) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
-	return o.kubeClient.DeleteJob(cleanupCtx, namespace, state.BackupJobName, kube.PipelineOwnership(state.Identity, pipeline.StageRestore))
+	return o.kubeClient.DeleteJob(cleanupCtx, namespace, state.RestoreJobName(), kube.PipelineOwnership(state.Identity(), pipeline.StageRestore))
 }

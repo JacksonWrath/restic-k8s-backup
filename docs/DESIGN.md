@@ -195,6 +195,13 @@ stateDiagram-v2
   
   When the orchestrator starts, it combines durable source PVC metadata with explicitly related Kubernetes resources to reconstruct the pipeline. Multiple candidates are not resolved by creation time or a "newest wins" rule; conflicting or incomplete groups produce a `NeedsAttention` outcome.
 
+Resources created by releases before pipeline identities were introduced are an
+explicit upgrade boundary. They are reported as `NeedsAttention` and are never
+adopted into a new pipeline by name or creation time. Before deploying across
+that boundary, remove those legacy ephemeral resources with explicit managed
+resource cleanup; compatible resources that already carry a pipeline identity
+remain resumable.
+
 ### Signal Handling & Graceful Shutdown
 If the Go orchestrator receives a termination signal (`SIGINT`, `SIGTERM`), it stops starting new work and does not terminate an active runner merely because observation was canceled. It detaches from log streams and leaves Kubernetes resources available for reconstruction. Any intentional cancellation cleanup uses an ownership-aware, bounded context derived with `context.WithoutCancel`.
 Upon restart, the orchestrator will automatically re-attach to the still-running Job (or detect it as completed if it finishes before the orchestrator is back online), preventing backup interruption. Once the Job finishes, its outcome is stamped onto the source PVC before ephemeral resources are cleaned up.

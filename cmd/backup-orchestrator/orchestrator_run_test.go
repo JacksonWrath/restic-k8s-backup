@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -21,6 +22,40 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestReconcileCompletedBackupPreservesEvidenceWhenFinalizationFails(t *testing.T) {
+	t.Parallel()
+
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	client := fake.NewSimpleClientset(pvc)
+	client.PrependReactor("patch", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("injected patch failure")
+	})
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, nil),
+		config:     config.Config{CurrentJobName: "orchestrator-run-1"},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	state, err := pipeline.Ready(pipeline.Identity{SourcePVC: pvc.Name, PipelineID: "pipeline-1", Operation: pipeline.OperationBackup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, _ = state.WithSnapshot("snapshot")
+	state, _ = state.WithClone("clone")
+	state, _ = state.WithBackupJob("backup")
+	state, _ = state.CompleteRunner(true)
+
+	err = o.reconcilePVC(context.Background(), pvc, state)
+	if err == nil || !strings.Contains(err.Error(), "persist backup success before cleanup") {
+		t.Fatalf("reconcilePVC() error = %v, want durable finalization failure", err)
+	}
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("completed evidence was deleted after failed finalization: %s %s", action.GetVerb(), action.GetResource().Resource)
+		}
+	}
+}
 
 func TestListBackupPVCsAcrossNamespacesSkipsForbidden(t *testing.T) {
 	t.Parallel()

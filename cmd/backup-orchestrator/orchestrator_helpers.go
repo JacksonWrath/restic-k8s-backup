@@ -107,20 +107,16 @@ func (o *Orchestrator) now() time.Time {
 	return o.clock().Now()
 }
 
-func (o *Orchestrator) ensurePipelineIdentity(state *PipelineState, pvcName string, operation pipeline.Operation) error {
-	if state.Identity.PipelineID != "" {
-		return nil
-	}
+func (o *Orchestrator) newPipelineState(pvcName string, operation pipeline.Operation) (pipeline.State, error) {
 	source := o.identitySource
 	if source.Clock == nil && source.IDs == nil {
 		source = pipeline.NewIdentitySource()
 	}
 	identity, err := source.New(pvcName, operation)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	state.Identity = identity
-	return nil
+	return pipeline.Ready(identity)
 }
 
 func pollWithContext(ctx context.Context, interval time.Duration, fn func() (bool, error)) error {

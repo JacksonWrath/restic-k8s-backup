@@ -25,7 +25,7 @@ each phase.
 | 2 | Centralize metadata, identity, time, and runner protocols | Complete |
 | 3 | Deduplicate resource and Job builders | Complete |
 | 4 | Introduce the Kubernetes facade | Complete |
-| 5 | Replace resource guessing with explicit state reconstruction | Pending |
+| 5 | Replace resource guessing with explicit state reconstruction | Complete |
 | 6 | Separate workflows and transactional finalization | Pending |
 | 7 | Replace the concurrency scheduler | Pending |
 | 8 | Make NFS infrastructure behavior explicit | Pending |
@@ -592,3 +592,13 @@ typed client-go access and dynamic VolumeSnapshot access. Existing resources
 are reused only after management identity and relevant specification checks;
 all deletion paths validate ownership, and failed discovery checks prevent the
 associated cleanup.
+
+### 2026-07-25: State reconstruction is identity-bound and legacy adoption stops
+
+Pipeline state is now an opaque set of typed phases, outcomes, and validated
+resource relationships. Discovery groups every owned artifact for a source PVC
+by pipeline identity and reports multiple, incomplete, or conflicting groups as
+`NeedsAttention`; creation time is not a selection mechanism. Resources created
+before pipeline IDs were introduced form an explicit migration boundary: they
+must be removed through explicit managed-resource cleanup and are never adopted
+by name or inferred recency.

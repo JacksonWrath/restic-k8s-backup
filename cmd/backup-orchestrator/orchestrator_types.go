@@ -32,36 +32,6 @@ const (
 	lastRestoreSnapshotAnnotation  = kube.AnnotationLastRestoreSnapshot
 )
 
-type BackupState string
-
-const (
-	StateSkipped                  BackupState = "Skipped"
-	StateNoResources              BackupState = "NoResources"
-	StateSnapshotOnly             BackupState = "SnapshotOnly"
-	StateCloneOnly                BackupState = "CloneOnly"
-	StateBackupJobActive          BackupState = "BackupJobActive"
-	StateBackupJobCompleted       BackupState = "BackupJobCompleted"
-	StateVerificationRestoreOnly  BackupState = "VerificationRestoreOnly"
-	StateVerificationJobActive    BackupState = "VerificationJobActive"
-	StateVerificationJobCompleted BackupState = "VerificationJobCompleted"
-	StateRestoreJobActive         BackupState = "RestoreJobActive"
-	StateRestoreJobCompleted      BackupState = "RestoreJobCompleted"
-)
-
-type PipelineState struct {
-	Identity                   pipeline.Identity
-	State                      BackupState
-	SnapshotName               string
-	ClonePVCName               string
-	NFSPVName                  string
-	NFSPVCName                 string
-	BackupJobName              string
-	BackupJobSucceeded         bool
-	VerificationRestorePVCName string
-	VerificationJobName        string
-	VerificationJobSucceeded   bool
-}
-
 type PVCSettings struct {
 	SnapshotClass string
 	KeepDaily     int
