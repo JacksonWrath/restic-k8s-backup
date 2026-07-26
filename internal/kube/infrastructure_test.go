@@ -7,6 +7,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -147,16 +149,202 @@ func TestEnsureNFSResourcesRepairsStaleClaimRefOnlyAfterPreflight(t *testing.T) 
 func TestCleanupNFSResourcesPrevalidatesPairOwnership(t *testing.T) {
 	t.Parallel()
 
-	pv, pvc := testNFSResources(t)
-	pv.Labels = nil
-	typed := fake.NewSimpleClientset(pv, pvc)
+	expectedPV, expectedPVC := testNFSResources(t)
+	actualPV := expectedPV.DeepCopy()
+	actualPV.Labels = nil
+	typed := fake.NewSimpleClientset(actualPV, expectedPVC.DeepCopy())
 	client := NewClient(typed, nil)
 
-	if _, err := client.CleanupNFSResources(context.Background(), pvc.Namespace, pv.Name, pvc.Name); err == nil || !strings.Contains(err.Error(), "refuse NFS cleanup") {
+	if _, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || !strings.Contains(err.Error(), "refuse NFS cleanup") {
 		t.Fatalf("CleanupNFSResources error = %v, want ownership error", err)
 	}
-	if _, err := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{}); err != nil {
+	if _, err := typed.CoreV1().PersistentVolumeClaims(expectedPVC.Namespace).Get(context.Background(), expectedPVC.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("managed PVC was deleted before paired PV ownership validation: %v", err)
+	}
+}
+
+func TestCleanupNFSResourcesRejectsIncompatiblePVConfiguration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*corev1.PersistentVolume)
+	}{
+		{
+			name: "server and share",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.CSI.VolumeAttributes["server"] = "other.internal"
+				pv.Spec.CSI.VolumeAttributes["share"] = "/other/export"
+			},
+		},
+		{
+			name: "driver",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.CSI.Driver = "other.csi.example"
+			},
+		},
+		{
+			name: "volume handle",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.CSI.VolumeHandle = "other-handle"
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			expectedPV, expectedPVC := testNFSResources(t)
+			actualPV := expectedPV.DeepCopy()
+			actualPVC := expectedPVC.DeepCopy()
+			test.mutate(actualPV)
+			typed := fake.NewSimpleClientset(actualPV, actualPVC)
+			client := NewClient(typed, nil)
+
+			if _, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") {
+				t.Fatalf("CleanupNFSResources error = %v, want immutable PV mismatch", err)
+			}
+			assertNoMutatingActions(t, typed.Actions())
+		})
+	}
+}
+
+func TestCleanupNFSResourcesRejectsIncompatiblePVCConfiguration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*corev1.PersistentVolumeClaim)
+	}{
+		{
+			name: "volume name",
+			mutate: func(pvc *corev1.PersistentVolumeClaim) {
+				pvc.Spec.VolumeName = "other-pv"
+			},
+		},
+		{
+			name: "storage class",
+			mutate: func(pvc *corev1.PersistentVolumeClaim) {
+				value := "other"
+				pvc.Spec.StorageClassName = &value
+			},
+		},
+		{
+			name: "access modes",
+			mutate: func(pvc *corev1.PersistentVolumeClaim) {
+				pvc.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+			},
+		},
+		{
+			name: "size",
+			mutate: func(pvc *corev1.PersistentVolumeClaim) {
+				pvc.Spec.Resources.Requests[corev1.ResourceStorage] = apiresource.MustParse("99Ti")
+			},
+		},
+		{
+			name: "volume mode",
+			mutate: func(pvc *corev1.PersistentVolumeClaim) {
+				mode := corev1.PersistentVolumeBlock
+				pvc.Spec.VolumeMode = &mode
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			expectedPV, expectedPVC := testNFSResources(t)
+			actualPV := expectedPV.DeepCopy()
+			actualPVC := expectedPVC.DeepCopy()
+			test.mutate(actualPVC)
+			typed := fake.NewSimpleClientset(actualPV, actualPVC)
+			client := NewClient(typed, nil)
+
+			if _, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") {
+				t.Fatalf("CleanupNFSResources error = %v, want immutable PVC mismatch", err)
+			}
+			assertNoMutatingActions(t, typed.Actions())
+		})
+	}
+}
+
+func TestCleanupNFSResourcesRejectsAmbiguousPairLabels(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*corev1.PersistentVolume, *corev1.PersistentVolumeClaim)
+	}{
+		{
+			name: "wrong relationship",
+			mutate: func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+				pv.Labels[LabelNFSPVCName] = SafeLabelValue("other-claim")
+			},
+		},
+		{
+			name: "partial labels",
+			mutate: func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+				delete(pv.Labels, LabelNFSPVCName)
+			},
+		},
+		{
+			name: "mixed generations",
+			mutate: func(pv *corev1.PersistentVolume, _ *corev1.PersistentVolumeClaim) {
+				delete(pv.Labels, LabelNFSPVName)
+				delete(pv.Labels, LabelNFSPVCName)
+			},
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			expectedPV, expectedPVC := testNFSResources(t)
+			actualPV := expectedPV.DeepCopy()
+			actualPVC := expectedPVC.DeepCopy()
+			test.mutate(actualPV, actualPVC)
+			typed := fake.NewSimpleClientset(actualPV, actualPVC)
+			client := NewClient(typed, nil)
+
+			if _, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || (!strings.Contains(err.Error(), "incompatible NFS pair labels") && !strings.Contains(err.Error(), "ambiguous mix")) {
+				t.Fatalf("CleanupNFSResources error = %v, want pair-label mismatch", err)
+			}
+			assertNoMutatingActions(t, typed.Actions())
+		})
+	}
+}
+
+func TestCleanupNFSResourcesAcceptsCompatibleLegacyPairWithoutPairLabels(t *testing.T) {
+	t.Parallel()
+
+	expectedPV, expectedPVC := testNFSResources(t)
+	actualPV := expectedPV.DeepCopy()
+	actualPVC := expectedPVC.DeepCopy()
+	for _, object := range []metav1.Object{actualPV, actualPVC} {
+		delete(object.GetLabels(), LabelNFSPVName)
+		delete(object.GetLabels(), LabelNFSPVCName)
+	}
+	typed := fake.NewSimpleClientset(actualPV, actualPVC)
+	client := NewClient(typed, nil)
+
+	activePod, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC)
+	if err != nil {
+		t.Fatalf("CleanupNFSResources returned error for compatible legacy pair: %v", err)
+	}
+	if activePod != "" {
+		t.Fatalf("CleanupNFSResources returned unexpected active pod %q", activePod)
+	}
+	if _, err := typed.CoreV1().PersistentVolumes().Get(context.Background(), expectedPV.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("legacy PV cleanup error = %v, want not found", err)
+	}
+	if _, err := typed.CoreV1().PersistentVolumeClaims(expectedPVC.Namespace).Get(context.Background(), expectedPVC.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("legacy PVC cleanup error = %v, want not found", err)
 	}
 }
 
@@ -175,7 +363,7 @@ func TestCleanupNFSResourcesPreservesTerminatingActivePod(t *testing.T) {
 	typed := fake.NewSimpleClientset(pv, pvc, pod)
 	client := NewClient(typed, nil)
 
-	activePod, err := client.CleanupNFSResources(context.Background(), pvc.Namespace, pv.Name, pvc.Name)
+	activePod, err := client.CleanupNFSResources(context.Background(), pv, pvc)
 	if err != nil {
 		t.Fatalf("CleanupNFSResources returned error: %v", err)
 	}
@@ -201,7 +389,7 @@ func TestCleanupNFSResourcesDeletesPairAfterTerminalPod(t *testing.T) {
 	typed := fake.NewSimpleClientset(pv, pvc, pod)
 	client := NewClient(typed, nil)
 
-	activePod, err := client.CleanupNFSResources(context.Background(), pvc.Namespace, pv.Name, pvc.Name)
+	activePod, err := client.CleanupNFSResources(context.Background(), pv, pvc)
 	if err != nil {
 		t.Fatalf("CleanupNFSResources returned error: %v", err)
 	}

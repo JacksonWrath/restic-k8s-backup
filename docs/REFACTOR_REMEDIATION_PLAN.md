@@ -71,7 +71,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R5 | Make Job/Pod observation and deletion UID-bound and fail-closed | R0 | Complete |
 | R6 | Inventory all active runners before scheduling PVC work | R2, R3, R5 | Complete |
 | R7 | Preserve capacity after non-terminal runner observation exits | R6 | Complete |
-| R8 | Make explicit NFS cleanup configuration-aware | R0 | Pending |
+| R8 | Make explicit NFS cleanup configuration-aware | R0 | Complete |
 | R9 | Validate per-PVC retention overrides | R0 | Pending |
 | R10 | Bound explicit managed-resource cleanup | R5, R8 | Pending |
 | R11 | Reconcile documentation and run final integrated verification | R1-R10 | Pending |
@@ -766,6 +766,28 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Explicit NFS cleanup validates the configured immutable pair
+
+Task R8 now renders the expected per-namespace NFS PV/PVC pair from the same
+typed builder and configured server, share, subpath, and driver inputs used by
+normal reconciliation. The concrete Kubernetes facade reads and validates both
+members before mutation, including ownership, pair labels, claim binding,
+storage class, capacity, access and volume modes, CSI driver, volume handle,
+server, and share. A compatible legacy pair with no pair labels remains
+eligible when its ownership and immutable specifications prove the
+relationship; partial, conflicting, or mixed-generation pair labels fail
+closed.
+
+Cleanup mode continues independently validated pipeline cleanup when NFS
+configuration is missing, but preserves the NFS pair and returns an actionable
+error instead of deleting by deterministic name. Pod-list failures and active
+mounts continue to preserve both resources. Focused tests cover incompatible
+PV and PVC fields, pair-label ambiguity, legacy compatibility, missing
+configuration, active mounts, and Pod-list failure. `go test ./...`, `go vet
+./...`, shell syntax validation, and the full minikube suite passed; the
+minikube scenario deleted a compatible pair and preserved an incompatibly
+configured same-named pair.
 
 ### 2026-07-26: Non-terminal runner observations retain capacity
 

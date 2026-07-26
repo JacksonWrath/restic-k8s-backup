@@ -143,6 +143,9 @@ func (c *Client) EnsureNFSResources(ctx context.Context, expectedPV *corev1.Pers
 			return err
 		}
 	}
+	if err := validateNFSPairLabelGeneration(existingPV, existingPVC); err != nil {
+		return err
+	}
 
 	if existingPV == nil {
 		existingPV, err = volumes.Create(ctx, expectedPV, metav1.CreateOptions{})
@@ -208,16 +211,26 @@ func compatiblePVSpec(expected, actual corev1.PersistentVolumeSpec) bool {
 	return apiequality.Semantic.DeepEqual(*expectedCopy, *actualCopy)
 }
 
-// CleanupNFSResources fails closed when pod discovery or ownership validation
-// fails. It returns the active pod name when the resources must be preserved.
-func (c *Client) CleanupNFSResources(ctx context.Context, namespace, pvName, pvcName string) (string, error) {
-	ownership := ManagedOwnership(pipeline.StageNFS)
+// CleanupNFSResources validates the complete expected pair before mutation and
+// fails closed when resource or pod inspection cannot prove deletion is safe.
+// It returns the active pod name when the resources must be preserved.
+func (c *Client) CleanupNFSResources(ctx context.Context, expectedPV *corev1.PersistentVolume, expectedPVC *corev1.PersistentVolumeClaim) (string, error) {
+	if expectedPV == nil || expectedPVC == nil {
+		return "", fmt.Errorf("expected NFS PV and PVC are required for cleanup")
+	}
+	if err := validateExpectedNFSPair(expectedPV, expectedPVC); err != nil {
+		return "", err
+	}
+
+	namespace := expectedPVC.Namespace
+	pvName := expectedPV.Name
+	pvcName := expectedPVC.Name
 	pv, err := c.typed.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return "", fmt.Errorf("get NFS PV %s before cleanup: %w", pvName, err)
 	}
 	if err == nil {
-		if err := validateOwnership(pv, ownership); err != nil {
+		if err := validateExistingNFSPV(pv, expectedPV); err != nil {
 			return "", fmt.Errorf("refuse NFS cleanup for PV %s: %w", pvName, err)
 		}
 	}
@@ -226,9 +239,12 @@ func (c *Client) CleanupNFSResources(ctx context.Context, namespace, pvName, pvc
 		return "", fmt.Errorf("get NFS PVC %s/%s before cleanup: %w", namespace, pvcName, err)
 	}
 	if err == nil {
-		if err := validateOwnership(pvc, ownership); err != nil {
+		if err := validateExistingNFSPVC(pvc, expectedPVC); err != nil {
 			return "", fmt.Errorf("refuse NFS cleanup for PVC %s/%s: %w", namespace, pvcName, err)
 		}
+	}
+	if err := validateNFSPairLabelGeneration(pv, pvc); err != nil {
+		return "", fmt.Errorf("refuse NFS cleanup for pair %s and %s/%s: %w", pvName, namespace, pvcName, err)
 	}
 	if pv == nil && pvc == nil {
 		return "", nil
@@ -243,6 +259,7 @@ func (c *Client) CleanupNFSResources(ctx context.Context, namespace, pvName, pvc
 			return pod.Name, nil
 		}
 	}
+	ownership := ManagedOwnership(pipeline.StageNFS)
 	if err := c.DeletePVC(ctx, namespace, pvcName, ownership, true); err != nil {
 		return "", err
 	}
@@ -284,6 +301,9 @@ func validateExistingNFSPV(actual, expected *corev1.PersistentVolume) error {
 	if err := validateExpectedMetadata(actual, expected); err != nil {
 		return fmt.Errorf("NFS PV name collision %s is not reusable and was left untouched: %w", expected.Name, err)
 	}
+	if err := validateNFSPairLabels(actual, expected); err != nil {
+		return fmt.Errorf("NFS PV name collision %s is not reusable and was left untouched: %w", expected.Name, err)
+	}
 	if !compatiblePVSpec(expected.Spec, actual.Spec) {
 		return fmt.Errorf("managed NFS PV %s has incompatible immutable configuration and was left untouched: got %s; want %s", expected.Name, describePVSpec(actual.Spec), describePVSpec(expected.Spec))
 	}
@@ -294,6 +314,9 @@ func validateExistingNFSPVC(actual, expected *corev1.PersistentVolumeClaim) erro
 	if err := validateExpectedMetadata(actual, expected); err != nil {
 		return fmt.Errorf("NFS PVC name collision %s/%s is not reusable and was left untouched: %w", expected.Namespace, expected.Name, err)
 	}
+	if err := validateNFSPairLabels(actual, expected); err != nil {
+		return fmt.Errorf("NFS PVC name collision %s/%s is not reusable and was left untouched: %w", expected.Namespace, expected.Name, err)
+	}
 	expectedSpec := expected.Spec.DeepCopy()
 	actualSpec := actual.Spec.DeepCopy()
 	defaultPVCVolumeMode(expectedSpec)
@@ -302,6 +325,48 @@ func validateExistingNFSPVC(actual, expected *corev1.PersistentVolumeClaim) erro
 		return fmt.Errorf("managed NFS PVC %s/%s has incompatible immutable configuration and was left untouched: got %s; want %s", expected.Namespace, expected.Name, describePVCSpec(actual.Spec), describePVCSpec(expected.Spec))
 	}
 	return nil
+}
+
+func validateNFSPairLabels(actual, expected metav1.Object) error {
+	actualLabels := actual.GetLabels()
+	expectedLabels := expected.GetLabels()
+	actualPVName := actualLabels[LabelNFSPVName]
+	actualPVCName := actualLabels[LabelNFSPVCName]
+	if actualPVName == "" && actualPVCName == "" {
+		// Phase 8 resources created before pair labels were introduced remain
+		// compatible when ownership and immutable specs prove the relationship.
+		return nil
+	}
+	if actualPVName != expectedLabels[LabelNFSPVName] || actualPVCName != expectedLabels[LabelNFSPVCName] {
+		return fmt.Errorf(
+			"resource %s has incompatible NFS pair labels (%s=%q, %s=%q), expected (%q, %q)",
+			actual.GetName(),
+			LabelNFSPVName,
+			actualPVName,
+			LabelNFSPVCName,
+			actualPVCName,
+			expectedLabels[LabelNFSPVName],
+			expectedLabels[LabelNFSPVCName],
+		)
+	}
+	return nil
+}
+
+func validateNFSPairLabelGeneration(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) error {
+	if pv == nil || pvc == nil {
+		return nil
+	}
+	pvIsLegacy := hasNoNFSPairLabels(pv)
+	pvcIsLegacy := hasNoNFSPairLabels(pvc)
+	if pvIsLegacy != pvcIsLegacy {
+		return fmt.Errorf("managed NFS PV %s and PVC %s/%s have an ambiguous mix of legacy and current pair labels and were left untouched", pv.Name, pvc.Namespace, pvc.Name)
+	}
+	return nil
+}
+
+func hasNoNFSPairLabels(object metav1.Object) bool {
+	labels := object.GetLabels()
+	return labels[LabelNFSPVName] == "" && labels[LabelNFSPVCName] == ""
 }
 
 func waitForNFSObject[T metav1.Object](ctx context.Context, name string, get func(context.Context, string, metav1.GetOptions) (T, error)) (T, error) {

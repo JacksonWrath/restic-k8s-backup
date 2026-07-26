@@ -535,6 +535,18 @@ verification.
 
 ## Decision log
 
+### 2026-07-26: Explicit NFS cleanup requires the expected configuration
+
+Managed NFS cleanup now derives the expected immutable PV/PVC pair from the
+same typed builder and NFS configuration used by normal reconciliation. Both
+members must match ownership, relationship metadata, binding, storage, volume
+source, driver, server, and share expectations before either is mutated.
+Compatible legacy pairs without pair labels remain eligible when their
+immutable specifications prove the relationship. When cleanup configuration
+is insufficient, independently validated pipeline resources may still be
+cleaned, but the NFS pair is preserved and the command returns an actionable
+error.
+
 ### 2026-07-26: Scheduler capacity requires a terminal runner observation
 
 Phase 7 remediation is complete. Active runner inventory now precedes PVC

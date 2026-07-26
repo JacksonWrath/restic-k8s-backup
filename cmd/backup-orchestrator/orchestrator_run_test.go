@@ -553,6 +553,15 @@ func TestEnsureReuseAndExplicitCleanupNFSVolumes(t *testing.T) {
 func TestCleanupAllManagedResources(t *testing.T) {
 	t.Parallel()
 
+	nfsPV, nfsPVC, err := kube.BuildNFSResources(kube.NFSInfrastructureSpec{
+		Namespace: "ns-1",
+		Server:    "nfs.internal",
+		Share:     "/exports/restic",
+		CSIDriver: "nfs.csi.k8s.io",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-1"}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{
@@ -564,25 +573,14 @@ func TestCleanupAllManagedResources(t *testing.T) {
 			},
 		}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "source-password", Namespace: "ns-1"}},
-		&corev1.PersistentVolume{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "backup-nfs-pv-ns-1",
-				Labels: map[string]string{managedByLabel: managedByValue, stageLabel: string(pipeline.StageNFS)},
-			},
-		},
+		nfsPV,
 		&corev1.PersistentVolume{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   "unmanaged-pv",
 				Labels: map[string]string{"other-label": "value"},
 			},
 		},
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "backup-nfs-pvc",
-				Namespace: "ns-1",
-				Labels:    map[string]string{managedByLabel: managedByValue, stageLabel: string(pipeline.StageNFS)},
-			},
-		},
+		nfsPVC,
 		&corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "unmanaged-pvc",
@@ -600,6 +598,9 @@ func TestCleanupAllManagedResources(t *testing.T) {
 		config: config.Config{
 			Namespace:               "ns-1",
 			CleanupManagedResources: true,
+			NFSServer:               "nfs.internal",
+			NFSPath:                 "/exports/restic",
+			NFSCSIDriver:            "nfs.csi.k8s.io",
 		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -629,6 +630,61 @@ func TestCleanupAllManagedResources(t *testing.T) {
 	}
 	if len(secrets.Items) != 1 || secrets.Items[0].Name != "source-password" {
 		t.Fatalf("expected only source-password Secret remaining, got %v", secrets.Items)
+	}
+}
+
+func TestCleanupAllManagedResourcesPreservesNFSWithoutConfiguration(t *testing.T) {
+	t.Parallel()
+
+	nfsPV, nfsPVC, err := kube.BuildNFSResources(kube.NFSInfrastructureSpec{
+		Namespace: "ns-1",
+		Server:    "nfs.internal",
+		Share:     "/exports/restic",
+		CSIDriver: "nfs.csi.k8s.io",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipelinePVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name:      "backup-clone-data",
+		Namespace: "ns-1",
+		Labels: map[string]string{
+			managedByLabel: managedByValue,
+			stageLabel:     string(pipeline.StageClone),
+		},
+	}}
+	client := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns-1"}},
+		nfsPV,
+		nfsPVC,
+		pipelinePVC,
+	)
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}: "VolumeSnapshotList",
+	})
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, dynamicClient),
+		config: config.Config{
+			Namespace:               "ns-1",
+			CleanupManagedResources: true,
+			NFSSubpath:              "subpath-without-base-path",
+			NFSCSIDriver:            "nfs.csi.k8s.io",
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	err = o.cleanupAllManagedResources(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "cleanup configuration is insufficient") || !strings.Contains(err.Error(), "--nfs-path is required") {
+		t.Fatalf("cleanupAllManagedResources error = %v, want actionable missing NFS configuration", err)
+	}
+	if _, getErr := client.CoreV1().PersistentVolumeClaims("ns-1").Get(context.Background(), pipelinePVC.Name, metav1.GetOptions{}); !apierrors.IsNotFound(getErr) {
+		t.Fatalf("independently validated pipeline PVC cleanup error = %v, want not found", getErr)
+	}
+	if _, getErr := client.CoreV1().PersistentVolumes().Get(context.Background(), nfsPV.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("NFS PV was not preserved: %v", getErr)
+	}
+	if _, getErr := client.CoreV1().PersistentVolumeClaims("ns-1").Get(context.Background(), nfsPVC.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("NFS PVC was not preserved: %v", getErr)
 	}
 }
 

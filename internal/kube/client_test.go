@@ -114,16 +114,14 @@ func TestDiscoverActiveRunnerJobsExcludesTerminalJobsAndRequiresUID(t *testing.T
 func TestCleanupNFSResourcesFailsClosedWhenPodListFails(t *testing.T) {
 	t.Parallel()
 
-	labels := map[string]string{LabelManagedBy: ManagedByValue, LabelStage: string(pipeline.StageNFS)}
-	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "backup-nfs-pv-apps", Labels: labels}}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "backup-nfs-pvc", Namespace: "apps", Labels: labels}}
+	pv, pvc := testNFSResources(t)
 	typed := fake.NewSimpleClientset(pv, pvc)
 	typed.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
 	})
 	client := NewClient(typed, nil)
 
-	if _, err := client.CleanupNFSResources(context.Background(), "apps", pv.Name, pvc.Name); err == nil {
+	if _, err := client.CleanupNFSResources(context.Background(), pv, pvc); err == nil {
 		t.Fatal("CleanupNFSResources returned nil error after pod list failure")
 	}
 	if _, err := typed.CoreV1().PersistentVolumes().Get(context.Background(), pv.Name, metav1.GetOptions{}); err != nil {
