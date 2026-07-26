@@ -35,28 +35,30 @@ const (
 // ObservedResource is the metadata needed to reconstruct state. Kubernetes
 // object details stay behind the kube facade and command adapter.
 type ObservedResource struct {
-	Kind           ResourceKind
-	Name           string
-	SourcePVC      string
-	PipelineID     string
-	Operation      Operation
-	Stage          Stage
-	SnapshotName   string
-	ClonePVCName   string
-	RestorePVCName string
-	JobComplete    bool
-	JobSucceeded   bool
+	Kind             ResourceKind
+	Name             string
+	SourcePVC        string
+	PipelineID       string
+	Operation        Operation
+	Stage            Stage
+	SnapshotName     string
+	ClonePVCName     string
+	RestorePVCName   string
+	ResticSnapshotID string
+	JobComplete      bool
+	JobSucceeded     bool
 }
 
 type resourceGroup struct {
-	identity        Identity
-	snapshot        string
-	clonePVC        string
-	backupJob       string
-	verificationPVC string
-	verificationJob string
-	restoreJob      string
-	selector        string
+	identity         Identity
+	snapshot         string
+	clonePVC         string
+	backupJob        string
+	verificationPVC  string
+	verificationJob  string
+	restoreJob       string
+	selector         string
+	resticSnapshotID string
 }
 
 // State is a closed, immutable pipeline state. Its implementation is private,
@@ -74,12 +76,13 @@ type State interface {
 	VerificationJobName() string
 	RestoreJobName() string
 	RestoreSelector() string
+	ResticSnapshotID() string
 	Reasons() []string
 	ActiveRunner() bool
 	WithSnapshot(string) (State, error)
 	WithClone(string) (State, error)
 	WithBackupJob(string) (State, error)
-	WithVerificationPVC(string) (State, error)
+	WithVerificationPVC(string, string) (State, error)
 	WithVerificationJob(string) (State, error)
 	WithRestoreJob(string, string) (State, error)
 	CompleteRunner(bool) (State, error)
@@ -139,6 +142,8 @@ func (s *state) RestoreJobName() string { return s.group.restoreJob }
 
 func (s *state) RestoreSelector() string { return s.group.selector }
 
+func (s *state) ResticSnapshotID() string { return s.group.resticSnapshotID }
+
 func (s *state) Reasons() []string { return append([]string(nil), s.reasons...) }
 
 func (s *state) ActiveRunner() bool {
@@ -184,17 +189,18 @@ func (s *state) WithBackupJob(name string) (State, error) {
 	return next, nil
 }
 
-func (s *state) WithVerificationPVC(name string) (State, error) {
+func (s *state) WithVerificationPVC(name, resticSnapshotID string) (State, error) {
 	if s.phase != PhaseBackupJobCompleted || s.outcome != OutcomeSucceeded {
 		return nil, fmt.Errorf("cannot create verification PVC from phase %q with outcome %q", s.phase, s.outcome)
 	}
-	if name == "" {
-		return nil, fmt.Errorf("verification PVC name is required")
+	if name == "" || resticSnapshotID == "" {
+		return nil, fmt.Errorf("verification PVC name and Restic snapshot ID are required")
 	}
 	next := s.copy()
 	next.phase = PhaseVerificationVolumeReady
 	next.outcome = OutcomeUnknown
 	next.group.verificationPVC = name
+	next.group.resticSnapshotID = resticSnapshotID
 	return next, nil
 }
 
@@ -212,7 +218,7 @@ func (s *state) WithVerificationJob(name string) (State, error) {
 }
 
 func (s *state) WithRestoreJob(selector, name string) (State, error) {
-	if s.phase != PhaseReady || s.group.identity.Operation != OperationRestore {
+	if s.phase != PhaseReady || !IsRestoreOperation(s.group.identity.Operation) {
 		return nil, fmt.Errorf("cannot create restore Job from phase %q for operation %q", s.phase, s.group.identity.Operation)
 	}
 	if selector == "" || name == "" {
@@ -255,7 +261,7 @@ func validateIdentity(identity Identity) error {
 	if identity.SourcePVC == "" || identity.PipelineID == "" {
 		return fmt.Errorf("source PVC and pipeline ID are required")
 	}
-	if identity.Operation != OperationBackup && identity.Operation != OperationRestore {
+	if identity.Operation != OperationBackup && !IsRestoreOperation(identity.Operation) {
 		return fmt.Errorf("unsupported pipeline operation %q", identity.Operation)
 	}
 	return nil
@@ -310,7 +316,7 @@ func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource
 	byStage := make(map[Stage]ObservedResource)
 	var operation Operation
 	for _, resource := range resources {
-		if resource.Operation != OperationBackup && resource.Operation != OperationRestore {
+		if resource.Operation != OperationBackup && !IsRestoreOperation(resource.Operation) {
 			reasons = append(reasons, fmt.Sprintf("%s %s has unsupported operation %q", resource.Kind, resource.Name, resource.Operation))
 		} else if operation == "" {
 			operation = resource.Operation
@@ -332,7 +338,7 @@ func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource
 	if err := validateIdentity(identity); err != nil {
 		reasons = append(reasons, err.Error())
 	}
-	if operation == OperationRestore {
+	if IsRestoreOperation(operation) {
 		return reconstructRestore(identity, byStage, reasons)
 	}
 	if operation == OperationBackup {
@@ -399,6 +405,9 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 	}
 	if hasVerificationPVC {
 		validateRelationships(&reasons, verificationPVC, snapshot.Name, clone.Name, verificationPVC.Name)
+		if verificationPVC.ResticSnapshotID == "" {
+			reasons = append(reasons, fmt.Sprintf("verification PVC %s is missing its exact Restic snapshot ID", verificationPVC.Name))
+		}
 		if !hasBackupJob || !backupJob.JobComplete || !backupJob.JobSucceeded {
 			reasons = append(reasons, fmt.Sprintf("verification PVC %s requires a succeeded backup Job", verificationPVC.Name))
 		}
@@ -407,6 +416,8 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 		validateRelationships(&reasons, verificationJob, snapshot.Name, clone.Name, verificationPVC.Name)
 		if !hasVerificationPVC {
 			reasons = append(reasons, fmt.Sprintf("verification Job %s has no pipeline verification PVC", verificationJob.Name))
+		} else if verificationJob.ResticSnapshotID != verificationPVC.ResticSnapshotID {
+			reasons = append(reasons, fmt.Sprintf("verification Job %s references Restic snapshot %q, expected %q", verificationJob.Name, verificationJob.ResticSnapshotID, verificationPVC.ResticSnapshotID))
 		}
 	}
 
@@ -439,7 +450,7 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 	if !hasVerificationPVC {
 		return state
 	}
-	state, _ = state.WithVerificationPVC(verificationPVC.Name)
+	state, _ = state.WithVerificationPVC(verificationPVC.Name, verificationPVC.ResticSnapshotID)
 	if !hasVerificationJob {
 		return state
 	}

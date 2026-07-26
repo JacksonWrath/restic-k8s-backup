@@ -27,6 +27,12 @@ type JobResult struct {
 	PendingFor     time.Duration
 }
 
+type ContainerTermination struct {
+	ExitCode int32
+	Message  string
+	Found    bool
+}
+
 type JobFailure struct {
 	JobReason            string
 	Message              string
@@ -274,19 +280,28 @@ func (c *Client) InspectJobFailure(ctx context.Context, namespace, jobName strin
 }
 
 func (c *Client) JobContainerExitCode(ctx context.Context, namespace, jobName, containerName string) (int32, bool, error) {
+	termination, err := c.JobContainerTermination(ctx, namespace, jobName, containerName)
+	return termination.ExitCode, termination.Found, err
+}
+
+func (c *Client) JobContainerTermination(ctx context.Context, namespace, jobName, containerName string) (ContainerTermination, error) {
 	pod, err := c.JobPod(ctx, namespace, jobName)
 	if err != nil {
-		return 0, false, err
+		return ContainerTermination{}, err
 	}
 	if pod == nil {
-		return 0, false, nil
+		return ContainerTermination{}, nil
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == containerName && status.State.Terminated != nil {
-			return status.State.Terminated.ExitCode, true, nil
+			return ContainerTermination{
+				ExitCode: status.State.Terminated.ExitCode,
+				Message:  status.State.Terminated.Message,
+				Found:    true,
+			}, nil
 		}
 	}
-	return 0, false, nil
+	return ContainerTermination{}, nil
 }
 
 func (c *Client) DeleteJobAndPods(ctx context.Context, namespace, jobName string, ownership Ownership) error {

@@ -353,7 +353,14 @@ EOF
     exit 1
   fi
 
-  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-restore-status}' 'Succeeded'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-restore-operation}' 'bootstrap-restore'
+  local backup_status
+  backup_status="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-status}')"
+  if [[ -n "${backup_status}" ]]; then
+    printf 'Auto-restore must not stamp backup success, got last-backup-status=%s\n' "${backup_status}" >&2
+    exit 1
+  fi
   local restore_snap
   restore_snap="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-restore-snapshot}')"
   if [[ -z "${restore_snap}" ]]; then
@@ -434,7 +441,14 @@ EOF
     exit 1
   fi
 
-  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-restore-status}' 'Succeeded'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-restore-operation}' 'restore'
+  local backup_status
+  backup_status="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-status}')"
+  if [[ -n "${backup_status}" ]]; then
+    printf 'Manual restore must not stamp backup success, got last-backup-status=%s\n' "${backup_status}" >&2
+    exit 1
+  fi
 
   kubectl apply -f "${script_dir}/mock-app.yaml"
   kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app

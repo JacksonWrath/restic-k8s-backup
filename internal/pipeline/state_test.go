@@ -19,10 +19,12 @@ func TestReconstructBackupPhases(t *testing.T) {
 	verificationPVC.SnapshotName = snapshot.Name
 	verificationPVC.ClonePVCName = clone.Name
 	verificationPVC.RestorePVCName = verificationPVC.Name
+	verificationPVC.ResticSnapshotID = "restic-snapshot-id"
 	verificationJob := observed(ResourceJob, StageVerification, "verification")
 	verificationJob.SnapshotName = snapshot.Name
 	verificationJob.ClonePVCName = clone.Name
 	verificationJob.RestorePVCName = verificationPVC.Name
+	verificationJob.ResticSnapshotID = verificationPVC.ResticSnapshotID
 
 	tests := []struct {
 		name      string
@@ -101,6 +103,36 @@ func TestReconstructRejectsBrokenRelationships(t *testing.T) {
 	}
 }
 
+func TestReconstructRejectsVerificationOfDifferentResticSnapshot(t *testing.T) {
+	t.Parallel()
+
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	clone := observed(ResourcePVC, StageClone, "clone")
+	clone.SnapshotName = snapshot.Name
+	clone.ClonePVCName = clone.Name
+	backup := completed(observed(ResourceJob, StageBackup, "backup"), true)
+	backup.SnapshotName = snapshot.Name
+	backup.ClonePVCName = clone.Name
+	verificationPVC := observed(ResourcePVC, StageVerificationVolume, "verification-pvc")
+	verificationPVC.SnapshotName = snapshot.Name
+	verificationPVC.ClonePVCName = clone.Name
+	verificationPVC.RestorePVCName = verificationPVC.Name
+	verificationPVC.ResticSnapshotID = "snapshot-a"
+	verificationJob := observed(ResourceJob, StageVerification, "verification-job")
+	verificationJob.SnapshotName = snapshot.Name
+	verificationJob.ClonePVCName = clone.Name
+	verificationJob.RestorePVCName = verificationPVC.Name
+	verificationJob.ResticSnapshotID = "snapshot-b"
+
+	state := Reconstruct("data", false, []ObservedResource{snapshot, clone, backup, verificationPVC, verificationJob})
+	if state.Phase() != PhaseNeedsAttention {
+		t.Fatalf("Reconstruct() phase = %q, want needs attention", state.Phase())
+	}
+	if reasons := strings.Join(state.Reasons(), " "); !strings.Contains(reasons, "snapshot-a") || !strings.Contains(reasons, "snapshot-b") {
+		t.Fatalf("Restic snapshot conflict is not actionable: %q", reasons)
+	}
+}
+
 func TestReconstructAppliesLegacyMigrationBoundary(t *testing.T) {
 	t.Parallel()
 
@@ -124,7 +156,7 @@ func TestStateRejectsInvalidTransition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := state.WithVerificationPVC("verification"); err == nil {
+	if _, err := state.WithVerificationPVC("verification", "restic-snapshot-id"); err == nil {
 		t.Fatal("WithVerificationPVC() accepted a verification PVC before a succeeded backup")
 	}
 }

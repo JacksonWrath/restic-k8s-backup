@@ -76,9 +76,10 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		pvcCopy := pvc
 		hasRestoreTrigger := pvcCopy.Annotations != nil && pvcCopy.Annotations[restoreTriggerAnnotation] != ""
 		hasBackupState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastBackupAtAnnotation] != ""
+		hasRestoreState := pvcCopy.Annotations != nil && pvcCopy.Annotations[lastRestoreStatusAnnotation] == attemptSucceeded
 
-		if o.config.RestoreOnly && !hasRestoreTrigger && hasBackupState {
-			o.logger.Debug("skipping PVC with backup state in restore-only mode", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name)
+		if o.config.RestoreOnly && !hasRestoreTrigger && (hasBackupState || hasRestoreState) {
+			o.logger.Debug("skipping PVC with durable backup or restore state in restore-only mode", "namespace", pvcCopy.Namespace, "pvc", pvcCopy.Name)
 			continue
 		}
 
@@ -212,9 +213,28 @@ func (o *Orchestrator) scanScope() string {
 
 func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
 	hasRestoreTrigger := pvc.Annotations != nil && pvc.Annotations[restoreTriggerAnnotation] != ""
-	if state.Phase() == pipeline.PhaseRestoreJobActive || state.Phase() == pipeline.PhaseRestoreJobCompleted || hasRestoreTrigger {
-		return o.reconcileRestore(ctx, pvc, state, hasRestoreTrigger)
+	if state.Phase() == pipeline.PhaseRestoreJobActive || state.Phase() == pipeline.PhaseRestoreJobCompleted {
+		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
+			operation: state.Identity().Operation,
+			selector:  state.RestoreSelector(),
+		})
 	}
+	if hasRestoreTrigger {
+		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
+			operation: pipeline.OperationRestore,
+			selector:  pvc.Annotations[restoreTriggerAnnotation],
+		})
+	}
+	if o.config.RestoreOnly {
+		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
+			operation: pipeline.OperationBootstrapRestore,
+			selector:  "latest",
+		})
+	}
+	return o.reconcileBackup(ctx, pvc, state)
+}
+
+func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
 	if state.Phase() == pipeline.PhaseNeedsAttention {
 		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
 	}
@@ -265,7 +285,9 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 			return err
 		}
 		backupJobName := o.resourceName("backup-job", state.Identity())
-		checkEmptySafety := pvc.Annotations == nil || pvc.Annotations[lastBackupAtAnnotation] == ""
+		hasSuccessfulBackup := pvc.Annotations != nil && pvc.Annotations[lastBackupAtAnnotation] != ""
+		hasSuccessfulRestore := pvc.Annotations != nil && pvc.Annotations[lastRestoreStatusAnnotation] == attemptSucceeded
+		checkEmptySafety := !hasSuccessfulBackup && !hasSuccessfulRestore
 		if err := o.runResticJob(ctx, pvc, settings, state.Identity(), state.SnapshotName(), state.ClonePVCName(), backupJobName, checkEmptySafety); err != nil {
 			return err
 		}
@@ -287,14 +309,20 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	}
 
 	if state.Phase() == pipeline.PhaseBackupJobCompleted {
+		runnerResult, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.BackupJobName(), "restic", pipeline.StageBackup)
+		if resultErr != nil {
+			return resultErr
+		}
 		if state.Outcome() != pipeline.OutcomeSucceeded {
-			runnerResult := restic.ResultFromExitCode(o.getJobExitCode(ctx, pvc.Namespace, state.BackupJobName()))
 			if runnerResult.ExitCode == restic.ExitCodeRepositoryExistsEmpty {
 				o.logger.Info("safety lock triggered: repository exists and PVC is empty. Launching auto-restore...", "namespace", pvc.Namespace, "pvc", pvc.Name)
+				if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptBootstrapRequired, false); err != nil {
+					return fmt.Errorf("persist bootstrap-required backup attempt before cleanup: %w", err)
+				}
 				if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
 					return err
 				}
-				state, err = o.newPipelineState(pvc.Name, pipeline.OperationRestore)
+				state, err = o.newPipelineState(pvc.Name, pipeline.OperationBootstrapRestore)
 				if err != nil {
 					return fmt.Errorf("create bootstrap restore pipeline identity for PVC %s: %w", pvc.Name, err)
 				}
@@ -306,10 +334,13 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 				if err != nil {
 					return err
 				}
-				return o.reconcileRestore(ctx, pvc, state, false)
+				return o.reconcileRestore(ctx, pvc, state, restoreRequest{operation: pipeline.OperationBootstrapRestore, selector: "latest"})
 			} else if runnerResult.ExitCode == restic.ExitCodeRepositoryExistsNotEmpty {
 				failureMsg := "Safety lock: restic repository exists and target PVC is not empty, but has no backup annotations. Failing to prevent data loss."
 				o.logger.Error(failureMsg, "namespace", pvc.Namespace, "pvc", pvc.Name)
+				if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptSafetyLockRejected, false); err != nil {
+					return fmt.Errorf("persist safety-lock backup attempt before cleanup: %w", err)
+				}
 				if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
 					return err
 				}
@@ -318,6 +349,9 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 
 			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.BackupJobName())
 			o.logger.Error("backup Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName(), "detail", failureDetail)
+			if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptFailed, false); err != nil {
+				return fmt.Errorf("persist backup failure before cleanup: %w", err)
+			}
 			if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
 				return err
 			}
@@ -331,18 +365,28 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 
 		if verifyDue {
 			verificationPVCName := o.resourceName("verify-restore", state.Identity())
-			if err := o.createVerificationRestorePVC(ctx, pvc, state.Identity(), state.SnapshotName(), state.ClonePVCName(), verificationPVCName); err != nil {
+			if err := o.createVerificationRestorePVC(ctx, pvc, state.Identity(), state.SnapshotName(), state.ClonePVCName(), runnerResult.SnapshotID, verificationPVCName); err != nil {
 				return err
 			}
-			state, err = state.WithVerificationPVC(verificationPVCName)
+			state, err = state.WithVerificationPVC(verificationPVCName, runnerResult.SnapshotID)
 			if err != nil {
 				return err
 			}
 		} else {
-			if err := o.stampSourcePVCSucceeded(ctx, pvc, false); err != nil {
+			if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptSucceeded, false); err != nil {
 				return fmt.Errorf("persist backup success before cleanup: %w", err)
 			}
 			return o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{})
+		}
+	}
+
+	if state.Phase() == pipeline.PhaseVerificationVolumeReady || state.Phase() == pipeline.PhaseVerificationJobActive || state.Phase() == pipeline.PhaseVerificationJobCompleted {
+		backupResult, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.BackupJobName(), "restic", pipeline.StageBackup)
+		if resultErr != nil {
+			return resultErr
+		}
+		if backupResult.Outcome != pipeline.OutcomeSucceeded || backupResult.SnapshotID != state.ResticSnapshotID() {
+			return fmt.Errorf("verification pipeline references Restic snapshot %q, but backup Job %s produced %q", state.ResticSnapshotID(), state.BackupJobName(), backupResult.SnapshotID)
 		}
 	}
 
@@ -351,7 +395,7 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 			return err
 		}
 		verificationJobName := o.resourceName("verify-job", state.Identity())
-		if err := o.runRestoreVerificationJob(ctx, pvc, state.Identity(), state.SnapshotName(), state.ClonePVCName(), state.VerificationPVCName(), verificationJobName); err != nil {
+		if err := o.runRestoreVerificationJob(ctx, pvc, state.Identity(), state.SnapshotName(), state.ClonePVCName(), state.ResticSnapshotID(), state.VerificationPVCName(), verificationJobName); err != nil {
 			return err
 		}
 		state, err = state.WithVerificationJob(verificationJobName)
@@ -372,10 +416,19 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	}
 
 	if state.Phase() == pipeline.PhaseVerificationJobCompleted {
+		verificationResult, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.VerificationJobName(), "verify-restore", pipeline.StageVerification)
+		if resultErr != nil {
+			return resultErr
+		}
+		if state.Outcome() == pipeline.OutcomeSucceeded && verificationResult.SnapshotID != state.ResticSnapshotID() {
+			return fmt.Errorf("verification Job %s restored Restic snapshot %q, expected %q", state.VerificationJobName(), verificationResult.SnapshotID, state.ResticSnapshotID())
+		}
 		if state.Outcome() == pipeline.OutcomeSucceeded {
-			if err := o.stampSourcePVCSucceeded(ctx, pvc, true); err != nil {
+			if err := o.persistBackupAttempt(ctx, pvc, state, verificationResult, attemptSucceeded, true); err != nil {
 				return fmt.Errorf("persist verified backup success before cleanup: %w", err)
 			}
+		} else if err := o.persistBackupAttempt(ctx, pvc, state, verificationResult, attemptVerificationFailed, false); err != nil {
+			return fmt.Errorf("persist verification failure before cleanup: %w", err)
 		}
 		failureDetail := ""
 		if state.Outcome() != pipeline.OutcomeSucceeded {

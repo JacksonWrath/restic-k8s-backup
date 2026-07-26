@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -39,10 +38,6 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 	if checkEmptySafety {
 		environment = append(environment, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
 	}
-	if o.config.RestoreOnly {
-		environment = append(environment, corev1.EnvVar{Name: "RESTORE_ONLY", Value: "true"})
-	}
-
 	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
 		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
 		ContainerName: "restic", Stage: pipeline.StageBackup, Metadata: metadata,
@@ -55,7 +50,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 			restic.PVCVolume("clone-data", cloneName, !o.config.TestHooks.MutateVerificationSnapshot),
 			restic.NFSVolume("backup-nfs-pvc"),
 		},
-		ResultExpectation: restic.ExpectExitCode,
+		ResultExpectation: restic.ExpectBackupSnapshotID,
 	})
 	if err != nil {
 		return fmt.Errorf("build backup Job %s: %w", jobName, err)
@@ -67,16 +62,17 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 	return nil
 }
 
-func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, restorePVCName, jobName string) error {
+func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, resticSnapshotID, restorePVCName, jobName string) error {
 	o.logger.Info("creating restore verification Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName, "restorePVC", restorePVCName)
 	if o.config.DryRun {
 		return nil
 	}
 
 	metadata := o.metadataFor(identity, pipeline.StageVerification, kube.Relationships{
-		SnapshotName:   snapshotName,
-		ClonePVCName:   cloneName,
-		RestorePVCName: restorePVCName,
+		SnapshotName:     snapshotName,
+		ClonePVCName:     cloneName,
+		RestorePVCName:   restorePVCName,
+		ResticSnapshotID: resticSnapshotID,
 	})
 	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
 		TargetNamespace: pvc.Namespace,
@@ -84,6 +80,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		Repository:      resticRepositoryPath(pvc),
 		Password:        o.resticPassword,
 	})
+	environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: resticSnapshotID})
 	if o.config.TestHooks.MutateVerificationSnapshot {
 		environment = append(environment, corev1.EnvVar{Name: "MUTATE_VERIFICATION_SNAPSHOT", Value: "true"})
 	}
@@ -101,7 +98,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 			restic.PVCVolume("restore-data", restorePVCName, false),
 			restic.NFSVolume("backup-nfs-pvc"),
 		},
-		ResultExpectation: restic.ExpectJobSuccess,
+		ResultExpectation: restic.ExpectVerificationID,
 	})
 	if err != nil {
 		return fmt.Errorf("build verification Job %s: %w", jobName, err)
@@ -175,26 +172,6 @@ func (o *Orchestrator) describeJobFailure(ctx context.Context, namespace, jobNam
 	return o.kubeClient.InspectJobFailure(ctx, namespace, jobName).String()
 }
 
-func (o *Orchestrator) stampSourcePVCSucceeded(ctx context.Context, pvc *corev1.PersistentVolumeClaim, validatedRestore bool) error {
-	if o.config.DryRun || o.config.CurrentJobName == "" {
-		return nil
-	}
-
-	annotations := map[string]string{
-		lastBackupRunAnnotation:    o.config.CurrentJobName,
-		lastBackupAtAnnotation:     o.now().Format(time.RFC3339),
-		lastBackupStatusAnnotation: "Succeeded",
-	}
-	if validatedRestore {
-		annotations[lastRestoreValidationAt] = o.now().Format(time.RFC3339)
-	}
-
-	if err := o.kubeClient.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, annotations); err != nil {
-		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
-	}
-	return nil
-}
-
 func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotID, jobName string) error {
 	if err := config.ValidateRestoreSelector(snapshotID); err != nil {
 		return fmt.Errorf("invalid %s value %q: %w", restoreTriggerAnnotation, snapshotID, err)
@@ -240,7 +217,12 @@ func resticRepositoryPath(pvc *corev1.PersistentVolumeClaim) string {
 	return "/mnt/restic-nfs/" + pvc.Namespace + "-" + pvc.Name
 }
 
-func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State, hasTrigger bool) error {
+type restoreRequest struct {
+	operation pipeline.Operation
+	selector  string
+}
+
+func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State, request restoreRequest) error {
 	if state.Phase() == pipeline.PhaseNeedsAttention {
 		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
 	}
@@ -249,14 +231,11 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 			return fmt.Errorf("restore requested for PVC %s while backup pipeline is in phase %q", pvc.Name, state.Phase())
 		}
 		var err error
-		state, err = o.newPipelineState(pvc.Name, pipeline.OperationRestore)
+		state, err = o.newPipelineState(pvc.Name, request.operation)
 		if err != nil {
 			return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
 		}
-		snapshotID := "latest"
-		if hasTrigger {
-			snapshotID = pvc.Annotations[restoreTriggerAnnotation]
-		}
+		snapshotID := request.selector
 		restoreJobName := o.resourceName("restore-job", state.Identity())
 		if err := o.runRestoreJob(ctx, pvc, state.Identity(), snapshotID, restoreJobName); err != nil {
 			return err
@@ -279,11 +258,15 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 	}
 
 	if state.Phase() == pipeline.PhaseRestoreJobCompleted {
+		result, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.RestoreJobName(), "restic", pipeline.StageRestore)
+		if resultErr != nil {
+			return resultErr
+		}
 		if state.Outcome() != pipeline.OutcomeSucceeded {
 			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.RestoreJobName())
 			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.RestoreJobName(), "detail", failureDetail)
 
-			if err := o.stampRestoreResult(ctx, pvc, false, state.RestoreSelector(), ""); err != nil {
+			if err := o.persistRestoreAttempt(ctx, pvc, state, result, false); err != nil {
 				return fmt.Errorf("persist restore failure before cleanup: %w", err)
 			}
 
@@ -293,12 +276,7 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 			return fmt.Errorf("restore job %s failed for PVC %s: %s", state.RestoreJobName(), pvc.Name, failureDetail)
 		}
 
-		resolvedSnapshotID := o.parseRestoredSnapshotID(ctx, pvc.Namespace, state.RestoreJobName())
-		if resolvedSnapshotID == "" {
-			resolvedSnapshotID = state.RestoreSelector()
-		}
-
-		if err := o.stampRestoreResult(ctx, pvc, true, state.RestoreSelector(), resolvedSnapshotID); err != nil {
+		if err := o.persistRestoreAttempt(ctx, pvc, state, result, true); err != nil {
 			return fmt.Errorf("failed to stamp restore success annotations: %w", err)
 		}
 
@@ -311,55 +289,22 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 	return nil
 }
 
-func (o *Orchestrator) parseRestoredSnapshotID(ctx context.Context, namespace, jobName string) string {
-	stream, _, err := o.kubeClient.OpenJobLogs(ctx, namespace, jobName, false)
-	if err != nil {
-		return ""
-	}
-	defer stream.Close()
-
-	buf := new(bytes.Buffer)
-	_, _ = io.Copy(buf, stream)
-	scanner := bufio.NewScanner(buf)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "RESTORE_SUCCESS_SNAPSHOT_ID: ") {
-			return strings.TrimPrefix(line, "RESTORE_SUCCESS_SNAPSHOT_ID: ")
-		}
-	}
-	return ""
-}
-
-func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.PersistentVolumeClaim, succeeded bool, triggerVal, resolvedSnapshotID string) error {
+func (o *Orchestrator) readRunnerResult(ctx context.Context, namespace, jobName, containerName string, stage pipeline.Stage) (restic.RunnerResult, error) {
 	if o.config.DryRun {
-		return nil
+		return restic.RunnerResult{Version: restic.ProtocolVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, ExitCode: restic.ExitCodeSuccess, SnapshotID: "dry-run-snapshot"}, nil
 	}
-
-	annotations := map[string]string{
-		lastRestoreTimestampAnnotation: o.now().Format(time.RFC3339),
+	termination, err := o.kubeClient.JobContainerTermination(ctx, namespace, jobName, containerName)
+	if err != nil {
+		return restic.RunnerResult{}, fmt.Errorf("read runner termination for Job %s: %w", jobName, err)
 	}
-
-	if succeeded {
-		annotations[lastRestoreSnapshotAnnotation] = resolvedSnapshotID
-		annotations[lastBackupAtAnnotation] = o.now().Format(time.RFC3339)
-		annotations[lastBackupStatusAnnotation] = "Succeeded"
-		annotations[lastBackupRunAnnotation] = "restored-from-" + resolvedSnapshotID
-	} else {
-		annotations[lastRestoreSnapshotAnnotation] = "failed-to-restore-" + triggerVal
+	if !termination.Found {
+		return restic.RunnerResult{}, fmt.Errorf("Job %s has no terminated %s container result", jobName, containerName)
 	}
-
-	if err := o.kubeClient.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, annotations, restoreTriggerAnnotation); err != nil {
-		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
+	result, err := restic.ResultFromTermination(stage, restic.ExitCode(termination.ExitCode), termination.Message)
+	if err != nil {
+		return restic.RunnerResult{}, fmt.Errorf("read structured result for Job %s: %w", jobName, err)
 	}
-	return nil
-}
-
-func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName string) restic.ExitCode {
-	exitCode, found, err := o.kubeClient.JobContainerExitCode(ctx, namespace, jobName, "restic")
-	if err != nil || !found {
-		return restic.ExitCodeUnknown
-	}
-	return restic.ExitCode(exitCode)
+	return result, nil
 }
 
 func (o *Orchestrator) deleteRestoreJobBounded(ctx context.Context, namespace string, state pipeline.State) error {

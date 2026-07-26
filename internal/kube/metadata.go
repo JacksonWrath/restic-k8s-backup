@@ -11,25 +11,27 @@ import (
 )
 
 const (
-	LabelBackupEnabled       = "backup.restic.io/enabled"
-	LabelManagedBy           = "backup.restic.io/managed-by"
-	LabelOrchestratedBy      = "backup.restic.io/orchestrated-by"
-	LabelSourcePVC           = "backup.restic.io/source-pvc"
-	LabelOperation           = "backup.restic.io/operation"
-	LabelStage               = "backup.restic.io/stage"
-	LabelPipelineID          = "backup.restic.io/pipeline-id"
-	LabelSnapshotName        = "backup.restic.io/snapshot-name"
-	LabelClonePVCName        = "backup.restic.io/clone-pvc-name"
-	LabelRestorePVCName      = "backup.restic.io/restore-pvc-name"
-	LabelJobName             = "backup.restic.io/job-name"
-	LabelNFSPVName           = "backup.restic.io/nfs-pv-name"
-	LabelNFSPVCName          = "backup.restic.io/nfs-pvc-name"
-	AnnotationTimestamp      = "backup.restic.io/timestamp"
-	AnnotationOrchestratedBy = "backup.restic.io/orchestrated-by-full"
-	AnnotationSourcePVC      = "backup.restic.io/source-pvc-full"
-	AnnotationSnapshotName   = "backup.restic.io/snapshot-name-full"
-	AnnotationClonePVCName   = "backup.restic.io/clone-pvc-name-full"
-	AnnotationRestorePVCName = "backup.restic.io/restore-pvc-name-full"
+	LabelBackupEnabled         = "backup.restic.io/enabled"
+	LabelManagedBy             = "backup.restic.io/managed-by"
+	LabelOrchestratedBy        = "backup.restic.io/orchestrated-by"
+	LabelSourcePVC             = "backup.restic.io/source-pvc"
+	LabelOperation             = "backup.restic.io/operation"
+	LabelStage                 = "backup.restic.io/stage"
+	LabelPipelineID            = "backup.restic.io/pipeline-id"
+	LabelSnapshotName          = "backup.restic.io/snapshot-name"
+	LabelClonePVCName          = "backup.restic.io/clone-pvc-name"
+	LabelRestorePVCName        = "backup.restic.io/restore-pvc-name"
+	LabelResticSnapshotID      = "backup.restic.io/restic-snapshot-id"
+	LabelJobName               = "backup.restic.io/job-name"
+	LabelNFSPVName             = "backup.restic.io/nfs-pv-name"
+	LabelNFSPVCName            = "backup.restic.io/nfs-pvc-name"
+	AnnotationTimestamp        = "backup.restic.io/timestamp"
+	AnnotationOrchestratedBy   = "backup.restic.io/orchestrated-by-full"
+	AnnotationSourcePVC        = "backup.restic.io/source-pvc-full"
+	AnnotationSnapshotName     = "backup.restic.io/snapshot-name-full"
+	AnnotationClonePVCName     = "backup.restic.io/clone-pvc-name-full"
+	AnnotationRestorePVCName   = "backup.restic.io/restore-pvc-name-full"
+	AnnotationResticSnapshotID = "backup.restic.io/restic-snapshot-id-full"
 
 	AnnotationLastBackupRun         = "backup.restic.io/last-backup-run"
 	AnnotationLastBackupAt          = "backup.restic.io/last-backup-timestamp"
@@ -41,14 +43,22 @@ const (
 	AnnotationRestoreTrigger        = "backup.restic.io/restore-trigger"
 	AnnotationLastRestoreTimestamp  = "backup.restic.io/last-restore-timestamp"
 	AnnotationLastRestoreSnapshot   = "backup.restic.io/last-restore-snapshot"
+	AnnotationLastRestoreStatus     = "backup.restic.io/last-restore-status"
+	AnnotationLastRestoreOperation  = "backup.restic.io/last-restore-operation"
+	AnnotationLastBackupSnapshot    = "backup.restic.io/last-backup-snapshot"
+	AnnotationLastAttemptTimestamp  = "backup.restic.io/last-attempt-timestamp"
+	AnnotationLastAttemptStatus     = "backup.restic.io/last-attempt-status"
+	AnnotationLastAttemptOperation  = "backup.restic.io/last-attempt-operation"
+	AnnotationLastAttemptPipelineID = "backup.restic.io/last-attempt-pipeline-id"
 
 	ManagedByValue = "restic-backup-orchestrator"
 )
 
 type Relationships struct {
-	SnapshotName   string
-	ClonePVCName   string
-	RestorePVCName string
+	SnapshotName     string
+	ClonePVCName     string
+	RestorePVCName   string
+	ResticSnapshotID string
 }
 
 type Metadata struct {
@@ -82,6 +92,7 @@ func (b MetadataBuilder) Build(identity pipeline.Identity, stage pipeline.Stage,
 	addRelationship(labels, annotations, LabelSnapshotName, AnnotationSnapshotName, related.SnapshotName)
 	addRelationship(labels, annotations, LabelClonePVCName, AnnotationClonePVCName, related.ClonePVCName)
 	addRelationship(labels, annotations, LabelRestorePVCName, AnnotationRestorePVCName, related.RestorePVCName)
+	addRelationship(labels, annotations, LabelResticSnapshotID, AnnotationResticSnapshotID, related.ResticSnapshotID)
 	return Metadata{Labels: labels, Annotations: annotations}
 }
 

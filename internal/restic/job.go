@@ -19,8 +19,8 @@ const (
 type ResultExpectation string
 
 const (
-	ExpectExitCode          ResultExpectation = "exit-code"
-	ExpectJobSuccess        ResultExpectation = "job-success"
+	ExpectBackupSnapshotID  ResultExpectation = "backup-snapshot-id"
+	ExpectVerificationID    ResultExpectation = "verification-snapshot-id"
 	ExpectRestoreSnapshotID ResultExpectation = "restore-snapshot-id"
 )
 
@@ -128,12 +128,12 @@ func PVCVolume(name, claimName string, readOnly bool) corev1.Volume {
 }
 
 func validateResultExpectation(stage pipeline.Stage, expectation ResultExpectation) error {
-	want := ExpectJobSuccess
+	var want ResultExpectation
 	switch stage {
 	case pipeline.StageBackup:
-		want = ExpectExitCode
+		want = ExpectBackupSnapshotID
 	case pipeline.StageVerification:
-		want = ExpectJobSuccess
+		want = ExpectVerificationID
 	case pipeline.StageRestore:
 		want = ExpectRestoreSnapshotID
 	default:

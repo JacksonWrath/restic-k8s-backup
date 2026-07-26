@@ -26,7 +26,7 @@ each phase.
 | 3 | Deduplicate resource and Job builders | Complete |
 | 4 | Introduce the Kubernetes facade | Complete |
 | 5 | Replace resource guessing with explicit state reconstruction | Complete |
-| 6 | Separate workflows and transactional finalization | Pending |
+| 6 | Separate workflows and transactional finalization | Complete |
 | 7 | Replace the concurrency scheduler | Pending |
 | 8 | Make NFS infrastructure behavior explicit | Pending |
 | 9 | Credential and operational hardening | Pending |
@@ -602,3 +602,15 @@ by pipeline identity and reports multiple, incomplete, or conflicting groups as
 before pipeline IDs were introduced form an explicit migration boundary: they
 must be removed through explicit managed-resource cleanup and are never adopted
 by name or inferred recency.
+
+### 2026-07-25: Runner results and workflow finalization are transactional
+
+Backup, verification, explicit restore, and bootstrap restore now have distinct
+typed operations and durable outcomes. Successful runners write a versioned
+JSON result to the Kubernetes container termination message, including the
+exact Restic snapshot ID; logs are informational rather than the result
+channel. Verification resources persist and restore that exact ID. Every
+completed attempt is patched onto the source PVC before cleanup, and restore
+success never stamps backup success. Failed verification preserves the full
+pipeline evidence group until explicit managed-resource cleanup, after which a
+normal run starts a fresh pipeline.

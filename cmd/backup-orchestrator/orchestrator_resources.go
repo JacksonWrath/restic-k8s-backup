@@ -71,16 +71,17 @@ func (o *Orchestrator) waitForPVCBound(ctx context.Context, namespace, pvcName s
 	return o.kubeClient.WaitForPVCBound(ctx, namespace, pvcName, 5*time.Second)
 }
 
-func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, restorePVCName string) error {
+func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourcePVC *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, resticSnapshotID, restorePVCName string) error {
 	o.logger.Info("creating verification restore PVC", "namespace", sourcePVC.Namespace, "pvc", sourcePVC.Name, "restorePVC", restorePVCName)
 	if o.config.DryRun {
 		return nil
 	}
 
 	metadata := o.metadataFor(identity, pipeline.StageVerificationVolume, kube.Relationships{
-		SnapshotName:   snapshotName,
-		ClonePVCName:   cloneName,
-		RestorePVCName: restorePVCName,
+		SnapshotName:     snapshotName,
+		ClonePVCName:     cloneName,
+		RestorePVCName:   restorePVCName,
+		ResticSnapshotID: resticSnapshotID,
 	})
 	restorePVC, err := kube.BuildDerivedPVC(kube.DerivedPVCSpec{
 		Name: restorePVCName, SourcePVC: sourcePVC, Purpose: kube.DerivedPVCVerificationTarget,

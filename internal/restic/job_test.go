@@ -17,8 +17,8 @@ func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
 		stage       pipeline.Stage
 		expectation ResultExpectation
 	}{
-		{stage: pipeline.StageBackup, expectation: ExpectExitCode},
-		{stage: pipeline.StageVerification, expectation: ExpectJobSuccess},
+		{stage: pipeline.StageBackup, expectation: ExpectBackupSnapshotID},
+		{stage: pipeline.StageVerification, expectation: ExpectVerificationID},
 		{stage: pipeline.StageRestore, expectation: ExpectRestoreSnapshotID},
 	}
 	for _, test := range tests {
@@ -59,12 +59,28 @@ func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {
 			t.Errorf("backup script does not reference %s", variable)
 		}
 	}
+	if strings.Contains(backup, "RESTORE_ONLY") {
+		t.Errorf("backup script still contains restore-only no-op behavior")
+	}
 	restore := Script(pipeline.StageRestore)
 	if !strings.Contains(restore, `SNAPSHOT_ID="$RESTIC_SNAPSHOT_ID"`) {
 		t.Errorf("restore script does not read the validated selector from RESTIC_SNAPSHOT_ID")
 	}
 	if strings.Contains(restore, `SNAPSHOT_ID="latest"`) {
 		t.Errorf("restore script contains an interpolated selector")
+	}
+	verification := Script(pipeline.StageVerification)
+	if strings.Contains(verification, "restore latest") || !strings.Contains(verification, `restore "$RESTIC_SNAPSHOT_ID"`) {
+		t.Errorf("verification script does not restore the exact pipeline snapshot ID")
+	}
+	for stage, script := range map[pipeline.Stage]string{
+		pipeline.StageBackup:       Script(pipeline.StageBackup),
+		pipeline.StageVerification: verification,
+		pipeline.StageRestore:      restore,
+	} {
+		if !strings.Contains(script, "/dev/termination-log") {
+			t.Errorf("%s script does not write a structured termination result", stage)
+		}
 	}
 }
 

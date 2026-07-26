@@ -58,15 +58,16 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 
 func observedResource(kind pipeline.ResourceKind, name string, labels, annotations map[string]string) pipeline.ObservedResource {
 	return pipeline.ObservedResource{
-		Kind:           kind,
-		Name:           name,
-		SourcePVC:      relationshipValue(labels, annotations, sourcePVCLabel, kube.AnnotationSourcePVC),
-		PipelineID:     labels[pipelineIDLabel],
-		Operation:      pipeline.Operation(labels[operationLabel]),
-		Stage:          pipeline.Stage(labels[stageLabel]),
-		SnapshotName:   relationshipValue(labels, annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
-		ClonePVCName:   relationshipValue(labels, annotations, clonePVCNameLabel, kube.AnnotationClonePVCName),
-		RestorePVCName: relationshipValue(labels, annotations, restorePVCNameLabel, kube.AnnotationRestorePVCName),
+		Kind:             kind,
+		Name:             name,
+		SourcePVC:        relationshipValue(labels, annotations, sourcePVCLabel, kube.AnnotationSourcePVC),
+		PipelineID:       labels[pipelineIDLabel],
+		Operation:        pipeline.Operation(labels[operationLabel]),
+		Stage:            pipeline.Stage(labels[stageLabel]),
+		SnapshotName:     relationshipValue(labels, annotations, snapshotNameLabel, kube.AnnotationSnapshotName),
+		ClonePVCName:     relationshipValue(labels, annotations, clonePVCNameLabel, kube.AnnotationClonePVCName),
+		RestorePVCName:   relationshipValue(labels, annotations, restorePVCNameLabel, kube.AnnotationRestorePVCName),
+		ResticSnapshotID: relationshipValue(labels, annotations, kube.LabelResticSnapshotID, kube.AnnotationResticSnapshotID),
 	}
 }
 

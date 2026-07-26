@@ -30,6 +30,13 @@ const (
 	restoreTriggerAnnotation       = kube.AnnotationRestoreTrigger
 	lastRestoreTimestampAnnotation = kube.AnnotationLastRestoreTimestamp
 	lastRestoreSnapshotAnnotation  = kube.AnnotationLastRestoreSnapshot
+	lastRestoreStatusAnnotation    = kube.AnnotationLastRestoreStatus
+	lastRestoreOperationAnnotation = kube.AnnotationLastRestoreOperation
+	lastBackupSnapshotAnnotation   = kube.AnnotationLastBackupSnapshot
+	lastAttemptAtAnnotation        = kube.AnnotationLastAttemptTimestamp
+	lastAttemptStatusAnnotation    = kube.AnnotationLastAttemptStatus
+	lastAttemptOperationAnnotation = kube.AnnotationLastAttemptOperation
+	lastAttemptPipelineAnnotation  = kube.AnnotationLastAttemptPipelineID
 )
 
 type PVCSettings struct {

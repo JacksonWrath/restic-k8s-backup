@@ -189,9 +189,15 @@ stateDiagram-v2
 - **Detecting Completed Jobs**: If a runner Job is already complete, the resumed orchestrator reads its exact outcome and retries durable finalization before considering cleanup. Completed evidence is not discarded merely because the Job stopped running.
 - **Independent Finalization per PVC**: Each PVC pipeline is independent. Once one pipeline has a durable result, its owned ephemeral resources can be cleaned up without waiting for other PVCs. A failed finalization preserves that pipeline's evidence.
 - **Durable Run Tracking**: Before successful cleanup, the orchestrator stamps a state marker on the **Source PVC** using annotations:
+  - `backup.restic.io/last-attempt-timestamp: <rfc3339-timestamp>`
+  - `backup.restic.io/last-attempt-status: <Succeeded | Failed | VerificationFailed | BootstrapRequired | SafetyLockRejected>`
+  - `backup.restic.io/last-attempt-operation: <backup | restore | bootstrap-restore>`
+  - `backup.restic.io/last-attempt-pipeline-id: <pipeline-identity>`
   - `backup.restic.io/last-backup-run: <orchestrator-job-name>` (the parent execution Job ID, e.g., `backup-orchestrator-28634120`)
   - `backup.restic.io/last-backup-timestamp: <rfc3339-timestamp>`
   - `backup.restic.io/last-backup-status: "Succeeded"`
+  - `backup.restic.io/last-backup-snapshot: <exact-restic-snapshot-id>`
+  - Restore outcomes use separate `last-restore-*` annotations and never imply backup success.
   
   When the orchestrator starts, it combines durable source PVC metadata with explicitly related Kubernetes resources to reconstruct the pipeline. Multiple candidates are not resolved by creation time or a "newest wins" rule; conflicting or incomplete groups produce a `NeedsAttention` outcome.
 
@@ -201,6 +207,16 @@ adopted into a new pipeline by name or creation time. Before deploying across
 that boundary, remove those legacy ephemeral resources with explicit managed
 resource cleanup; compatible resources that already carry a pipeline identity
 remain resumable.
+
+### Failed Verification Recovery
+
+A failed verification is durably recorded but is not a successful backup. The
+orchestrator retains the full pipeline evidence group and reports the same
+failure on restart. Operators inspect the backup/verification Jobs and the two
+derived PVCs, correct the cause, and run explicit managed-resource cleanup.
+The next normal run then creates a new pipeline. This avoids both silently
+accepting an unverified snapshot and accidentally reconstructing an incomplete
+pipeline after partial cleanup.
 
 ### Signal Handling & Graceful Shutdown
 If the Go orchestrator receives a termination signal (`SIGINT`, `SIGTERM`), it stops starting new work and does not terminate an active runner merely because observation was canceled. It detaches from log streams and leaves Kubernetes resources available for reconstruction. Any intentional cancellation cleanup uses an ownership-aware, bounded context derived with `context.WithoutCancel`.

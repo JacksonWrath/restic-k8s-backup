@@ -11,9 +11,14 @@ import (
 type Operation string
 
 const (
-	OperationBackup  Operation = "backup"
-	OperationRestore Operation = "restore"
+	OperationBackup           Operation = "backup"
+	OperationRestore          Operation = "restore"
+	OperationBootstrapRestore Operation = "bootstrap-restore"
 )
+
+func IsRestoreOperation(operation Operation) bool {
+	return operation == OperationRestore || operation == OperationBootstrapRestore
+}
 
 type Stage string
 

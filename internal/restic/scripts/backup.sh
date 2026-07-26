@@ -5,10 +5,6 @@ if restic -r "$RESTIC_REPOSITORY" cat config >/dev/null 2>&1; then
   REPO_EXISTS=true
 fi
 if [ "$REPO_EXISTS" = "false" ]; then
-  if [ "${RESTORE_ONLY:-false}" = "true" ]; then
-    echo "Restore-only mode and repository does not exist. Skipping backup."
-    exit "$RESTIC_EXIT_SUCCESS"
-  fi
   echo "Initializing new restic repository..."
   restic -r "$RESTIC_REPOSITORY" init
 elif [ "${CHECK_EMPTY_SAFETY:-false}" = "true" ]; then
@@ -27,9 +23,12 @@ elif [ "${CHECK_EMPTY_SAFETY:-false}" = "true" ]; then
     exit "$RESTIC_EXIT_REPOSITORY_EXISTS_NOT_EMPTY"
   fi
 fi
-if [ "${RESTORE_ONLY:-false}" = "true" ]; then
-  echo "Restore-only mode: skipping backup execution."
-  exit "$RESTIC_EXIT_SUCCESS"
+BACKUP_OUTPUT=$(restic -r "$RESTIC_REPOSITORY" backup /data --host "$RESTIC_HOST" --tag "$TARGET_NS" --tag "$TARGET_PVC" --json)
+printf '%s\n' "$BACKUP_OUTPUT"
+SNAPSHOT_ID=$(printf '%s\n' "$BACKUP_OUTPUT" | sed -n 's/.*"snapshot_id":"\([^"]*\)".*/\1/p' | tail -n 1)
+if [ -z "$SNAPSHOT_ID" ]; then
+  echo "restic backup succeeded without reporting a snapshot ID" >&2
+  exit "$RESTIC_EXIT_FAILURE"
 fi
-restic -r "$RESTIC_REPOSITORY" backup /data --host "$RESTIC_HOST" --tag "$TARGET_NS" --tag "$TARGET_PVC"
 restic -r "$RESTIC_REPOSITORY" forget --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --prune
+printf '{"version":1,"stage":"backup","outcome":"succeeded","snapshotId":"%s"}\n' "$SNAPSHOT_ID" > /dev/termination-log

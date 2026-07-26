@@ -6,7 +6,7 @@ if [ "${MUTATE_VERIFICATION_SNAPSHOT:-false}" = "true" ]; then
 fi
 rm -rf /restore-target/data
 mkdir -p /restore-target
-restic -r "$RESTIC_REPOSITORY" restore latest --target /restore-target
+restic -r "$RESTIC_REPOSITORY" restore "$RESTIC_SNAPSHOT_ID" --target /restore-target
 if [ ! -d /restore-target/data ]; then
   echo "restic restore did not recreate /restore-target/data" >&2
   exit "$RESTIC_EXIT_FAILURE"
@@ -15,3 +15,4 @@ if ! diff -qr /snapshot /restore-target/data; then
   echo "[RESTORE_VERIFICATION_FAILED] restored data does not match snapshot marker" >&2
   exit "$RESTIC_EXIT_VERIFICATION_MISMATCH"
 fi
+printf '{"version":1,"stage":"verify","outcome":"succeeded","snapshotId":"%s"}\n' "$RESTIC_SNAPSHOT_ID" > /dev/termination-log

@@ -12,6 +12,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -27,7 +28,10 @@ func TestReconcileCompletedBackupPreservesEvidenceWhenFinalizationFails(t *testi
 	t.Parallel()
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	client := fake.NewSimpleClientset(pvc)
+	client := fake.NewSimpleClientset(pvc, terminatedRunnerPod(
+		"backup-pod", pvc.Namespace, "backup", "restic", 0,
+		`{"version":1,"stage":"backup","outcome":"succeeded","snapshotId":"abc123"}`,
+	))
 	client.PrependReactor("patch", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("injected patch failure")
 	})
@@ -54,6 +58,53 @@ func TestReconcileCompletedBackupPreservesEvidenceWhenFinalizationFails(t *testi
 		if action.GetVerb() == "delete" {
 			t.Fatalf("completed evidence was deleted after failed finalization: %s %s", action.GetVerb(), action.GetResource().Resource)
 		}
+	}
+}
+
+func TestRestoreFinalizationDoesNotStampBackupSuccess(t *testing.T) {
+	t.Parallel()
+
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	client := fake.NewSimpleClientset(pvc)
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, nil),
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	state, err := pipeline.Ready(pipeline.Identity{
+		SourcePVC: pvc.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationBootstrapRestore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := restic.RunnerResult{SnapshotID: "restic-snapshot-id", Outcome: pipeline.OutcomeSucceeded}
+	if err := o.persistRestoreAttempt(context.Background(), pvc, state, result, true); err != nil {
+		t.Fatalf("persistRestoreAttempt returned error: %v", err)
+	}
+
+	updated, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Annotations[lastRestoreSnapshotAnnotation] != result.SnapshotID || updated.Annotations[lastRestoreStatusAnnotation] != attemptSucceeded {
+		t.Fatalf("restore result was not recorded separately: %#v", updated.Annotations)
+	}
+	for _, key := range []string{lastBackupAtAnnotation, lastBackupStatusAnnotation, lastBackupSnapshotAnnotation} {
+		if _, found := updated.Annotations[key]; found {
+			t.Fatalf("restore finalization stamped backup annotation %s: %#v", key, updated.Annotations)
+		}
+	}
+}
+
+func terminatedRunnerPod(name, namespace, jobName, containerName string, exitCode int32, message string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: map[string]string{"job-name": jobName}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: containerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: exitCode,
+				Message:  message,
+			}},
+		}}},
 	}
 }
 
@@ -174,6 +225,39 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 	}
 }
 
+func TestRestoreOnlyStartsBootstrapRestoreInsteadOfBackup(t *testing.T) {
+	t.Parallel()
+
+	client := fake.NewSimpleClientset()
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, nil),
+		config: config.Config{
+			RestoreOnly: true,
+			ResticImage: "restic:test",
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	state := pipeline.Reconstruct(pvc.Name, false, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := o.reconcilePVC(ctx, pvc, state); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reconcilePVC error = %v, want canceled after runner creation", err)
+	}
+
+	jobs, err := client.BatchV1().Jobs(pvc.Namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("created Jobs = %d, want one restore Job", len(jobs.Items))
+	}
+	job := jobs.Items[0]
+	if job.Labels[stageLabel] != string(pipeline.StageRestore) || job.Labels[operationLabel] != string(pipeline.OperationBootstrapRestore) {
+		t.Fatalf("restore-only created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[operationLabel])
+	}
+}
+
 func TestRunRestoreJobPassesValidatedSelectorThroughEnvironment(t *testing.T) {
 	t.Parallel()
 
@@ -205,6 +289,36 @@ func TestRunRestoreJobPassesValidatedSelectorThroughEnvironment(t *testing.T) {
 		}
 	}
 	t.Fatalf("RESTIC_SNAPSHOT_ID=abc123 not found in restore Job environment: %#v", container.Env)
+}
+
+func TestRunVerificationJobUsesExactBackupSnapshotID(t *testing.T) {
+	t.Parallel()
+
+	client := fake.NewSimpleClientset()
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, nil),
+		config:     config.Config{ResticImage: "restic:test"},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{PipelineID: "pipeline-1", SourcePVC: pvc.Name, Operation: pipeline.OperationBackup}
+	if err := o.runRestoreVerificationJob(context.Background(), pvc, identity, "kube-snapshot", "clone", "restic-snapshot-id", "verify-pvc", "verify-job"); err != nil {
+		t.Fatalf("runRestoreVerificationJob returned error: %v", err)
+	}
+
+	job, err := client.BatchV1().Jobs(pvc.Namespace).Get(context.Background(), "verify-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := job.Annotations[kube.AnnotationResticSnapshotID]; got != "restic-snapshot-id" {
+		t.Fatalf("verification Job snapshot annotation = %q", got)
+	}
+	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "RESTIC_SNAPSHOT_ID" && env.Value == "restic-snapshot-id" {
+			return
+		}
+	}
+	t.Fatalf("verification Job does not receive exact Restic snapshot ID")
 }
 
 func TestResticRepositoryPathUsesNFSShareRoot(t *testing.T) {

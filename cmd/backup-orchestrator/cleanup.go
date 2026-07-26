@@ -47,8 +47,12 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 	}
 
 	if state.BackupJobName() != "" {
-		if err := o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.BackupJobName(), backupOwnership); err != nil {
-			return fmt.Errorf("delete backup Job %s: %w", state.BackupJobName(), err)
+		if opts.PreserveVerificationArtifacts {
+			o.logger.Warn("preserving backup Job supporting failed verification", "namespace", namespace, "job", state.BackupJobName())
+		} else {
+			if err := o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.BackupJobName(), backupOwnership); err != nil {
+				return fmt.Errorf("delete backup Job %s: %w", state.BackupJobName(), err)
+			}
 		}
 	}
 

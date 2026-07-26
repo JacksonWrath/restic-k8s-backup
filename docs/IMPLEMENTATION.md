@@ -16,6 +16,7 @@ The project layout separates the Go implementation from the deployment configura
   - State detection and reconstruction ([orchestrator_state.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_state.go))
   - Kubernetes resource creation ([orchestrator_resources.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_resources.go))
   - Restic Job definition and execution ([orchestrator_job.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_job.go))
+  - Transactional source-PVC finalization ([orchestrator_finalization.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_finalization.go))
   - Active resources cleanups ([cleanup.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/cleanup.go))
   - Helper functions ([orchestrator_helpers.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_helpers.go))
   - Types and labels configuration ([orchestrator_types.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_types.go))
@@ -97,14 +98,21 @@ When `RESTORE_VERIFICATION_INTERVAL` is configured and a PVC's `backup.restic.io
 4. After comparison succeeds, persist backup and verification success metadata on the source PVC, including the exact snapshot identity.
 5. Only after durable finalization succeeds, delete the backup Job, verification Job, clone PVC, verification PVC, and VolumeSnapshot.
 
-If verification fails, the orchestrator reports an explicit failed outcome and preserves the verification artifacts for inspection; Phase 6 of the refactoring plan owns the final retry/recovery transition. If durable finalization itself fails, the completed Jobs and related evidence remain so a restart can retry finalization without rerunning Restic.
+If verification fails, the orchestrator records `VerificationFailed` as the
+latest attempt and preserves the complete pipeline evidence group: backup and
+verification Jobs, clone PVC, verification PVC, and VolumeSnapshot. Subsequent
+runs reconstruct the same failed result rather than rerunning Restic. Inspect
+the retained artifacts, correct the underlying problem, then run
+`--cleanup-managed-resources`; the next normal run starts a fresh backup and
+verification pipeline. If durable finalization itself fails, the same evidence
+remains so a restart can retry the PVC patch before any cleanup.
 
 ### Safety Check and Auto-Restoration
 To prevent data loss on cluster recreate:
 1. When a targeted PVC lacks backup annotations, the bootstrap workflow checks whether a Restic repository exists and whether the source clone is empty (ignoring `lost+found`). This probe is not a successful backup.
 2. Bootstrap restore and normal backup remain distinct operations with distinct durable outcomes.
 3. If the repository exists:
-   - If the PVC is empty, the orchestrator resolves the selected Restic snapshot to an exact ID, records that identity durably, and triggers a Restore Job.
+   - If the PVC is empty, the orchestrator records a bootstrap-required backup attempt and starts a distinct bootstrap Restore Job. The Job resolves `latest` to an exact Restic snapshot ID, and the orchestrator records that restore identity durably before deleting the Job.
    - If the PVC is not empty, the orchestrator fails with a safety-lock outcome, preventing overwrites.
 4. You can pass `--restore-only` CLI parameter (or `restoreOnly: true` in tanka) to make the orchestrator run in restore-only mode, only processing these restores and skipping regular backups.
 
