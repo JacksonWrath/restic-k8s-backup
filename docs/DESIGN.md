@@ -232,8 +232,9 @@ Rather than defining inline NFS mounts in every runner Job, the orchestrator ens
 
 - Normal runs ensure, validate, and reuse the NFS PV/PVC; they do not delete it when a pipeline or orchestrator run finishes.
 - Existing resources are reusable only when their management metadata and relevant immutable configuration match the requested server, share, CSI driver, PV/PVC relationship, and namespace.
-- A same-named unmanaged resource or incompatible managed resource causes a clear error. It is never adopted, rebound, modified, or deleted implicitly.
-- NFS infrastructure is removed only by explicit managed-resource cleanup. That cleanup validates ownership and preserves the resources if pod listing or active-mount inspection fails.
+- A same-named unmanaged resource or incompatible managed resource causes a clear error and remains untouched. Reconciliation reads and validates both sides of the pair before creating a missing resource or changing binding metadata.
+- A stale claim UID may be cleared only on a proven-compatible managed PV after the paired PVC has also passed validation; a matching name alone is never sufficient.
+- NFS infrastructure is removed only by explicit managed-resource cleanup. That cleanup prevalidates ownership of the full pair and preserves the resources if resource reads, Pod listing, or active-mount inspection fails. A terminating non-terminal Pod is still considered active.
 
 ### Repository Layout
 A separate Restic repository is established for every target PVC to ensure isolation and performance:
@@ -271,7 +272,7 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 | API Group | Resources | Verbs | Reason |
 | --- | --- | --- | --- |
 | `""` (Core) | `persistentvolumeclaims` | `get`, `list`, `create`, `patch`, `update`, `delete` | Finalize source metadata and manage derived and NFS claims |
-| `""` (Core) | `persistentvolumes` | `get`, `list`, `create`, `delete` | Ensure and explicitly clean up managed NFS volumes |
+| `""` (Core) | `persistentvolumes` | `get`, `list`, `create`, `update`, `delete` | Ensure, repair a proven stale claim UID, and explicitly clean up managed NFS volumes |
 | `""` (Core) | `namespaces` | `get`, `list` | Discover target namespaces |
 | `""` (Core) | `secrets` | `get` | Fetch Restic repository passwords |
 | `""` (Core) | `pods`, `pods/log` | `get`, `list`, `delete` | Monitor runner Pods, fetch logs, and perform owned cleanup |

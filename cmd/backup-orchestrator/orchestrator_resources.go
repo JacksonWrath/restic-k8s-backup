@@ -10,8 +10,6 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	corev1 "k8s.io/api/core/v1"
-	apiresource "k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func (o *Orchestrator) createSnapshot(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, identity pipeline.Identity, snapshotName string) error {
@@ -101,7 +99,7 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 	nfsPvcMap := make(map[string]string)
 	if o.config.DryRun {
 		for _, ns := range targetNamespaces {
-			nfsPvcMap[ns] = "backup-nfs-pvc"
+			nfsPvcMap[ns] = kube.NFSClaimName
 		}
 		return nfsPvcMap, nil
 	}
@@ -112,85 +110,19 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 	}
 
 	for _, ns := range targetNamespaces {
-		pvName := "backup-nfs-pv-" + ns
-		pvcName := "backup-nfs-pvc"
+		pvName := kube.NFSPVName(ns)
+		pvcName := kube.NFSClaimName
 
 		o.logger.Info("ensuring static NFS PV and PVC", "namespace", ns, "pv", pvName, "pvc", pvcName, "server", o.config.NFSServer, "share", sharePath)
 
-		var pvSource corev1.PersistentVolumeSource
-		if strings.EqualFold(o.config.NFSCSIDriver, "hostPath") || strings.EqualFold(o.config.NFSCSIDriver, "hostpath") {
-			dirOrCreate := corev1.HostPathDirectoryOrCreate
-			pvSource = corev1.PersistentVolumeSource{
-				HostPath: &corev1.HostPathVolumeSource{
-					Path: sharePath,
-					Type: &dirOrCreate,
-				},
-			}
-		} else {
-			pvSource = corev1.PersistentVolumeSource{
-				CSI: &corev1.CSIPersistentVolumeSource{
-					Driver:       o.config.NFSCSIDriver,
-					VolumeHandle: pvName,
-					VolumeAttributes: map[string]string{
-						"server": o.config.NFSServer,
-						"share":  sharePath,
-					},
-				},
-			}
-		}
-
-		pv := &corev1.PersistentVolume{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: pvName,
-				Labels: map[string]string{
-					managedByLabel:      managedByValue,
-					orchestratedByLabel: "restic-backup-orchestrator",
-					stageLabel:          string(pipeline.StageNFS),
-				},
-			},
-			Spec: corev1.PersistentVolumeSpec{
-				Capacity: corev1.ResourceList{
-					corev1.ResourceStorage: apiresource.MustParse("100Ti"),
-				},
-				AccessModes: []corev1.PersistentVolumeAccessMode{
-					corev1.ReadWriteMany,
-				},
-				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
-				StorageClassName:              "manual",
-				ClaimRef: &corev1.ObjectReference{
-					Namespace: ns,
-					Name:      pvcName,
-				},
-				PersistentVolumeSource: pvSource,
-			},
-		}
-
-		storageClass := "manual"
-		pvc := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      pvcName,
-				Namespace: ns,
-				Labels: map[string]string{
-					managedByLabel:      managedByValue,
-					orchestratedByLabel: "restic-backup-orchestrator",
-					stageLabel:          string(pipeline.StageNFS),
-				},
-			},
-			Spec: corev1.PersistentVolumeClaimSpec{
-				AccessModes: []corev1.PersistentVolumeAccessMode{
-					corev1.ReadWriteMany,
-				},
-				Resources: corev1.VolumeResourceRequirements{
-					Requests: corev1.ResourceList{
-						corev1.ResourceStorage: apiresource.MustParse("100Ti"),
-					},
-				},
-				StorageClassName: &storageClass,
-				VolumeName:       pvName,
-			},
-			Status: corev1.PersistentVolumeClaimStatus{
-				Phase: corev1.ClaimBound,
-			},
+		pv, pvc, err := kube.BuildNFSResources(kube.NFSInfrastructureSpec{
+			Namespace: ns,
+			Server:    o.config.NFSServer,
+			Share:     sharePath,
+			CSIDriver: o.config.NFSCSIDriver,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build static NFS PV/PVC for namespace %s: %w", ns, err)
 		}
 
 		if err := o.kubeClient.EnsureNFSResources(ctx, pv, pvc); err != nil {
@@ -214,8 +146,8 @@ func (o *Orchestrator) cleanupAllNFSVolumes(ctx context.Context, targetNamespace
 
 	var cleanupErrs error
 	for _, ns := range targetNamespaces {
-		pvName := "backup-nfs-pv-" + ns
-		pvcName := "backup-nfs-pvc"
+		pvName := kube.NFSPVName(ns)
+		pvcName := kube.NFSClaimName
 		activePod, err := o.kubeClient.CleanupNFSResources(cleanupCtx, ns, pvName, pvcName)
 		if err != nil {
 			cleanupErrs = errors.Join(cleanupErrs, err)

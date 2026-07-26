@@ -127,7 +127,7 @@ local defaults = {
       {
         apiGroups: [''],
         resources: ['persistentvolumes'],
-        verbs: ['get', 'list', 'create', 'delete'],
+        verbs: ['get', 'list', 'create', 'update', 'delete'],
       },
       {
         apiGroups: [''],

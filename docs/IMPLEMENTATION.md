@@ -46,7 +46,7 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
 - `--max-concurrent-jobs`: Maximum active Restic backup, verification, and restore Jobs. Jobs discovered during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
-- `--cleanup-managed-resources`: Runs explicit, ownership-validated cleanup of resources managed by the orchestrator, including stable NFS infrastructure, and exits. Same-named unmanaged resources are left untouched.
+- `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It deletes owned pipeline artifacts, then removes stable managed NFS infrastructure only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
 Configuration is validated before Kubernetes clients are created. Retention values must be non-negative, `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode.
@@ -78,7 +78,7 @@ The CronJob keeps `spec.concurrencyPolicy: Forbid` so scheduled orchestrator run
 
 ### Stable NFS Infrastructure
 
-For every target namespace, normal execution ensures or validates a managed static NFS PV/PVC pair and reuses it across runs. These resources are not ephemeral pipeline artifacts and are not deleted at the end of a normal run. A resource is reusable only when its ownership metadata and relevant immutable configuration match; same-named unmanaged or incompatible resources cause an error and remain untouched. Removal happens only through `--cleanup-managed-resources`, and a failed ownership or active-mount check fails closed.
+For every target namespace, normal execution ensures or validates a managed static NFS PV/PVC pair and reuses it across runs. These resources are not ephemeral pipeline artifacts and are not deleted at the end of a normal run. Reconciliation preflights both names before creating either missing resource or repairing a stale binding UID. A resource is reusable only when its ownership metadata and relevant immutable configuration match; same-named unmanaged or incompatible resources cause an actionable error and remain untouched. A stale claim UID is cleared only on a proven-compatible managed PV after the paired PVC has also passed validation. Removal happens only through `--cleanup-managed-resources`, and ownership, resource-read, Pod-list, or active-mount uncertainty fails closed.
 
 ---
 

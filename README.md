@@ -165,6 +165,12 @@ If you have annotated one or more PVCs with a restore trigger (e.g. `backup.rest
    ```
 3. Set `restoreOnly: false` and re-deploy to revert back to standard scheduling.
 
+### 3. Explicit Managed-Resource Cleanup
+
+Cleanup is a separate maintenance operation, not part of a successful backup run. Invoke the orchestrator image as a one-off Job using its normal ServiceAccount and the `--cleanup-managed-resources` flag. Add `--namespace=<target-namespace>` to restrict cleanup; without it, the command scans every namespace allowed by RBAC.
+
+The command deletes owned pipeline artifacts and then removes each stable managed NFS PV/PVC pair only when both resources pass ownership validation and no active Pod may still mount the claim. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
+
 ---
 
 ## Restore Walkthrough

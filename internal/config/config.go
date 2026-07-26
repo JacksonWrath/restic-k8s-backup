@@ -199,7 +199,7 @@ func newFlagSet(cfg *Config, output io.Writer) *flag.FlagSet {
 	flags.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error.")
 	flags.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flags.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
-	flags.BoolVar(&cfg.CleanupManagedResources, "cleanup-managed-resources", false, "Clean up all resources managed/created by the orchestrator and exit.")
+	flags.BoolVar(&cfg.CleanupManagedResources, "cleanup-managed-resources", false, "Explicitly delete owned pipeline resources and unused managed NFS infrastructure in the target scope, then exit.")
 	return flags
 }
 

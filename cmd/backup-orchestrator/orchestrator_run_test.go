@@ -333,7 +333,7 @@ func TestResticRepositoryPathUsesNFSShareRoot(t *testing.T) {
 	}
 }
 
-func TestEnsureAndCleanupNFSVolumes(t *testing.T) {
+func TestEnsureReuseAndExplicitCleanupNFSVolumes(t *testing.T) {
 	t.Parallel()
 
 	client := fake.NewSimpleClientset()
@@ -393,7 +393,7 @@ func TestCleanupAllManagedResources(t *testing.T) {
 		&corev1.PersistentVolume{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   "backup-nfs-pv-ns-1",
-				Labels: map[string]string{managedByLabel: managedByValue},
+				Labels: map[string]string{managedByLabel: managedByValue, stageLabel: string(pipeline.StageNFS)},
 			},
 		},
 		&corev1.PersistentVolume{
@@ -406,7 +406,7 @@ func TestCleanupAllManagedResources(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "backup-nfs-pvc",
 				Namespace: "ns-1",
-				Labels:    map[string]string{managedByLabel: managedByValue},
+				Labels:    map[string]string{managedByLabel: managedByValue, stageLabel: string(pipeline.StageNFS)},
 			},
 		},
 		&corev1.PersistentVolumeClaim{

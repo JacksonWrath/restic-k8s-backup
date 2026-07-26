@@ -3,102 +3,187 @@ package kube
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+const (
+	NFSClaimName        = "backup-nfs-pvc"
+	nfsPVNamePrefix     = "backup-nfs-pv-"
+	nfsStorageClassName = "manual"
+	nfsCapacity         = "100Ti"
+)
+
+type NFSInfrastructureSpec struct {
+	Namespace string
+	Server    string
+	Share     string
+	CSIDriver string
+}
+
+func NFSPVName(namespace string) string {
+	return nfsPVNamePrefix + namespace
+}
+
+// BuildNFSResources renders the stable, statically bound NFS infrastructure
+// for one target namespace. HostPath remains supported for the minikube smoke
+// environment; normal deployments use the configured NFS CSI driver.
+func BuildNFSResources(spec NFSInfrastructureSpec) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim, error) {
+	if spec.Namespace == "" {
+		return nil, nil, fmt.Errorf("NFS namespace is required")
+	}
+	if spec.Share == "" {
+		return nil, nil, fmt.Errorf("NFS share path is required")
+	}
+	if spec.CSIDriver == "" {
+		return nil, nil, fmt.Errorf("NFS CSI driver is required")
+	}
+
+	pvName := NFSPVName(spec.Namespace)
+	labels := map[string]string{
+		LabelManagedBy:      ManagedByValue,
+		LabelOrchestratedBy: SafeLabelValue("restic-backup-orchestrator"),
+		LabelStage:          string(pipeline.StageNFS),
+		LabelNFSPVName:      SafeLabelValue(pvName),
+		LabelNFSPVCName:     SafeLabelValue(NFSClaimName),
+	}
+
+	var source corev1.PersistentVolumeSource
+	if strings.EqualFold(spec.CSIDriver, "hostPath") {
+		dirOrCreate := corev1.HostPathDirectoryOrCreate
+		source.HostPath = &corev1.HostPathVolumeSource{Path: spec.Share, Type: &dirOrCreate}
+	} else {
+		if spec.Server == "" {
+			return nil, nil, fmt.Errorf("NFS server is required for CSI driver %q", spec.CSIDriver)
+		}
+		source.CSI = &corev1.CSIPersistentVolumeSource{
+			Driver:       spec.CSIDriver,
+			VolumeHandle: pvName,
+			VolumeAttributes: map[string]string{
+				"server": spec.Server,
+				"share":  spec.Share,
+			},
+		}
+	}
+
+	volumeMode := corev1.PersistentVolumeFilesystem
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: pvName, Labels: copyStringMap(labels)},
+		Spec: corev1.PersistentVolumeSpec{
+			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: apiresource.MustParse(nfsCapacity)},
+			AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+			StorageClassName:              nfsStorageClassName,
+			VolumeMode:                    &volumeMode,
+			ClaimRef: &corev1.ObjectReference{
+				Namespace: spec.Namespace,
+				Name:      NFSClaimName,
+			},
+			PersistentVolumeSource: source,
+		},
+	}
+
+	storageClass := nfsStorageClassName
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: NFSClaimName, Namespace: spec.Namespace, Labels: copyStringMap(labels)},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: apiresource.MustParse(nfsCapacity)}},
+			StorageClassName: &storageClass,
+			VolumeName:       pvName,
+			VolumeMode:       &volumeMode,
+		},
+		// The API server owns status. This initial value is ignored by a real
+		// create and lets the client-go fake model immediate static binding.
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	return pv, pvc, nil
+}
+
 // EnsureNFSResources creates or validates one namespace's stable NFS PV/PVC
-// pair, including the legacy stale claimRef recovery needed after PVC deletion.
+// pair. Both name-collision checks complete before anything is created or a
+// stale, proven-managed claimRef is repaired.
 func (c *Client) EnsureNFSResources(ctx context.Context, expectedPV *corev1.PersistentVolume, expectedPVC *corev1.PersistentVolumeClaim) error {
 	if expectedPV == nil || expectedPVC == nil {
 		return fmt.Errorf("NFS PV and PVC are required")
 	}
+	if err := validateExpectedNFSPair(expectedPV, expectedPVC); err != nil {
+		return err
+	}
+
 	volumes := c.typed.CoreV1().PersistentVolumes()
-	existingPV, err := volumes.Get(ctx, expectedPV.Name, metav1.GetOptions{})
-	if err == nil && existingPV.DeletionTimestamp != nil {
-		if err := poll(ctx, time.Second, func() (bool, error) {
-			_, getErr := volumes.Get(ctx, expectedPV.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(getErr) {
-				return true, nil
-			}
-			return false, getErr
-		}); err != nil {
-			return fmt.Errorf("wait for terminating NFS PV %s: %w", expectedPV.Name, err)
-		}
-		existingPV = nil
-		err = apierrors.NewNotFound(corev1.Resource("persistentvolumes"), expectedPV.Name)
+	claims := c.typed.CoreV1().PersistentVolumeClaims(expectedPVC.Namespace)
+
+	existingPV, err := waitForNFSObject(ctx, expectedPV.Name, volumes.Get)
+	if err != nil {
+		return fmt.Errorf("inspect NFS PV %s: %w", expectedPV.Name, err)
 	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("get NFS PV %s: %w", expectedPV.Name, err)
+	existingPVC, err := waitForNFSObject(ctx, expectedPVC.Name, claims.Get)
+	if err != nil {
+		return fmt.Errorf("inspect NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, err)
 	}
-	if apierrors.IsNotFound(err) {
-		created, createErr := volumes.Create(ctx, expectedPV, metav1.CreateOptions{})
-		if createErr != nil && !apierrors.IsAlreadyExists(createErr) {
-			return fmt.Errorf("create NFS PV %s: %w", expectedPV.Name, createErr)
+
+	// This is deliberately a read-only preflight across the pair. An
+	// incompatible PVC must not cause a valid PV claimRef to be rewritten, and
+	// an incompatible PV must not leave behind a newly created PVC.
+	if existingPV != nil {
+		if err := validateExistingNFSPV(existingPV, expectedPV); err != nil {
+			return err
 		}
-		if apierrors.IsAlreadyExists(createErr) {
-			created, err = volumes.Get(ctx, expectedPV.Name, metav1.GetOptions{})
+	}
+	if existingPVC != nil {
+		if err := validateExistingNFSPVC(existingPVC, expectedPVC); err != nil {
+			return err
+		}
+	}
+
+	if existingPV == nil {
+		existingPV, err = volumes.Create(ctx, expectedPV, metav1.CreateOptions{})
+		if err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create NFS PV %s: %w", expectedPV.Name, err)
+		}
+		if apierrors.IsAlreadyExists(err) {
+			existingPV, err = volumes.Get(ctx, expectedPV.Name, metav1.GetOptions{})
 			if err != nil {
 				return fmt.Errorf("get concurrently created NFS PV %s: %w", expectedPV.Name, err)
 			}
-			if err := validateExpectedMetadata(created, expectedPV); err != nil {
-				return fmt.Errorf("validate concurrently created NFS PV %s: %w", expectedPV.Name, err)
+			if err := validateExistingNFSPV(existingPV, expectedPV); err != nil {
+				return err
 			}
-			if !compatiblePVSpec(expectedPV.Spec, created.Spec) {
-				return fmt.Errorf("concurrently created NFS PV %s has incompatible spec", expectedPV.Name)
-			}
-		}
-		if created == nil {
-			return fmt.Errorf("create NFS PV %s returned no object", expectedPV.Name)
-		}
-		existingPV = created
-	} else {
-		if err := validateExpectedMetadata(existingPV, expectedPV); err != nil {
-			return fmt.Errorf("validate existing NFS PV %s: %w", expectedPV.Name, err)
-		}
-		if !compatiblePVSpec(expectedPV.Spec, existingPV.Spec) {
-			return fmt.Errorf("existing NFS PV %s has incompatible spec", expectedPV.Name)
 		}
 	}
 
-	claims := c.typed.CoreV1().PersistentVolumeClaims(expectedPVC.Namespace)
-	if existingPV.Spec.ClaimRef != nil && existingPV.Spec.ClaimRef.UID != "" {
-		existingPVC, pvcErr := claims.Get(ctx, expectedPVC.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(pvcErr) || (pvcErr == nil && existingPVC.UID != existingPV.Spec.ClaimRef.UID) {
-			copy := existingPV.DeepCopy()
-			copy.Spec.ClaimRef.UID = ""
-			copy.Spec.ClaimRef.ResourceVersion = ""
-			if _, updateErr := volumes.Update(ctx, copy, metav1.UpdateOptions{}); updateErr != nil {
-				return fmt.Errorf("reset stale claimRef on managed NFS PV %s: %w", expectedPV.Name, updateErr)
-			}
-		} else if pvcErr != nil {
-			return fmt.Errorf("get NFS PVC %s/%s for claim validation: %w", expectedPVC.Namespace, expectedPVC.Name, pvcErr)
+	if staleNFSClaimRef(existingPV, existingPVC) {
+		updated := existingPV.DeepCopy()
+		updated.Spec.ClaimRef.UID = ""
+		updated.Spec.ClaimRef.ResourceVersion = ""
+		existingPV, err = volumes.Update(ctx, updated, metav1.UpdateOptions{})
+		if err != nil {
+			return fmt.Errorf("repair stale claimRef on managed NFS PV %s: %w", expectedPV.Name, err)
 		}
 	}
 
-	existingPVC, err := claims.Get(ctx, expectedPVC.Name, metav1.GetOptions{})
-	if err == nil && existingPVC.DeletionTimestamp != nil {
-		if err := poll(ctx, time.Second, func() (bool, error) {
-			_, getErr := claims.Get(ctx, expectedPVC.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(getErr) {
-				return true, nil
-			}
-			return false, getErr
-		}); err != nil {
-			return fmt.Errorf("wait for terminating NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, err)
+	if existingPVC == nil {
+		created, createErr := claims.Create(ctx, expectedPVC, metav1.CreateOptions{})
+		if createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+			return fmt.Errorf("create NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, createErr)
 		}
-		err = apierrors.NewNotFound(corev1.Resource("persistentvolumeclaims"), expectedPVC.Name)
-	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("get NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, err)
-	}
-	if err := c.CreateOrValidatePVC(ctx, expectedPVC); err != nil {
-		return fmt.Errorf("ensure NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, err)
+		if apierrors.IsAlreadyExists(createErr) {
+			created, err = claims.Get(ctx, expectedPVC.Name, metav1.GetOptions{})
+			if err != nil {
+				return fmt.Errorf("get concurrently created NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, err)
+			}
+			if err := validateExistingNFSPVC(created, expectedPVC); err != nil {
+				return err
+			}
+		}
 	}
 	return c.WaitForPVCBound(ctx, expectedPVC.Namespace, expectedPVC.Name, 5*time.Second)
 }
@@ -107,29 +192,57 @@ func compatiblePVSpec(expected, actual corev1.PersistentVolumeSpec) bool {
 	expectedCopy := expected.DeepCopy()
 	actualCopy := actual.DeepCopy()
 	if expectedCopy.ClaimRef != nil {
-		expectedCopy.ClaimRef.UID = ""
-		expectedCopy.ClaimRef.ResourceVersion = ""
+		expectedCopy.ClaimRef = &corev1.ObjectReference{
+			Namespace: expectedCopy.ClaimRef.Namespace,
+			Name:      expectedCopy.ClaimRef.Name,
+		}
 	}
 	if actualCopy.ClaimRef != nil {
-		actualCopy.ClaimRef.UID = ""
-		actualCopy.ClaimRef.ResourceVersion = ""
+		actualCopy.ClaimRef = &corev1.ObjectReference{
+			Namespace: actualCopy.ClaimRef.Namespace,
+			Name:      actualCopy.ClaimRef.Name,
+		}
 	}
-	return apiequality.Semantic.DeepDerivative(*expectedCopy, *actualCopy)
+	defaultPVVolumeMode(expectedCopy)
+	defaultPVVolumeMode(actualCopy)
+	return apiequality.Semantic.DeepEqual(*expectedCopy, *actualCopy)
 }
 
 // CleanupNFSResources fails closed when pod discovery or ownership validation
 // fails. It returns the active pod name when the resources must be preserved.
 func (c *Client) CleanupNFSResources(ctx context.Context, namespace, pvName, pvcName string) (string, error) {
+	ownership := ManagedOwnership(pipeline.StageNFS)
+	pv, err := c.typed.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("get NFS PV %s before cleanup: %w", pvName, err)
+	}
+	if err == nil {
+		if err := validateOwnership(pv, ownership); err != nil {
+			return "", fmt.Errorf("refuse NFS cleanup for PV %s: %w", pvName, err)
+		}
+	}
+	pvc, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("get NFS PVC %s/%s before cleanup: %w", namespace, pvcName, err)
+	}
+	if err == nil {
+		if err := validateOwnership(pvc, ownership); err != nil {
+			return "", fmt.Errorf("refuse NFS cleanup for PVC %s/%s: %w", namespace, pvcName, err)
+		}
+	}
+	if pv == nil && pvc == nil {
+		return "", nil
+	}
+
 	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", fmt.Errorf("list pods before NFS cleanup in namespace %s: %w", namespace, err)
 	}
 	for _, pod := range pods.Items {
-		if pod.DeletionTimestamp == nil && podMountsPVC(&pod, pvcName) {
+		if podMayUsePVC(&pod, pvcName) {
 			return pod.Name, nil
 		}
 	}
-	ownership := ManagedOwnership(pipeline.StageNFS)
 	if err := c.DeletePVC(ctx, namespace, pvcName, ownership, true); err != nil {
 		return "", err
 	}
@@ -139,11 +252,129 @@ func (c *Client) CleanupNFSResources(ctx context.Context, namespace, pvName, pvc
 	return "", nil
 }
 
-func podMountsPVC(pod *corev1.Pod, pvcName string) bool {
+func podMayUsePVC(pod *corev1.Pod, pvcName string) bool {
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return false
+	}
 	for _, volume := range pod.Spec.Volumes {
 		if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == pvcName {
 			return true
 		}
 	}
 	return false
+}
+
+func validateExpectedNFSPair(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) error {
+	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace != pvc.Namespace || pv.Spec.ClaimRef.Name != pvc.Name {
+		return fmt.Errorf("NFS PV %s claimRef must point to PVC %s/%s", pv.Name, pvc.Namespace, pvc.Name)
+	}
+	if pvc.Spec.VolumeName != pv.Name {
+		return fmt.Errorf("NFS PVC %s/%s must bind PV %s", pvc.Namespace, pvc.Name, pv.Name)
+	}
+	if err := validateOwnership(pv, ManagedOwnership(pipeline.StageNFS)); err != nil {
+		return fmt.Errorf("invalid expected NFS PV metadata: %w", err)
+	}
+	if err := validateOwnership(pvc, ManagedOwnership(pipeline.StageNFS)); err != nil {
+		return fmt.Errorf("invalid expected NFS PVC metadata: %w", err)
+	}
+	return nil
+}
+
+func validateExistingNFSPV(actual, expected *corev1.PersistentVolume) error {
+	if err := validateExpectedMetadata(actual, expected); err != nil {
+		return fmt.Errorf("NFS PV name collision %s is not reusable and was left untouched: %w", expected.Name, err)
+	}
+	if !compatiblePVSpec(expected.Spec, actual.Spec) {
+		return fmt.Errorf("managed NFS PV %s has incompatible immutable configuration and was left untouched: got %s; want %s", expected.Name, describePVSpec(actual.Spec), describePVSpec(expected.Spec))
+	}
+	return nil
+}
+
+func validateExistingNFSPVC(actual, expected *corev1.PersistentVolumeClaim) error {
+	if err := validateExpectedMetadata(actual, expected); err != nil {
+		return fmt.Errorf("NFS PVC name collision %s/%s is not reusable and was left untouched: %w", expected.Namespace, expected.Name, err)
+	}
+	expectedSpec := expected.Spec.DeepCopy()
+	actualSpec := actual.Spec.DeepCopy()
+	defaultPVCVolumeMode(expectedSpec)
+	defaultPVCVolumeMode(actualSpec)
+	if !apiequality.Semantic.DeepEqual(*expectedSpec, *actualSpec) {
+		return fmt.Errorf("managed NFS PVC %s/%s has incompatible immutable configuration and was left untouched: got %s; want %s", expected.Namespace, expected.Name, describePVCSpec(actual.Spec), describePVCSpec(expected.Spec))
+	}
+	return nil
+}
+
+func waitForNFSObject[T metav1.Object](ctx context.Context, name string, get func(context.Context, string, metav1.GetOptions) (T, error)) (T, error) {
+	var zero T
+	object, err := get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return zero, nil
+	}
+	if err != nil {
+		return zero, err
+	}
+	if object.GetDeletionTimestamp() == nil {
+		return object, nil
+	}
+	if err := poll(ctx, time.Second, func() (bool, error) {
+		_, getErr := get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) {
+			return true, nil
+		}
+		return false, getErr
+	}); err != nil {
+		return zero, fmt.Errorf("wait for terminating resource %s: %w", name, err)
+	}
+	return zero, nil
+}
+
+func staleNFSClaimRef(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeClaim) bool {
+	if pv == nil || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID == "" {
+		return false
+	}
+	return pvc == nil || pvc.UID != pv.Spec.ClaimRef.UID
+}
+
+func defaultPVVolumeMode(spec *corev1.PersistentVolumeSpec) {
+	if spec.VolumeMode == nil {
+		mode := corev1.PersistentVolumeFilesystem
+		spec.VolumeMode = &mode
+	}
+}
+
+func defaultPVCVolumeMode(spec *corev1.PersistentVolumeClaimSpec) {
+	if spec.VolumeMode == nil {
+		mode := corev1.PersistentVolumeFilesystem
+		spec.VolumeMode = &mode
+	}
+}
+
+func describePVSpec(spec corev1.PersistentVolumeSpec) string {
+	source := "unknown"
+	if spec.CSI != nil {
+		source = fmt.Sprintf("CSI(driver=%q,handle=%q,server=%q,share=%q)", spec.CSI.Driver, spec.CSI.VolumeHandle, spec.CSI.VolumeAttributes["server"], spec.CSI.VolumeAttributes["share"])
+	} else if spec.HostPath != nil {
+		source = fmt.Sprintf("hostPath(path=%q,type=%v)", spec.HostPath.Path, spec.HostPath.Type)
+	}
+	claim := "<nil>"
+	if spec.ClaimRef != nil {
+		claim = spec.ClaimRef.Namespace + "/" + spec.ClaimRef.Name
+	}
+	return fmt.Sprintf("storageClass=%q accessModes=%v reclaimPolicy=%q claimRef=%s source=%s", spec.StorageClassName, spec.AccessModes, spec.PersistentVolumeReclaimPolicy, claim, source)
+}
+
+func describePVCSpec(spec corev1.PersistentVolumeClaimSpec) string {
+	storageClass := "<nil>"
+	if spec.StorageClassName != nil {
+		storageClass = *spec.StorageClassName
+	}
+	return fmt.Sprintf("storageClass=%q accessModes=%v volumeName=%q requests=%v", storageClass, spec.AccessModes, spec.VolumeName, spec.Resources.Requests)
+}
+
+func copyStringMap(values map[string]string) map[string]string {
+	copy := make(map[string]string, len(values))
+	for key, value := range values {
+		copy[key] = value
+	}
+	return copy
 }

@@ -28,7 +28,7 @@ each phase.
 | 5 | Replace resource guessing with explicit state reconstruction | Complete |
 | 6 | Separate workflows and transactional finalization | Complete |
 | 7 | Replace the concurrency scheduler | Complete |
-| 8 | Make NFS infrastructure behavior explicit | Pending |
+| 8 | Make NFS infrastructure behavior explicit | Complete |
 | 9 | Credential and operational hardening | Pending |
 
 Allowed status values are `Pending`, `In progress`, `Blocked`, and `Complete`.
@@ -625,3 +625,14 @@ only when that pipeline's reconciliation returns, so transitions to a follow-up
 verification or bootstrap-restore runner remain within the same slot. Queued
 PVCs left undispatched by cancellation produce explicit failed results and are
 included in the run summary and joined error.
+
+### 2026-07-25: NFS infrastructure reconciliation preflights the full pair
+
+Stable per-namespace NFS PV/PVC resources are rendered by one typed builder and
+carry explicit pair metadata. Reconciliation reads and validates both names and
+their immutable configuration before creating a missing resource or clearing a
+stale claim UID; unmanaged and incompatible collisions remain untouched.
+Explicit managed-resource cleanup prevalidates ownership of both resources and
+preserves the pair when resource reads or Pod listing fail, or while any
+non-terminal Pod may still mount the claim. Normal workflow cleanup never
+removes this infrastructure.
