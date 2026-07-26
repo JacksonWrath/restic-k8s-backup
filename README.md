@@ -219,8 +219,10 @@ If you need to restore files completely outside the orchestrator:
 2. Deploy a temporary Kubernetes Job mounting the target PVC (to `/target` in Read-Write) and the stable managed NFS PVC (`backup-nfs-pvc`) from that namespace.
 3. Run the restic restore command inside the job:
    ```bash
-   restic -r /mnt/restic-nfs/<namespace>-<pvc-name> restore latest --target /target
+   restic -r /mnt/restic-nfs/<namespace>-<pvc-name> restore latest:/data --target /target
    ```
+   Backups contain the absolute `/data` path, so selecting its snapshot
+   subtree places the application files directly at the target PVC root.
 4. Point your application manifests to mount the newly restored PVC.
 
 Refer to [docs/DESIGN.md](docs/DESIGN.md) and [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for more details.

@@ -89,10 +89,10 @@ Verify that the orchestrator limits concurrent execution of backup pipelines.
 
 ### Test Scenario 7: Data Integrity & Restore Verification
 Verify that the backed up data can be successfully restored:
-1. **Restore**: Apply [local-restore-test.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/local-restore-test.yaml) to create `mock-app-restore-pvc` and run a restore Job that pulls from the simulated NFS repository. The job executes `restic restore latest --target /target` to restore files.
+1. **Restore**: Apply [local-restore-test.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/local-restore-test.yaml) to create `mock-app-restore-pvc` and run a restore Job that pulls from the simulated NFS repository. The job executes `restic restore latest:/data --target /target` to restore the backed-up `/data` subtree at the target PVC root.
 2. **Validation**: Apply [restore-validator.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/restore-validator.yaml) to mount the restored PVC on a sleeping verification Pod. Run a hash check to compare the restored files with the source:
    ```bash
    kubectl exec -n default mock-app -- sha256sum /data/configs/restore-check.txt
-   kubectl exec -n default restore-validator -- sha256sum /target/data/configs/restore-check.txt
+   kubectl exec -n default restore-validator -- sha256sum /target/configs/restore-check.txt
    ```
    Verify that the hashes are identical and the log files are fully restored.

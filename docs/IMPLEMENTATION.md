@@ -159,7 +159,7 @@ Restoration can be handled automatically, declaratively via annotations, or manu
 2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the managed NFS PVC in that namespace. Specify:
    - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/<namespace>-<pvc-name>`).
    - `RESTIC_PASSWORD` sourced from the namespace-local `backup-restic-credentials` Secret (or another explicitly provisioned Secret for a fully manual workflow).
-   - A shell command that runs `restic restore latest --target /target` to restore the backup data onto the PVC.
+   - A shell command that runs `restic restore latest:/data --target /target` to restore the backed-up `/data` subtree directly onto the PVC root.
 3. **Verify and Update Apps**:
    - Check the Job logs to verify restic completed successfully.
    - Delete the temporary Restore Job.

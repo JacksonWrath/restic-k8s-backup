@@ -16,19 +16,24 @@ change can be reviewed and functionality can be maintained. Broad test coverage
 work is not part of this plan; only focused change detectors are expected in
 each phase.
 
+The July 25, 2026 implementation audit and its dependency-ordered follow-up
+work are recorded in [REFACTOR_REMEDIATION_PLAN.md](REFACTOR_REMEDIATION_PLAN.md).
+Reopened phase statuses below remain pending until the corresponding
+remediation tasks satisfy their acceptance criteria.
+
 ## Status
 
 | Phase | Description | Status |
 |---|---|---|
-| 0 | Record and maintain the behavioral contract | Complete |
-| 1 | Extract configuration and process wiring | Complete |
+| 0 | Record and maintain the behavioral contract | Pending |
+| 1 | Extract configuration and process wiring | Pending |
 | 2 | Centralize metadata, identity, time, and runner protocols | Complete |
 | 3 | Deduplicate resource and Job builders | Complete |
-| 4 | Introduce the Kubernetes facade | Complete |
-| 5 | Replace resource guessing with explicit state reconstruction | Complete |
-| 6 | Separate workflows and transactional finalization | Complete |
-| 7 | Replace the concurrency scheduler | Complete |
-| 8 | Make NFS infrastructure behavior explicit | Complete |
+| 4 | Introduce the Kubernetes facade | Pending |
+| 5 | Replace resource guessing with explicit state reconstruction | Pending |
+| 6 | Separate workflows and transactional finalization | Pending |
+| 7 | Replace the concurrency scheduler | Pending |
+| 8 | Make NFS infrastructure behavior explicit | Pending |
 | 9 | Credential and operational hardening | Complete |
 
 Allowed status values are `Pending`, `In progress`, `Blocked`, and `Complete`.
@@ -529,6 +534,14 @@ available. If it is unavailable, report that clearly; do not claim E2E
 verification.
 
 ## Decision log
+
+### 2026-07-25: Reopen audited gaps through the remediation plan
+
+The July 25 implementation audit found unresolved acceptance-criteria gaps in
+Phases 0, 1, and 4 through 8, so those phases are reopened as `Pending`.
+[REFACTOR_REMEDIATION_PLAN.md](REFACTOR_REMEDIATION_PLAN.md) is the durable,
+dependency-ordered implementation handoff for closing those gaps. Phases 2, 3,
+and 9 remain complete based on the same audit.
 
 ### 2026-07-21: Keep the finite CronJob architecture
 

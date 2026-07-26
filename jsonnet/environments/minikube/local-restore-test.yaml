@@ -47,6 +47,6 @@ spec:
           args:
             - |
               echo "Restoring latest data..."
-              restic restore latest --target /target
+              restic restore latest:/data --target /target
               sync
               echo "Restore finished!"

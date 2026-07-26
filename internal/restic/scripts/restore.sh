@@ -10,7 +10,5 @@ if [ -z "$SNAPSHOT_ID" ]; then
   exit "$RESTIC_EXIT_FAILURE"
 fi
 echo "Resolving restore snapshot ID to: $SNAPSHOT_ID"
-restic -r "$RESTIC_REPOSITORY" restore "$SNAPSHOT_ID" --target /target
-echo "Tagging snapshot with restore timestamp..."
-restic -r "$RESTIC_REPOSITORY" tag --add "restored-at:$(date -Iseconds)" "$SNAPSHOT_ID"
+restic -r "$RESTIC_REPOSITORY" restore "${SNAPSHOT_ID}:/data" --target /target
 printf '{"version":1,"stage":"restore","outcome":"succeeded","snapshotId":"%s"}\n' "$SNAPSHOT_ID" > /dev/termination-log

@@ -84,6 +84,21 @@ func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {
 	}
 }
 
+func TestRestoreScriptRestoresDataSubtreeWithoutMutatingSnapshot(t *testing.T) {
+	t.Parallel()
+
+	restore := Script(pipeline.StageRestore)
+	if !strings.Contains(restore, `restore "${SNAPSHOT_ID}:/data" --target /target`) {
+		t.Errorf("restore script does not restore the backed-up /data subtree into the target root:\n%s", restore)
+	}
+	if strings.Contains(restore, " tag ") {
+		t.Errorf("restore script mutates the snapshot after resolving its durable identity:\n%s", restore)
+	}
+	if strings.Contains(restore, "--delete") {
+		t.Errorf("restore script unexpectedly enables destructive in-place deletion:\n%s", restore)
+	}
+}
+
 func TestCommonEnvironmentUsesNamedProtocolExitCodes(t *testing.T) {
 	t.Parallel()
 

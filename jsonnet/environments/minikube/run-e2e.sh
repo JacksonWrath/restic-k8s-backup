@@ -180,6 +180,7 @@ reset_test_resources() {
   kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --now
   kubectl delete pods -n "${namespace}" -l 'job-name=restore-job-test' --ignore-not-found --now
   kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
+  kubectl delete jobs -n "${namespace}" -l 'app=restic-snapshot-inspection' --ignore-not-found
   kubectl delete secret backup-restic-credentials -n "${namespace}" --ignore-not-found
 
   kubectl patch pv local-nfs-pv -p '{"spec":{"claimRef":null}}' --type=merge 2>/dev/null || true
@@ -199,15 +200,72 @@ reset_test_resources() {
 delete_restore_validation_resources() {
   kubectl delete pods -n "${namespace}" -l 'job-name=restore-job-test' --ignore-not-found --now
   kubectl delete job restore-job-test -n "${namespace}" --ignore-not-found
+  kubectl delete jobs -n "${namespace}" -l 'app=restic-snapshot-inspection' --ignore-not-found
   kubectl delete pod restore-validator -n "${namespace}" --ignore-not-found --now
   kubectl patch pv local-nfs-pv -p '{"spec":{"claimRef":null}}' --type=merge 2>/dev/null || true
   kubectl delete pvc mock-app-restore-pvc -n "${namespace}" --ignore-not-found
   kubectl delete pv local-nfs-pv --ignore-not-found
 }
 
+assert_restic_snapshot_discoverable() {
+  local snapshot_id="$1"
+  local inspection_job="restic-snapshot-inspection-${RANDOM}"
+
+  kubectl apply -f - <<EOF
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ${inspection_job}
+  namespace: ${namespace}
+  labels:
+    app: restic-snapshot-inspection
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: restic-snapshot-inspection
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: restic
+          image: restic/restic:0.18.1
+          env:
+            - name: RESTIC_REPOSITORY
+              value: /mnt/restic-nfs/default-mock-app-pvc
+            - name: RESTIC_SNAPSHOT_ID
+              value: "${snapshot_id}"
+            - name: RESTIC_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: restic-repo-passwords
+                  key: default-password
+          volumeMounts:
+            - name: nfs-volume
+              mountPath: /mnt/restic-nfs
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              restic -r "\${RESTIC_REPOSITORY}" snapshots "\${RESTIC_SNAPSHOT_ID}" --json |
+                grep -F "\"id\":\"\${RESTIC_SNAPSHOT_ID}\"" >/dev/null
+      volumes:
+        - name: nfs-volume
+          persistentVolumeClaim:
+            claimName: backup-nfs-pvc
+EOF
+
+  if ! wait_for_job_condition "${inspection_job}" "complete"; then
+    printf 'Recorded restore snapshot ID is no longer discoverable: %s\n' "${snapshot_id}" >&2
+    dump_job_debug "${inspection_job}"
+    return 1
+  fi
+  kubectl delete job -n "${namespace}" "${inspection_job}" --ignore-not-found
+}
+
 run_restore_validation() {
   local sentinel_path="/data/configs/restore-check.txt"
-  local restored_sentinel_path="/target/data/configs/restore-check.txt"
+  local restored_sentinel_path="/target/configs/restore-check.txt"
 
   log "Running restore validation"
   delete_restore_validation_resources
@@ -239,8 +297,8 @@ run_restore_validation() {
     exit 1
   fi
 
-  kubectl exec -n "${namespace}" restore-validator -- test -s /target/data/logs/app.log
-  kubectl exec -n "${namespace}" restore-validator -- test -f /target/data/configs/settings.conf
+  kubectl exec -n "${namespace}" restore-validator -- test -s /target/logs/app.log
+  kubectl exec -n "${namespace}" restore-validator -- test -f /target/configs/settings.conf
 
   log "Restore validation passed"
   delete_restore_validation_resources
@@ -368,12 +426,17 @@ EOF
     printf 'Expected last-restore-snapshot annotation to be set.\n' >&2
     exit 1
   fi
+  assert_restic_snapshot_discoverable "${restore_snap}"
 
   kubectl apply -f "${script_dir}/mock-app.yaml"
   kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app
 
   if ! kubectl exec -n "${namespace}" mock-app -- test -f "/data/configs/restore-check.txt"; then
     printf 'Auto-restored sentinel file is missing in mock-app!\n' >&2
+    exit 1
+  fi
+  if kubectl exec -n "${namespace}" mock-app -- test -e "/data/data/configs/restore-check.txt"; then
+    printf 'Auto-restore recreated an unexpected nested /data directory.\n' >&2
     exit 1
   fi
 
@@ -450,12 +513,23 @@ EOF
     printf 'Manual restore must not stamp backup success, got last-backup-status=%s\n' "${backup_status}" >&2
     exit 1
   fi
+  local restore_snap
+  restore_snap="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-restore-snapshot}')"
+  if [[ -z "${restore_snap}" ]]; then
+    printf 'Expected last-restore-snapshot annotation to be set after manual restore.\n' >&2
+    exit 1
+  fi
+  assert_restic_snapshot_discoverable "${restore_snap}"
 
   kubectl apply -f "${script_dir}/mock-app.yaml"
   kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app
 
   if ! kubectl exec -n "${namespace}" mock-app -- test -f "/data/configs/restore-check.txt"; then
     printf 'Manually restored sentinel file is missing in mock-app!\n' >&2
+    exit 1
+  fi
+  if kubectl exec -n "${namespace}" mock-app -- test -e "/data/data/configs/restore-check.txt"; then
+    printf 'Manual restore recreated an unexpected nested /data directory.\n' >&2
     exit 1
   fi
 
