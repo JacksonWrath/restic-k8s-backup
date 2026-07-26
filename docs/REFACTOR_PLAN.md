@@ -24,7 +24,7 @@ each phase.
 | 1 | Extract configuration and process wiring | Complete |
 | 2 | Centralize metadata, identity, time, and runner protocols | Complete |
 | 3 | Deduplicate resource and Job builders | Complete |
-| 4 | Introduce the Kubernetes facade | Pending |
+| 4 | Introduce the Kubernetes facade | Complete |
 | 5 | Replace resource guessing with explicit state reconstruction | Pending |
 | 6 | Separate workflows and transactional finalization | Pending |
 | 7 | Replace the concurrency scheduler | Pending |
@@ -582,3 +582,13 @@ result protocol, while shared Job/Pod policy, Restic environment, and NFS volume
 construction remain centralized. Backup, verification, and restore shell logic
 is embedded from static scripts; validated dynamic values reach those scripts
 only through environment variables.
+
+### 2026-07-22: Kubernetes access uses one concrete facade
+
+The orchestrator now consumes a concrete `internal/kube.Client` for discovery,
+create-or-validate operations, waits, typed Job status and failure inspection,
+pod selection and logs, source PVC patches, and cleanup. The facade owns both
+typed client-go access and dynamic VolumeSnapshot access. Existing resources
+are reused only after management identity and relevant specification checks;
+all deletion paths validate ownership, and failed discovery checks prevent the
+associated cleanup.

@@ -14,9 +14,8 @@ import (
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -39,21 +38,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	k8sClient, err := kubernetes.NewForConfig(restConfig)
+	kubeClient, err := kube.NewForConfig(restConfig)
 	if err != nil {
 		logger.Error("failed to build Kubernetes client", "error", err)
 		os.Exit(1)
 	}
 
-	dynamicClient, err := dynamic.NewForConfig(restConfig)
-	if err != nil {
-		logger.Error("failed to build dynamic Kubernetes client", "error", err)
-		os.Exit(1)
-	}
-
 	orchestrator := &Orchestrator{
-		k8sClient:      k8sClient,
-		dynamicClient:  dynamicClient,
+		kubeClient:     kubeClient,
 		config:         cfg,
 		logger:         logger,
 		identitySource: pipeline.NewIdentitySource(),

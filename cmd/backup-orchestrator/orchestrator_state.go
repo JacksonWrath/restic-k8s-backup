@@ -9,8 +9,6 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (*PipelineState, error) {
@@ -21,9 +19,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 
 	selector := sourcePVCLabel + "=" + kube.SafeLabelValue(pvc.Name)
 
-	restoreJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageRestore),
-	})
+	restoreJobs, err := o.kubeClient.ListJobs(ctx, pvc.Namespace, selector+","+stageLabel+"="+string(pipeline.StageRestore))
 	if err != nil {
 		return nil, fmt.Errorf("list restore Jobs: %w", err)
 	}
@@ -38,7 +34,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 			return activeRestoreJobs[i].CreationTimestamp.Time.After(activeRestoreJobs[j].CreationTimestamp.Time)
 		})
 		job := activeRestoreJobs[0]
-		completed, succeeded := jobCompletion(job.Status)
+		completed, succeeded := kube.JobCompletion(job.Status)
 		state := StateRestoreJobActive
 		if completed {
 			state = StateRestoreJobCompleted
@@ -52,9 +48,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		}, nil
 	}
 
-	verifyJobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageVerification),
-	})
+	verifyJobs, err := o.kubeClient.ListJobs(ctx, pvc.Namespace, selector+","+stageLabel+"="+string(pipeline.StageVerification))
 	if err != nil {
 		return nil, fmt.Errorf("list Jobs: %w", err)
 	}
@@ -69,7 +63,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 			return activeVerifyJobs[i].CreationTimestamp.Time.After(activeVerifyJobs[j].CreationTimestamp.Time)
 		})
 		job := activeVerifyJobs[0]
-		completed, succeeded := jobCompletion(job.Status)
+		completed, succeeded := kube.JobCompletion(job.Status)
 		state := StateVerificationJobActive
 		if completed {
 			state = StateVerificationJobCompleted
@@ -85,9 +79,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		}, nil
 	}
 
-	restorePVCs, err := o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageVerificationVolume),
-	})
+	restorePVCs, err := o.kubeClient.ListPVCs(ctx, pvc.Namespace, selector+","+stageLabel+"="+string(pipeline.StageVerificationVolume))
 	if err != nil {
 		return nil, fmt.Errorf("list verification restore PVCs: %w", err)
 	}
@@ -111,9 +103,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		}, nil
 	}
 
-	jobs, err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageBackup),
-	})
+	jobs, err := o.kubeClient.ListJobs(ctx, pvc.Namespace, selector+","+stageLabel+"="+string(pipeline.StageBackup))
 	if err != nil {
 		return nil, fmt.Errorf("list backup Jobs: %w", err)
 	}
@@ -128,7 +118,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 			return activeJobs[i].CreationTimestamp.Time.After(activeJobs[j].CreationTimestamp.Time)
 		})
 		job := activeJobs[0]
-		completed, succeeded := jobCompletion(job.Status)
+		completed, succeeded := kube.JobCompletion(job.Status)
 		state := StateBackupJobActive
 		if completed {
 			state = StateBackupJobCompleted
@@ -143,9 +133,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		}, nil
 	}
 
-	clones, err := o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageClone),
-	})
+	clones, err := o.kubeClient.ListPVCs(ctx, pvc.Namespace, selector+","+stageLabel+"="+string(pipeline.StageClone))
 	if err != nil {
 		return nil, fmt.Errorf("list clone PVCs: %w", err)
 	}
@@ -168,27 +156,25 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 		}, nil
 	}
 
-	snapshots, err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(pvc.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: selector + "," + stageLabel + "=" + string(pipeline.StageSnapshot),
-	})
+	snapshots, err := o.kubeClient.ListSnapshots(ctx, pvc.Namespace, selector+","+stageLabel+"="+string(pipeline.StageSnapshot))
 	if err != nil {
 		return nil, fmt.Errorf("list VolumeSnapshots: %w", err)
 	}
-	var activeSnapshots []unstructured.Unstructured
-	for _, snap := range snapshots.Items {
-		if snap.GetDeletionTimestamp() == nil {
+	var activeSnapshots []kube.SnapshotInfo
+	for _, snap := range snapshots {
+		if snap.DeletionTimestamp == nil {
 			activeSnapshots = append(activeSnapshots, snap)
 		}
 	}
 	if len(activeSnapshots) > 0 {
 		sort.Slice(activeSnapshots, func(i, j int) bool {
-			return activeSnapshots[i].GetCreationTimestamp().Time.After(activeSnapshots[j].GetCreationTimestamp().Time)
+			return activeSnapshots[i].CreationTimestamp.Time.After(activeSnapshots[j].CreationTimestamp.Time)
 		})
 		snap := activeSnapshots[0]
 		return &PipelineState{
-			Identity:     identityFromLabels(snap.GetLabels(), pvc.Name, pipeline.OperationBackup),
+			Identity:     identityFromLabels(snap.Labels, pvc.Name, pipeline.OperationBackup),
 			State:        StateSnapshotOnly,
-			SnapshotName: snap.GetName(),
+			SnapshotName: snap.Name,
 		}, nil
 	}
 

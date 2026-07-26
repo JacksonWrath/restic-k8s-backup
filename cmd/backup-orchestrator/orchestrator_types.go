@@ -6,9 +6,6 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 )
 
 const (
@@ -34,12 +31,6 @@ const (
 	lastRestoreTimestampAnnotation = kube.AnnotationLastRestoreTimestamp
 	lastRestoreSnapshotAnnotation  = kube.AnnotationLastRestoreSnapshot
 )
-
-var volumeSnapshotGVR = schema.GroupVersionResource{
-	Group:    "snapshot.storage.k8s.io",
-	Version:  "v1",
-	Resource: "volumesnapshots",
-}
 
 type BackupState string
 
@@ -78,8 +69,7 @@ type PVCSettings struct {
 }
 
 type Orchestrator struct {
-	k8sClient      kubernetes.Interface
-	dynamicClient  dynamic.Interface
+	kubeClient     *kube.Client
 	config         config.Config
 	logger         *slog.Logger
 	resticPassword string

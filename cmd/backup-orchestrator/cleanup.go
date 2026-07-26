@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 )
 
 type cleanupOptions struct {
@@ -30,29 +30,24 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 
 	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	backupOwnership := kube.PipelineOwnership(state.Identity, pipeline.StageBackup, pipeline.StageRestore)
+	verificationOwnership := kube.PipelineOwnership(state.Identity, pipeline.StageVerification)
+	cloneOwnership := kube.PipelineOwnership(state.Identity, pipeline.StageClone)
+	verificationPVCOwnership := kube.PipelineOwnership(state.Identity, pipeline.StageVerificationVolume)
+	snapshotOwnership := kube.PipelineOwnership(state.Identity, pipeline.StageSnapshot)
 
 	if state.VerificationJobName != "" {
 		if opts.PreserveVerificationArtifacts {
 			o.logger.Warn("preserving failed verification Job for inspection", "namespace", namespace, "job", state.VerificationJobName)
 		} else {
-			if err := o.deleteJobPods(cleanupCtx, namespace, state.VerificationJobName); err != nil {
-				return err
-			}
-
-			background := metav1.DeletePropagationBackground
-			if err := o.k8sClient.BatchV1().Jobs(namespace).Delete(cleanupCtx, state.VerificationJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
+			if err := o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.VerificationJobName, verificationOwnership); err != nil {
 				return fmt.Errorf("delete verification Job %s: %w", state.VerificationJobName, err)
 			}
 		}
 	}
 
 	if state.BackupJobName != "" {
-		if err := o.deleteJobPods(cleanupCtx, namespace, state.BackupJobName); err != nil {
-			return err
-		}
-
-		background := metav1.DeletePropagationBackground
-		if err := o.k8sClient.BatchV1().Jobs(namespace).Delete(cleanupCtx, state.BackupJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil && !apierrors.IsNotFound(err) {
+		if err := o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.BackupJobName, backupOwnership); err != nil {
 			return fmt.Errorf("delete backup Job %s: %w", state.BackupJobName, err)
 		}
 	}
@@ -61,15 +56,8 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		if opts.PreserveVerificationArtifacts {
 			o.logger.Warn("preserving failed verification restore PVC for inspection", "namespace", namespace, "pvc", state.VerificationRestorePVCName)
 		} else {
-			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.VerificationRestorePVCName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := o.kubeClient.DeletePVC(cleanupCtx, namespace, state.VerificationRestorePVCName, verificationPVCOwnership, true); err != nil {
 				return fmt.Errorf("delete verification restore PVC %s: %w", state.VerificationRestorePVCName, err)
-			}
-			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
-				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.VerificationRestorePVCName, metav1.GetOptions{})
-				return apierrors.IsNotFound(err), nil
-			})
-			if err != nil {
-				return fmt.Errorf("timeout waiting for verification restore PVC %s deletion: %w", state.VerificationRestorePVCName, err)
 			}
 		}
 	}
@@ -78,15 +66,8 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		if opts.PreserveVerificationArtifacts {
 			o.logger.Warn("preserving failed verification clone PVC for inspection", "namespace", namespace, "pvc", state.ClonePVCName)
 		} else {
-			if err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Delete(cleanupCtx, state.ClonePVCName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := o.kubeClient.DeletePVC(cleanupCtx, namespace, state.ClonePVCName, cloneOwnership, true); err != nil {
 				return fmt.Errorf("delete clone PVC %s: %w", state.ClonePVCName, err)
-			}
-			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
-				_, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(cleanupCtx, state.ClonePVCName, metav1.GetOptions{})
-				return apierrors.IsNotFound(err), nil
-			})
-			if err != nil {
-				return fmt.Errorf("timeout waiting for clone PVC %s deletion: %w", state.ClonePVCName, err)
 			}
 		}
 	}
@@ -95,46 +76,11 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		if opts.PreserveVerificationArtifacts {
 			o.logger.Warn("preserving failed verification VolumeSnapshot for inspection", "namespace", namespace, "snapshot", state.SnapshotName)
 		} else {
-			if err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(namespace).Delete(cleanupCtx, state.SnapshotName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := o.kubeClient.DeleteSnapshot(cleanupCtx, namespace, state.SnapshotName, snapshotOwnership, true); err != nil {
 				return fmt.Errorf("delete VolumeSnapshot %s: %w", state.SnapshotName, err)
-			}
-			err := pollWithContext(cleanupCtx, 1*time.Second, func() (bool, error) {
-				_, err := o.dynamicClient.Resource(volumeSnapshotGVR).Namespace(namespace).Get(cleanupCtx, state.SnapshotName, metav1.GetOptions{})
-				return apierrors.IsNotFound(err), nil
-			})
-			if err != nil {
-				return fmt.Errorf("timeout waiting for VolumeSnapshot %s deletion: %w", state.SnapshotName, err)
 			}
 		}
 	}
 
 	return nil
-}
-
-func (o *Orchestrator) deleteJobPods(ctx context.Context, namespace, jobName string) error {
-	selector := "job-name=" + jobName
-
-	pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil {
-		return fmt.Errorf("list pods for Job %s: %w", jobName, err)
-	}
-	o.logger.Info("deleting backup Job pods", "namespace", namespace, "job", jobName, "podCount", len(pods.Items))
-
-	for _, pod := range pods.Items {
-		o.logger.Info("deleting backup Job pod", "namespace", namespace, "job", jobName, "pod", pod.Name)
-		if err := o.k8sClient.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("delete pod %s for Job %s: %w", pod.Name, jobName, err)
-		}
-	}
-
-	return pollWithContext(ctx, 2*time.Second, func() (bool, error) {
-		pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-		if err != nil {
-			return false, err
-		}
-		if len(pods.Items) > 0 {
-			o.logger.Info("waiting for backup Job pods to disappear", "namespace", namespace, "job", jobName, "remainingPods", len(pods.Items))
-		}
-		return len(pods.Items) == 0, nil
-	})
 }

@@ -7,11 +7,10 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func (o *Orchestrator) Run(ctx context.Context) error {
@@ -176,11 +175,9 @@ func (o *Orchestrator) listBackupPVCs(ctx context.Context) (*corev1.PersistentVo
 
 	result := &corev1.PersistentVolumeClaimList{}
 	for _, namespace := range namespaces {
-		pvcs, err := o.k8sClient.CoreV1().PersistentVolumeClaims(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: backupEnabledLabel + "=true",
-		})
+		pvcs, err := o.kubeClient.ListPVCs(ctx, namespace, backupEnabledLabel+"=true")
 		if err != nil {
-			if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			if kube.IsAccessDenied(err) {
 				o.logger.Info("skipping namespace without PVC list access", "namespace", namespace, "error", err)
 				continue
 			}
@@ -197,17 +194,12 @@ func (o *Orchestrator) listTargetNamespaces(ctx context.Context) ([]string, erro
 		return []string{o.config.Namespace}, nil
 	}
 
-	namespaces, err := o.k8sClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	namespaces, err := o.kubeClient.ListNamespaces(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list namespaces for PVC scan: %w", err)
 	}
 
-	items := make([]string, 0, len(namespaces.Items))
-	for _, namespace := range namespaces.Items {
-		items = append(items, namespace.Name)
-	}
-	sort.Strings(items)
-	return items, nil
+	return namespaces, nil
 }
 
 func (o *Orchestrator) scanScope() string {
@@ -281,7 +273,7 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 			runnerResult := restic.ResultFromExitCode(o.getJobExitCode(ctx, pvc.Namespace, state.BackupJobName))
 			if runnerResult.ExitCode == restic.ExitCodeRepositoryExistsEmpty {
 				o.logger.Info("safety lock triggered: repository exists and PVC is empty. Launching auto-restore...", "namespace", pvc.Namespace, "pvc", pvc.Name)
-				if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {
+				if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
 					return err
 				}
 				state.State = StateRestoreJobActive
@@ -298,7 +290,7 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 			} else if runnerResult.ExitCode == restic.ExitCodeRepositoryExistsNotEmpty {
 				failureMsg := "Safety lock: restic repository exists and target PVC is not empty, but has no backup annotations. Failing to prevent data loss."
 				o.logger.Error(failureMsg, "namespace", pvc.Namespace, "pvc", pvc.Name)
-				if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {
+				if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
 					return err
 				}
 				return fmt.Errorf("%s", failureMsg)
@@ -306,7 +298,7 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 
 			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.BackupJobName)
 			o.logger.Error("backup Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName, "detail", failureDetail)
-			if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{}); err != nil {
+			if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
 				return err
 			}
 			return fmt.Errorf("backup job %s failed for PVC %s: %s", state.BackupJobName, pvc.Name, failureDetail)
@@ -327,7 +319,7 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 			if err := o.stampSourcePVCSucceeded(ctx, pvc, false); err != nil {
 				o.logger.Warn("failed to stamp source PVC success annotations", "namespace", pvc.Namespace, "pvc", pvc.Name, "error", err)
 			}
-			return o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{})
+			return o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{})
 		}
 	}
 
@@ -371,7 +363,7 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 				"detail", failureDetail,
 			)
 		}
-		if err := o.cleanupCompletedResources(context.Background(), pvc.Namespace, state, cleanupOptions{
+		if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{
 			PreserveVerificationArtifacts: !state.VerificationJobSucceeded,
 		}); err != nil {
 			return err

@@ -9,9 +9,7 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func (o *Orchestrator) settingsFromPVC(pvc *corev1.PersistentVolumeClaim) (PVCSettings, error) {
@@ -73,18 +71,11 @@ func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("restic secret key must be provided")
 	}
 
-	secret, err := o.k8sClient.CoreV1().Secrets(o.config.ResticSecretNamespace).Get(ctx, o.config.ResticSecretName, metav1.GetOptions{})
+	value, err := o.kubeClient.SecretValue(ctx, o.config.ResticSecretNamespace, o.config.ResticSecretName, o.config.ResticSecretKey)
 	if err != nil {
-		return "", fmt.Errorf("required restic secret %s/%s not found: %w", o.config.ResticSecretNamespace, o.config.ResticSecretName, err)
+		return "", fmt.Errorf("load required restic secret %s/%s: %w", o.config.ResticSecretNamespace, o.config.ResticSecretName, err)
 	}
-	value, ok := secret.Data[o.config.ResticSecretKey]
-	if !ok {
-		return "", fmt.Errorf("required restic secret %s/%s is missing key %q", o.config.ResticSecretNamespace, o.config.ResticSecretName, o.config.ResticSecretKey)
-	}
-	if len(value) == 0 {
-		return "", fmt.Errorf("required restic secret %s/%s key %q is empty", o.config.ResticSecretNamespace, o.config.ResticSecretName, o.config.ResticSecretKey)
-	}
-	return string(value), nil
+	return value, nil
 }
 
 func (o *Orchestrator) metadataFor(identity pipeline.Identity, stage pipeline.Stage, related kube.Relationships) kube.Metadata {
@@ -132,24 +123,6 @@ func (o *Orchestrator) ensurePipelineIdentity(state *PipelineState, pvcName stri
 	return nil
 }
 
-func jobCompletion(status batchv1.JobStatus) (bool, bool) {
-	for _, cond := range status.Conditions {
-		switch {
-		case cond.Type == batchv1.JobComplete && cond.Status == corev1.ConditionTrue:
-			return true, true
-		case cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue:
-			return true, false
-		}
-	}
-	if status.Succeeded > 0 {
-		return true, true
-	}
-	if status.Failed > 0 {
-		return true, false
-	}
-	return false, false
-}
-
 func pollWithContext(ctx context.Context, interval time.Duration, fn func() (bool, error)) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -166,28 +139,6 @@ func pollWithContext(ctx context.Context, interval time.Duration, fn func() (boo
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-func pollValueWithContext[T any](ctx context.Context, interval time.Duration, fn func() (T, bool, error)) (T, error) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	var zero T
-	for {
-		value, done, err := fn()
-		if err != nil {
-			return zero, err
-		}
-		if done {
-			return value, nil
-		}
-
-		select {
-		case <-ctx.Done():
-			return zero, ctx.Err()
 		case <-ticker.C:
 		}
 	}

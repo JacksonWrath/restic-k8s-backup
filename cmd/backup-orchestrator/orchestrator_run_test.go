@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -55,7 +57,7 @@ func TestListBackupPVCsAcrossNamespacesSkipsForbidden(t *testing.T) {
 	})
 
 	orchestrator := &Orchestrator{
-		k8sClient: client,
+		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
 			Namespace: "",
 		},
@@ -109,7 +111,7 @@ func TestRunDryRunDoesNotLoadResticPassword(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}},
 	)
 	o := &Orchestrator{
-		k8sClient: client,
+		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
 			Namespace: "apps",
 			DryRun:    true,
@@ -142,7 +144,7 @@ func TestRunRestoreJobPassesValidatedSelectorThroughEnvironment(t *testing.T) {
 
 	client := fake.NewSimpleClientset()
 	o := &Orchestrator{
-		k8sClient: client,
+		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
 			ResticImage: "restic:test",
 		},
@@ -187,7 +189,7 @@ func TestEnsureAndCleanupNFSVolumes(t *testing.T) {
 
 	client := fake.NewSimpleClientset()
 	o := &Orchestrator{
-		k8sClient: client,
+		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
 			NFSServer:    "nfs-server.internal",
 			NFSPath:      "/exports/restic",
@@ -201,6 +203,9 @@ func TestEnsureAndCleanupNFSVolumes(t *testing.T) {
 	nfsMap, err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS)
 	if err != nil {
 		t.Fatalf("ensureNFSVolumesForNamespaces returned error: %v", err)
+	}
+	if _, err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS); err != nil {
+		t.Fatalf("ensureNFSVolumesForNamespaces retry returned error: %v", err)
 	}
 
 	if len(nfsMap) != 2 || nfsMap["target-ns-1"] != "backup-nfs-pvc" || nfsMap["target-ns-2"] != "backup-nfs-pvc" {
@@ -264,8 +269,11 @@ func TestCleanupAllManagedResources(t *testing.T) {
 		},
 	)
 
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}: "VolumeSnapshotList",
+	})
 	o := &Orchestrator{
-		k8sClient: client,
+		kubeClient: kube.NewClient(client, dynamicClient),
 		config: config.Config{
 			Namespace:               "ns-1",
 			CleanupManagedResources: true,
@@ -335,9 +343,9 @@ func TestWaitForJobCompletionPodPendingTimeout(t *testing.T) {
 	)
 
 	o := &Orchestrator{
-		k8sClient: client,
-		config:    config.Config{},
-		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		kubeClient: kube.NewClient(client, nil),
+		config:     config.Config{},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
 	succeeded, err := o.waitForJobCompletion(context.Background(), namespace, jobName)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,11 +15,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, identity pipeline.Identity, snapshotName, cloneName, jobName string, checkEmptySafety bool) error {
@@ -66,11 +61,7 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 		return fmt.Errorf("build backup Job %s: %w", jobName, err)
 	}
 
-	_, err = o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		return nil
-	}
-	if err != nil {
+	if err := o.kubeClient.CreateOrValidateJob(ctx, job); err != nil {
 		return fmt.Errorf("create Job %s: %w", jobName, err)
 	}
 	return nil
@@ -116,11 +107,7 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		return fmt.Errorf("build verification Job %s: %w", jobName, err)
 	}
 
-	_, err = o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		return nil
-	}
-	if err != nil {
+	if err := o.kubeClient.CreateOrValidateJob(ctx, job); err != nil {
 		return fmt.Errorf("create verification Job %s: %w", jobName, err)
 	}
 	return nil
@@ -143,48 +130,7 @@ func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobN
 		o.streamJobLogs(logCtx, namespace, jobName)
 	}()
 
-	var pendingStart time.Time
-	var succeeded bool
-	err := pollWithContext(ctx, 5*time.Second, func() (bool, error) {
-		job, err := o.k8sClient.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
-		if err != nil {
-			return false, err
-		}
-		completed, ok := jobCompletion(job.Status)
-		if completed {
-			succeeded = ok
-			return true, nil
-		}
-
-		pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: "job-name=" + jobName,
-		})
-		if err == nil && len(pods.Items) > 0 {
-			sort.Slice(pods.Items, func(i, j int) bool {
-				return pods.Items[i].CreationTimestamp.Time.Before(pods.Items[j].CreationTimestamp.Time)
-			})
-			pod := pods.Items[0]
-			if pod.Status.Phase == corev1.PodPending {
-				if pendingStart.IsZero() {
-					if !pod.CreationTimestamp.IsZero() {
-						pendingStart = pod.CreationTimestamp.Time
-					} else {
-						pendingStart = o.now()
-					}
-				}
-				pendingDuration := o.now().Sub(pendingStart)
-				if pendingDuration > podPendingTimeout {
-					o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", pod.Name, "pendingDuration", pendingDuration, "timeout", podPendingTimeout)
-					succeeded = false
-					return true, nil
-				}
-			} else {
-				pendingStart = time.Time{}
-			}
-		}
-
-		return false, nil
-	})
+	result, err := o.kubeClient.WaitForJobCompletion(ctx, namespace, jobName, 5*time.Second, podPendingTimeout, o.now)
 
 	cancelLogs()
 	<-logDone
@@ -192,20 +138,14 @@ func (o *Orchestrator) waitForJobCompletion(ctx context.Context, namespace, jobN
 	if err != nil {
 		return false, err
 	}
-	return succeeded, nil
+	if result.PendingPodName != "" {
+		o.logger.Error("pod stayed in Pending phase longer than timeout", "namespace", namespace, "job", jobName, "pod", result.PendingPodName, "pendingDuration", result.PendingFor, "timeout", podPendingTimeout)
+	}
+	return result.Succeeded, nil
 }
 
 func (o *Orchestrator) streamJobLogs(ctx context.Context, namespace, jobName string) {
-	podName, err := o.waitForJobPod(ctx, namespace, jobName)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			o.logger.Warn("unable to attach to restic Job logs", "namespace", namespace, "job", jobName, "error", err)
-		}
-		return
-	}
-
-	req := o.k8sClient.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{Follow: true})
-	stream, err := req.Stream(ctx)
+	stream, podName, err := o.kubeClient.OpenJobLogs(ctx, namespace, jobName, true)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			o.logger.Warn("unable to stream pod logs", "namespace", namespace, "job", jobName, "pod", podName, "error", err)
@@ -224,91 +164,15 @@ func (o *Orchestrator) streamJobLogs(ctx context.Context, namespace, jobName str
 }
 
 func (o *Orchestrator) waitForJobPod(ctx context.Context, namespace, jobName string) (string, error) {
-	return pollValueWithContext(ctx, 3*time.Second, func() (string, bool, error) {
-		pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: "job-name=" + jobName,
-		})
-		if err != nil {
-			return "", false, err
-		}
-		if len(pods.Items) == 0 {
-			return "", false, nil
-		}
-		sort.Slice(pods.Items, func(i, j int) bool {
-			return pods.Items[i].CreationTimestamp.Time.Before(pods.Items[j].CreationTimestamp.Time)
-		})
-		return pods.Items[0].Name, true, nil
-	})
+	pod, err := o.kubeClient.WaitForJobPod(ctx, namespace, jobName, 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	return pod.Name, nil
 }
 
 func (o *Orchestrator) describeJobFailure(ctx context.Context, namespace, jobName string) string {
-	job, err := o.k8sClient.BatchV1().Jobs(namespace).Get(ctx, jobName, metav1.GetOptions{})
-	if err == nil {
-		for _, cond := range job.Status.Conditions {
-			if cond.Type == batchv1.JobFailed && cond.Status == corev1.ConditionTrue {
-				parts := make([]string, 0, 2)
-				if cond.Reason != "" {
-					parts = append(parts, "job reason="+cond.Reason)
-				}
-				if cond.Message != "" {
-					parts = append(parts, "message="+cond.Message)
-				}
-				if len(parts) > 0 {
-					return strings.Join(parts, ", ")
-				}
-			}
-		}
-	}
-
-	pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "job-name=" + jobName,
-	})
-	if err != nil || len(pods.Items) == 0 {
-		return "job did not succeed; inspect verification job logs for details"
-	}
-
-	sort.Slice(pods.Items, func(i, j int) bool {
-		return pods.Items[i].CreationTimestamp.Time.After(pods.Items[j].CreationTimestamp.Time)
-	})
-	pod := pods.Items[0]
-
-	if pod.Status.Phase == corev1.PodPending {
-		parts := []string{"pod=" + pod.Name, "phase=Pending"}
-		for _, status := range pod.Status.ContainerStatuses {
-			if status.State.Waiting != nil {
-				if status.State.Waiting.Reason != "" {
-					parts = append(parts, "containerReason="+status.State.Waiting.Reason)
-				}
-				if status.State.Waiting.Message != "" {
-					parts = append(parts, "containerMessage="+status.State.Waiting.Message)
-				}
-			}
-		}
-		for _, cond := range pod.Status.Conditions {
-			if cond.Status == corev1.ConditionFalse && cond.Message != "" {
-				parts = append(parts, "podConditionMessage="+cond.Message)
-			}
-		}
-		if len(parts) == 2 {
-			parts = append(parts, "reason=timed out waiting in Pending phase (>5 minutes)")
-		}
-		return strings.Join(parts, ", ")
-	}
-
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.State.Terminated != nil {
-			parts := []string{"container=" + status.Name}
-			if status.State.Terminated.Reason != "" {
-				parts = append(parts, "reason="+status.State.Terminated.Reason)
-			}
-			if status.State.Terminated.Message != "" {
-				parts = append(parts, "message="+status.State.Terminated.Message)
-			}
-			return strings.Join(parts, ", ")
-		}
-	}
-
-	return "job did not succeed; inspect verification job logs for details"
+	return o.kubeClient.InspectJobFailure(ctx, namespace, jobName).String()
 }
 
 func (o *Orchestrator) stampSourcePVCSucceeded(ctx context.Context, pvc *corev1.PersistentVolumeClaim, validatedRestore bool) error {
@@ -325,13 +189,7 @@ func (o *Orchestrator) stampSourcePVCSucceeded(ctx context.Context, pvc *corev1.
 		annotations[lastRestoreValidationAt] = o.now().Format(time.RFC3339)
 	}
 
-	body, err := kube.BuildAnnotationMergePatch(annotations)
-	if err != nil {
-		return fmt.Errorf("build source PVC success patch: %w", err)
-	}
-
-	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, body, metav1.PatchOptions{})
-	if err != nil {
+	if err := o.kubeClient.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, annotations); err != nil {
 		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
 	}
 	return nil
@@ -372,11 +230,7 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 		return fmt.Errorf("build restore Job %s: %w", jobName, err)
 	}
 
-	_, err = o.k8sClient.BatchV1().Jobs(pvc.Namespace).Create(ctx, job, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		return nil
-	}
-	if err != nil {
+	if err := o.kubeClient.CreateOrValidateJob(ctx, job); err != nil {
 		return fmt.Errorf("create restore Job %s: %w", jobName, err)
 	}
 	return nil
@@ -421,8 +275,7 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 				o.logger.Warn("failed to stamp restore failure annotations", "namespace", pvc.Namespace, "pvc", pvc.Name, "error", err)
 			}
 
-			background := metav1.DeletePropagationBackground
-			if err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Delete(context.Background(), state.BackupJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil {
+			if err := o.deleteRestoreJobBounded(ctx, pvc.Namespace, state); err != nil {
 				o.logger.Warn("failed to clean up failed restore job", "namespace", pvc.Namespace, "job", state.BackupJobName, "error", err)
 			}
 			return fmt.Errorf("restore job %s failed for PVC %s: %s", state.BackupJobName, pvc.Name, failureDetail)
@@ -438,8 +291,7 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 		}
 
 		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.BackupJobName)
-		background := metav1.DeletePropagationBackground
-		if err := o.k8sClient.BatchV1().Jobs(pvc.Namespace).Delete(context.Background(), state.BackupJobName, metav1.DeleteOptions{PropagationPolicy: &background}); err != nil {
+		if err := o.deleteRestoreJobBounded(ctx, pvc.Namespace, state); err != nil {
 			o.logger.Warn("failed to clean up completed restore job", "namespace", pvc.Namespace, "job", state.BackupJobName, "error", err)
 		}
 	}
@@ -448,13 +300,7 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 }
 
 func (o *Orchestrator) parseRestoredSnapshotID(ctx context.Context, namespace, jobName string) string {
-	podName, err := o.waitForJobPod(ctx, namespace, jobName)
-	if err != nil {
-		return ""
-	}
-
-	req := o.k8sClient.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{})
-	stream, err := req.Stream(ctx)
+	stream, _, err := o.kubeClient.OpenJobLogs(ctx, namespace, jobName, false)
 	if err != nil {
 		return ""
 	}
@@ -490,33 +336,22 @@ func (o *Orchestrator) stampRestoreResult(ctx context.Context, pvc *corev1.Persi
 		annotations[lastRestoreSnapshotAnnotation] = "failed-to-restore-" + triggerVal
 	}
 
-	body, err := kube.BuildAnnotationMergePatch(annotations, restoreTriggerAnnotation)
-	if err != nil {
-		return fmt.Errorf("build restore result PVC patch: %w", err)
-	}
-
-	_, err = o.k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Patch(ctx, pvc.Name, types.MergePatchType, body, metav1.PatchOptions{})
-	if err != nil {
+	if err := o.kubeClient.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, annotations, restoreTriggerAnnotation); err != nil {
 		return fmt.Errorf("patch source PVC %s: %w", pvc.Name, err)
 	}
 	return nil
 }
 
 func (o *Orchestrator) getJobExitCode(ctx context.Context, namespace, jobName string) restic.ExitCode {
-	pods, err := o.k8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "job-name=" + jobName,
-	})
-	if err != nil || len(pods.Items) == 0 {
+	exitCode, found, err := o.kubeClient.JobContainerExitCode(ctx, namespace, jobName, "restic")
+	if err != nil || !found {
 		return restic.ExitCodeUnknown
 	}
-	sort.Slice(pods.Items, func(i, j int) bool {
-		return pods.Items[i].CreationTimestamp.Time.After(pods.Items[j].CreationTimestamp.Time)
-	})
-	pod := pods.Items[0]
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == "restic" && status.State.Terminated != nil {
-			return restic.ExitCode(status.State.Terminated.ExitCode)
-		}
-	}
-	return restic.ExitCodeUnknown
+	return restic.ExitCode(exitCode)
+}
+
+func (o *Orchestrator) deleteRestoreJobBounded(ctx context.Context, namespace string, state *PipelineState) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	return o.kubeClient.DeleteJob(cleanupCtx, namespace, state.BackupJobName, kube.PipelineOwnership(state.Identity, pipeline.StageRestore))
 }
