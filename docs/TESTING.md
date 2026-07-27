@@ -1,98 +1,125 @@
-# Local Cluster Testing Guide (Minikube)
+# Local and Minikube Testing Guide
 
-This document provides a guide for testing the **restic-k8s-backup** application locally in a `minikube` cluster. It covers the E2E automation script, prerequisite CSI snapshot configuration, simulated NFS setups, and testing scenarios.
+This guide describes the current local checks and integrated minikube suite for
+`restic-k8s-backup`. The minikube assets live under
+[`jsonnet/environments/minikube`](../jsonnet/environments/minikube).
 
----
+## 1. Local Verification
 
-## 1. Automated E2E Run
+Run the Go checks from the repository root:
 
-For automated, single-command validation, run the E2E script:
+```bash
+go test ./...
+go vet ./...
+go test -race ./...
+```
+
+The focused Go tests cover configuration and per-PVC retention validation,
+typed state reconstruction, immutable runner contracts, UID-bound Job/Pod
+observation and deletion, scheduler capacity preservation, transactional
+finalization, and bounded explicit cleanup.
+
+To render the minikube Tanka environment without applying it:
+
+```bash
+cd jsonnet
+jb install
+cd ..
+TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show jsonnet/environments/minikube \
+  --ext-str imageTag=local \
+  --ext-str restoreVerificationInterval=1s \
+  --ext-str forceVerificationFailure=false \
+  --ext-str restoreOnly=false
+```
+
+Inspect the output for `CronJob.spec.concurrencyPolicy: Forbid`, the expected
+RBAC verbs, `restic/restic:0.18.1`, and the configured flags and environment
+variables. Runner Jobs are created dynamically by Go and are covered by the
+builder and integrated tests.
+
+## 2. Automated E2E Run
+
+Run the complete suite with:
 
 ```bash
 make e2e
 ```
 
-### What it does:
-1. **Cluster Setup**: Starts or connects to a `minikube` cluster and enables the `volumesnapshots` and `csi-hostpath-driver` addons.
-2. **Mock Environment**: Deploys the mock NFS simulation, repository credentials, and a stateful test application.
-3. **Build & Deploy**: Builds the orchestrator container locally and loads it into the minikube registry.
-4. **Execution**: Compiles the backup CronJob from Jsonnet, triggers a manual backup run, and verifies that the orchestrator successfully creates snapshots/clones, runs backups, and updates the source PVC annotations.
-5. **Built-in Restore Verification**: Forces a short `RESTORE_VERIFICATION_INTERVAL`, verifies that the orchestrator restores into a temporary PVC, validates the contents, and stamps `backup.restic.io/last-restore-validation-timestamp`.
-6. **Restore & Validation**: Deploys a mock restore Job, restores data onto a new PVC, launches a verification Pod, and verifies the sha256 checksum of data files.
-7. **Orchestrated Restore Validation**: Recreates an empty source PVC for bootstrap restore, then exercises a manual restore trigger. Both paths must stamp restore-specific success metadata and must not stamp backup success.
-8. **Negative Restore Validation**: Runs a second orchestrator Job in a test-only failure mode that mutates the snapshot clone before built-in restore verification, then verifies that the orchestrator Job itself fails, reports the verification failure in logs, and preserves the verification artifacts for inspection.
-9. **Cleanup**: Automatically cleans up all Kubernetes test resources upon completion.
+This invokes
+[`jsonnet/environments/minikube/run-e2e.sh`](../jsonnet/environments/minikube/run-e2e.sh).
+The script uses the `restic-e2e-test` profile by default, starts it when needed,
+and mutates test resources in that profile. Override its profile and runtime
+settings with the environment variables defined at the top of the script.
 
----
+The suite currently performs these checks:
 
-## 2. Prerequisite CSI and Storage Configuration
+1. Enables the CSI snapshot addons, installs Jsonnet dependencies, applies the
+   fixtures, builds the orchestrator image, loads it into minikube, and deploys
+   the Tanka environment.
+2. Runs a successful snapshot/clone backup with exact-ID restore verification,
+   durable source-PVC annotations, namespace-local credentials, and normal
+   ephemeral cleanup.
+3. Reconstructs a partially cleaned, durably finalized pipeline as
+   `cleanup-only`, removes its remaining snapshot, and proves that it creates
+   no new runner or derived PVC.
+4. Resumes a compatible pre-existing snapshot and rejects a metadata-correct
+   snapshot whose immutable source PVC is wrong, leaving the incompatible
+   resource untouched.
+5. Reattaches an active Restore Job for a disabled PVC under a one-runner limit.
+   A forced Pending observation returns `still-active`, preserves the Job and
+   its capacity, and prevents a queued PVC from creating any resource.
+6. Restores `latest:/data` into a standalone PVC root and verifies sentinel
+   hashes and expected paths.
+7. Exercises restore-only bootstrap probes: a missing repository remains
+   uninitialized and records `RepositoryMissing`; an existing repository plus
+   a non-empty PVC records `SafetyLockRejected` and starts no Restore Job.
+8. Exercises bootstrap and explicit restores, verifies data at
+   `/data/configs/...` rather than `/data/data/configs/...`, and proves each
+   durably recorded exact Restic snapshot ID remains discoverable.
+9. Forces a verification mismatch, expects Restic exit code `42`, records
+   `VerificationFailed`, and preserves the snapshot, clone, verification PVC,
+   backup Job, and verification Job for inspection.
+10. Runs explicit NFS cleanup against a compatible managed pair, then proves an
+    incompatibly configured same-named pair is rejected and preserved.
 
-To run manual validation or debug issues, set up the minikube CSI and NFS simulation:
+## 3. Minikube Fixtures
 
-### Volume Snapshots Addons
-Since Minikube's default storage class does not support snapshots, enable the Kubernetes CSI hostpath driver:
+For manual debugging, the relevant files are:
+
+- [`csi-hostpath-snapshotclass.yaml`](../jsonnet/environments/minikube/csi-hostpath-snapshotclass.yaml): CSI hostpath `VolumeSnapshotClass`.
+- [`local-nfs-simulation.yaml`](../jsonnet/environments/minikube/local-nfs-simulation.yaml): static test storage rooted at `/tmp/restic-nfs-test` in the minikube node.
+- [`restic-secret.yaml`](../jsonnet/environments/minikube/restic-secret.yaml): operator-owned source password Secret.
+- [`mock-app.yaml`](../jsonnet/environments/minikube/mock-app.yaml): source PVC and application Pod with the `/data/configs/restore-check.txt` sentinel.
+- [`local-restore-test.yaml`](../jsonnet/environments/minikube/local-restore-test.yaml): standalone Restic restore into a target PVC root.
+- [`restore-validator.yaml`](../jsonnet/environments/minikube/restore-validator.yaml): Pod used to inspect restored data.
+
+Enable the required addons when setting up a profile manually:
+
 ```bash
-minikube addons enable volumesnapshots
-minikube addons enable csi-hostpath-driver
+minikube addons enable volumesnapshots --profile=restic-e2e-test
+minikube addons enable csi-hostpath-driver --profile=restic-e2e-test
+kubectl apply -f jsonnet/environments/minikube/csi-hostpath-snapshotclass.yaml
 ```
-Then, register the VolumeSnapshotClass by applying [csi-hostpath-snapshotclass.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/csi-hostpath-snapshotclass.yaml).
 
-### NFS Simulation
-To simulate external backups, apply [local-nfs-simulation.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/local-nfs-simulation.yaml). This provisions a simulated PV/PVC mapping to `/tmp/restic-nfs-test` inside the minikube node.
+## 4. Manual Resumption Checks
 
-### Stateful Mock App & Credentials
-- Create a test repository password Secret by applying [restic-secret.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/restic-secret.yaml).
-- Deploy the mock application by applying [mock-app.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/mock-app.yaml). This pod continuously writes log data and maintains a sentinel file (`/data/configs/restore-check.txt`) used for integrity validation.
+When debugging restart behavior, use the typed phase names emitted by the
+current implementation:
 
----
+- `backup-job-active`, `verification-job-active`, `restore-job-active`, and
+  `bootstrap-probe-active` mean an exact Job UID is still active.
+- `backup-job-completed`, `verification-job-completed`,
+  `restore-job-completed`, and `bootstrap-probe-completed` mean the Job is
+  terminal and its structured termination result is ready for finalization.
+- `cleanup-only` means the source PVC already contains a matching durable
+  finalization record; reconciliation may delete remaining validated evidence
+  but must not create a runner.
+- `needs-attention` means ownership, identity, immutable configuration, or
+  resource relationships could not be proven. The resources remain untouched.
 
-## 3. End-to-End Test Scenarios
-
-The E2E suite and manual validation cover the following key resilience scenarios:
-
-### Test Scenario 1: Happy Path E2E Backup
-Trigger a one-off backup Job from the orchestrator CronJob and watch the lifecycle. Verify that:
-1. A `VolumeSnapshot` is created and transitions to `Ready`.
-2. A temporary Clone PVC is provisioned from the snapshot.
-3. A Restic Job runs, mounts the clone, initializes/backs up to the NFS target, and forgets/prunes according to the retention settings.
-4. When `RESTORE_VERIFICATION_INTERVAL` is set, the orchestrator provisions a temporary restore PVC, restores the exact Restic snapshot ID produced by that backup, compares the restored files to the clone, and stamps `last-restore-validation-timestamp`.
-5. Ephemeral resources are cleaned up, and the source PVC receives completion annotations (`last-backup-run`, `last-backup-timestamp`, `last-backup-status: "Succeeded"`).
-
-### Test Scenario 2: Signal Termination & Resumption
-Verify that killing the orchestrator pod mid-run does not disrupt running backups.
-- Remove run marker annotations from the mock PVC.
-- Trigger a backup run and terminate the orchestrator Pod immediately after the restic runner Job has been spawned.
-- Verify that the active restic runner Pod continues running to completion independently in the cluster.
-
-### Test Scenario 3: State Reconstruction and Log Re-attachment
-Verify that starting a new orchestrator Pod allows it to re-attach to the still-running backup Job from Scenario 2.
-- Start a new orchestrator Job (passing the same `JOB_NAME` environment context).
-- The logs should output `PVC is in state: JobActive`, and show the orchestrator streaming logs from the running runner Pod and cleaning up normally when complete.
-
-### Test Scenario 4: Offline Job Completion
-Verify that the orchestrator handles jobs that finish while it is completely offline.
-- Trigger a run, wait until the restic runner Job is spawned, and delete the orchestrator Job.
-- Wait for the runner Job to finish execution.
-- Launch a new orchestrator instance. Verify it detects `PVC is in state: JobCompleted`, performs final resource cleanup, and stamps successful annotations on the source PVC.
-
-### Test Scenario 5: Skip Redundant Executions
-Verify that running the orchestrator twice in the same CronJob invocation doesn't perform redundant work.
-- Execute a backup run and let it complete.
-- Trigger a second execution using the same `JOB_NAME` environment variable.
-- Verify that the orchestrator logs `Skipping PVC: already successfully backed up in run...` and does not spawn new snapshots or jobs.
-
-### Test Scenario 6: Concurrency Semaphore Enforcement
-Verify that the orchestrator limits concurrent execution of backup pipelines.
-- Create multiple mock PVCs labeled for backup.
-- Set `--max-concurrent-jobs=1` in the manifest and run the orchestrator.
-- Verify that only one backup Job runs at any single moment. Subsequent pipelines should start sequentially.
-
-### Test Scenario 7: Data Integrity & Restore Verification
-Verify that the backed up data can be successfully restored:
-1. **Restore**: Apply [local-restore-test.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/local-restore-test.yaml) to create `mock-app-restore-pvc` and run a restore Job that pulls from the simulated NFS repository. The job executes `restic restore latest:/data --target /target` to restore the backed-up `/data` subtree at the target PVC root.
-2. **Validation**: Apply [restore-validator.yaml](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube/restore-validator.yaml) to mount the restored PVC on a sleeping verification Pod. Run a hash check to compare the restored files with the source:
-   ```bash
-   kubectl exec -n default mock-app -- sha256sum /data/configs/restore-check.txt
-   kubectl exec -n default restore-validator -- sha256sum /target/configs/restore-check.txt
-   ```
-   Verify that the hashes are identical and the log files are fully restored.
+To test interruption, terminate only the orchestrator Pod after a runner Job
+has been created. The runner must remain in Kubernetes. A subsequent
+orchestrator run inventories active Jobs before PVC filtering, validates the
+Job contract and controlled Pod UID, and reattaches. If observation ends while
+the runner is still active or cannot be inspected, queued dispatch stops for
+that run and the runner evidence remains available for the next restart.

@@ -74,7 +74,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R8 | Make explicit NFS cleanup configuration-aware | R0 | Complete |
 | R9 | Validate per-PVC retention overrides | R0 | Complete |
 | R10 | Bound explicit managed-resource cleanup | R5, R8 | Complete |
-| R11 | Reconcile documentation and run final integrated verification | R1-R10 | Pending |
+| R11 | Reconcile documentation and run final integrated verification | R1-R10 | Complete |
 
 Allowed status values are `Pending`, `In progress`, `Blocked`, and `Complete`.
 Set a task to `In progress` only while implementing it and to `Complete` only
@@ -766,6 +766,28 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Documentation and integrated remediation verification close out R11
+
+Task R11 reconciles `README.md`, `docs/DESIGN.md`,
+`docs/IMPLEMENTATION.md`, and `docs/TESTING.md` with the final implementation.
+The documents now use the exact operation, stage, phase, and runner-observation
+names; describe root-layout restores and exact Restic identity preservation;
+separate restore-only bootstrap probes from backup; explain immutable
+reconstruction, cleanup-only finalization, UID-bound Pod ownership, complete
+runner inventory, non-terminal capacity preservation, NFS cleanup
+configuration, and the bounded cleanup deadline; and point to the current
+`jsonnet/environments/minikube` assets.
+
+The Tanka render retained `CronJob.spec.concurrencyPolicy: Forbid`, the expected
+RBAC verbs, the pinned `restic/restic:0.18.1` runner image, and the configured
+flags and environment variables. The smoke harness now additionally asserts
+that the exact backup snapshot ID recorded on the PVC remains discoverable and
+that failed verification retains its supporting backup Job as well as the
+verification Job and volume evidence. `go test ./...`, `go vet ./...`, `go
+test -race ./...`, shell syntax validation, Tanka rendering, and the full
+minikube suite passed. The original plan's reopened Phases 0, 1, and 4 through
+8 are therefore complete.
 
 ### 2026-07-26: Explicit managed cleanup has one ordered overall deadline
 

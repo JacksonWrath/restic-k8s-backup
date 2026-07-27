@@ -2,7 +2,7 @@
 
 This guide details the codebase structure, Go orchestrator CLI design, Kubernetes manifest setup via Jsonnet, and operation procedures (initialization and restoration) for the **restic-k8s-backup** application.
 
-The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). This guide describes that target behavior; the plan identifies known implementation gaps and assigns them to later phases. The current code is not a competing specification.
+The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). The completed implementation audit and remediation record are maintained in [REFACTOR_REMEDIATION_PLAN.md](REFACTOR_REMEDIATION_PLAN.md).
 
 ---
 
@@ -10,20 +10,21 @@ The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). Thi
 
 The project layout separates the Go implementation from the deployment configurations:
 
-* **[cmd/backup-orchestrator](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator)**: Contains the Go implementation of the backup orchestrator. It is modularized into separate files covering:
-  - Process wiring, signal handling, client initialization, logging, and exit status ([main.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/main.go))
-  - Main loop and execution workflow ([orchestrator_run.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_run.go))
-  - State detection and reconstruction ([orchestrator_state.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_state.go))
-  - Kubernetes resource creation ([orchestrator_resources.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_resources.go))
-  - Restic Job definition and execution ([orchestrator_job.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_job.go))
-  - Transactional source-PVC finalization ([orchestrator_finalization.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_finalization.go))
-  - Active resources cleanups ([cleanup.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/cleanup.go))
-  - Helper functions ([orchestrator_helpers.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_helpers.go))
-  - Types and labels configuration ([orchestrator_types.go](file:///Users/daleajackson/Developer/restic-k8s-backup/cmd/backup-orchestrator/orchestrator_types.go))
-* **[internal/config](file:///Users/daleajackson/Developer/restic-k8s-backup/internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
-* **[internal/pipeline](file:///Users/daleajackson/Developer/restic-k8s-backup/internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, validated resource-group reconstruction, and legal in-process transitions. State values are opaque so orchestration code cannot assemble incompatible resource combinations.
-* **[jsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet)**: Templates defining the `CronJob`, `RBAC` roles, and default configuration parameters used to deploy the backup orchestrator in a production environment.
-* **[testing/minikube](file:///Users/daleajackson/Developer/restic-k8s-backup/testing/minikube)**: Setup configurations, simulated resources, E2E runner scripts, and validation resources for local validation.
+* **[cmd/backup-orchestrator](../cmd/backup-orchestrator)**: Contains process wiring plus the finite orchestration workflow:
+  - Process wiring, signal handling, client initialization, logging, and exit status ([main.go](../cmd/backup-orchestrator/main.go))
+  - Main execution and workflow transitions ([orchestrator_run.go](../cmd/backup-orchestrator/orchestrator_run.go))
+  - Active-runner inventory before PVC filtering ([orchestrator_inventory.go](../cmd/backup-orchestrator/orchestrator_inventory.go))
+  - State discovery and reconstruction ([orchestrator_state.go](../cmd/backup-orchestrator/orchestrator_state.go))
+  - Kubernetes resource orchestration and explicit cleanup planning ([orchestrator_resources.go](../cmd/backup-orchestrator/orchestrator_resources.go))
+  - Runner Job execution and typed observation handling ([orchestrator_job.go](../cmd/backup-orchestrator/orchestrator_job.go))
+  - Transactional source-PVC finalization ([orchestrator_finalization.go](../cmd/backup-orchestrator/orchestrator_finalization.go))
+  - Normal pipeline cleanup ([cleanup.go](../cmd/backup-orchestrator/cleanup.go))
+* **[internal/config](../internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
+* **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, validated resource-group reconstruction, durable finalization records, cleanup-only state, and legal in-process transitions.
+* **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
+* **[internal/restic](../internal/restic)**: Owns embedded runner scripts, stage-aware Job construction, immutable runner-contract validation, and the structured result protocol.
+* **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
+* **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 
 ---
 
@@ -44,13 +45,24 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--restic-image`: Version-pinned Docker image used for the restic runner jobs (default `restic/restic:0.18.1`).
 - `--cluster-name`: Host/cluster identifier tagged on snapshots.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
-- `--max-concurrent-jobs`: Maximum active Restic backup, verification, and restore Jobs. Jobs discovered during restart count toward the same capacity.
+- `--max-concurrent-jobs`: Maximum active Restic backup, verification, restore, and bootstrap-probe Jobs. Jobs discovered before PVC filtering during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
+- `--restore-only`: Skips regular backups, processes explicit restore triggers, and runs non-backup bootstrap eligibility probes for untriggered state-less PVCs.
 - `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It inventories and preflights the full scope, then deletes owned runners/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and target-namespace runner credential Secrets in dependency order. Stable managed NFS infrastructure is last and is removed only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched. The operator-owned source password Secret is never removed.
 - `--cleanup-timeout`: Positive Go duration bounding the entire explicit managed-resource cleanup command (default `10m`). A deadline or cancellation stops later dependent phases, preserves resources whose safe deletion cannot be proven, and returns an actionable error; cleanup never force-deletes finalizers or unrelated Pods.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
-Configuration is validated before Kubernetes clients are created. Retention values must be non-negative, `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode.
+Configuration is validated before Kubernetes clients are created. Global and per-PVC retention values must be non-negative, and the resolved daily/weekly policy cannot be all zero because the pinned Restic command requires at least one retention policy. `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode. Invalid PVC annotations are rejected before a new snapshot or other pipeline resource is created.
+
+### Pipeline Vocabulary
+
+The metadata and state packages use exact typed values:
+
+- Operations: `backup`, `restore`, `bootstrap-restore`, and `bootstrap-probe`.
+- Stages: `snapshot`, `clone`, `backup`, `verify-restore`, `verify`, `restore`, `bootstrap-probe`, `nfs`, and `credentials`.
+- Runner observations: `terminal-succeeded`, `terminal-failed`, `still-active`, and `observation-failed`.
+
+Verification stages belong to a `backup` operation. A matching durable finalization record closes remaining resources into `cleanup-only`; that state can delete validated evidence but cannot create another runner.
 
 ### Upgrade boundary for legacy pipeline resources
 
@@ -71,15 +83,21 @@ remain resumable across ordinary upgrades.
 
 ## 3. Deployment Manifests (Jsonnet)
 
-Manifest creation is handled declaratively using Jsonnet. The library in [jsonnet/backup.libsonnet](file:///Users/daleajackson/Developer/restic-k8s-backup/jsonnet/backup.libsonnet) exposes a function `backupOrchestrator` which accepts a single configuration object (containing fields such as `namespace`, `targetNamespace`, `snapshotClass`, etc., merged with default values) and generates:
+Manifest creation is handled declaratively using Jsonnet. The library in [jsonnet/backup.libsonnet](../jsonnet/backup.libsonnet) exposes a function `backupOrchestrator` which accepts a single configuration object (containing fields such as `namespace`, `targetNamespace`, `snapshotClass`, etc., merged with default values) and generates:
 - The **ServiceAccount** and associated **ClusterRole** / **ClusterRoleBinding** detailing least-privilege API permissions required (PVCs, Secrets, Pod logs, Jobs, VolumeSnapshots).
 - The **CronJob** resource that executes the orchestrator container on the specified schedule, feeding in the customized flags and tracking execution runs via the Downward API `JOB_NAME` environment variable.
 
-The CronJob keeps `spec.concurrencyPolicy: Forbid` so scheduled orchestrator runs do not overlap. Within a run, the scheduler counts every active Restic backup, verification, and restore Job, including work reconstructed after restart. Existing Jobs are observed rather than terminated if they already exceed a reduced limit, and no new runner starts until capacity is available.
+The CronJob keeps `spec.concurrencyPolicy: Forbid` so scheduled orchestrator runs do not overlap. Within a run, active-runner inventory precedes PVC selection and restore-only filtering. The scheduler counts every active backup, verification, restore, and bootstrap-probe Job, including work for a disabled or missing source PVC. Existing Jobs are observed rather than terminated if they already exceed a reduced limit, and no new runner starts until capacity is available. A Pending timeout or failed API observation is non-terminal: capacity remains reserved and queued dispatch stops for that run.
 
 ### Stable NFS Infrastructure
 
-For every target namespace, normal execution ensures or validates a managed static NFS PV/PVC pair and reuses it across runs. These resources are not ephemeral pipeline artifacts and are not deleted at the end of a normal run. Reconciliation preflights both names before creating either missing resource or repairing a stale binding UID. A resource is reusable only when its ownership metadata and relevant immutable configuration match; same-named unmanaged or incompatible resources cause an actionable error and remain untouched. A stale claim UID is cleared only on a proven-compatible managed PV after the paired PVC has also passed validation. Removal happens only through `--cleanup-managed-resources`, and ownership, resource-read, Pod-list, or active-mount uncertainty fails closed.
+For every target namespace, normal execution ensures or validates a managed static NFS PV/PVC pair and reuses it across runs. These resources are not ephemeral pipeline artifacts and are not deleted at the end of a normal run. Reconciliation preflights both names before creating either missing resource or repairing a stale binding UID. A resource is reusable only when its ownership metadata and relevant immutable configuration match; same-named unmanaged or incompatible resources cause an actionable error and remain untouched. A stale claim UID is cleared only on a proven-compatible managed PV after the paired PVC has also passed validation. Removal happens only through `--cleanup-managed-resources`. NFS deletion requires enough server, share/subpath, and CSI-driver configuration to render and validate the expected immutable pair; otherwise the pair is preserved and the command reports the missing validation inputs. Ownership, resource-read, Pod-list, or active-mount uncertainty also fails closed.
+
+### Reconstruction and Job/Pod Identity
+
+Discovery returns typed, workflow-relevant descriptions instead of exposing raw Kubernetes objects to orchestration. Reconstruction validates VolumeSnapshot sources, PVC data sources, stage-specific mounts, exact snapshot-selector environment values, embedded script contracts, and owned credential `SecretKeyRef` relationships. It does not compare mutable defaults such as the current runner image when reattaching compatible work from an older deployment.
+
+Every runner observation first resolves the exact Job and UID. Pod labels narrow the list, but only the single Pod controlled by that Job UID may supply logs, termination results, or failure details. Cleanup preflights the full Pod list and owner references before mutation and uses UID preconditions for explicit Pod and Job deletion. A list failure, owner mismatch, or multiple plausible controlled Pods leaves the Job and Pods untouched.
 
 ---
 
@@ -125,12 +143,17 @@ explicit managed-resource cleanup.
 
 ### Safety Check and Auto-Restoration
 To prevent data loss on cluster recreate:
-1. When a targeted PVC lacks backup annotations, the bootstrap workflow checks whether a Restic repository exists and whether the source clone is empty (ignoring `lost+found`). This probe is not a successful backup.
+1. During a normal run, when a targeted PVC lacks backup annotations, the snapshot-and-clone backup preflight checks whether a Restic repository exists and whether the source clone is empty (ignoring `lost+found`). A bootstrap outcome is not a successful backup.
 2. Bootstrap restore and normal backup remain distinct operations with distinct durable outcomes.
 3. If the repository exists:
    - If the PVC is empty, the orchestrator records a bootstrap-required backup attempt and starts a distinct bootstrap Restore Job. The Job resolves `latest` to an exact Restic snapshot ID, and the orchestrator records that restore identity durably before deleting the Job.
    - If the PVC is not empty, the orchestrator fails with a safety-lock outcome, preventing overwrites.
-4. You can pass `--restore-only` CLI parameter (or `restoreOnly: true` in tanka) to make the orchestrator run in restore-only mode, only processing these restores and skipping regular backups.
+4. In `--restore-only` mode, an untriggered state-less PVC first runs a separate `bootstrap-probe` Job against the live target. This probe consumes capacity but never initializes or backs up a repository:
+   - Missing repository: record `RepositoryMissing`, clean the probe, and skip without backup success.
+   - Existing repository and empty PVC: record bootstrap eligibility, clean the probe, and start a new `bootstrap-restore` pipeline.
+   - Existing repository and non-empty PVC: record `SafetyLockRejected`, clean the probe, and start no Restore Job.
+   - Probe failure: durably record failure and do not restore.
+5. A validated explicit restore trigger is intentional and starts a `restore` operation directly in either normal or restore-only mode.
 
 ---
 

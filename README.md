@@ -27,8 +27,8 @@ The orchestrator utilizes the **Snapshot-and-Clone** pattern to back up live per
 7. **Cleanup**: Only after durable finalization succeeds, deletes the ephemeral Restic Jobs, Clone PVCs, verification PVCs, and VolumeSnapshots. The managed NFS PV/PVC is retained for reuse.
 
 ### Key Features
-- **Resilience & Resumption**: If the orchestrator is terminated (e.g. node eviction or OOM), a restarted instance reconstructs the pipeline state, re-attaching to running Jobs or completing durable finalization before cleanup.
-- **Concurrency Limiting**: Counts every active Restic backup, verification, and restore Job against the configured capacity, including Jobs discovered after a restart.
+- **Resilience & Resumption**: If the orchestrator is terminated (e.g. node eviction or OOM), a restarted instance reconstructs the pipeline from spec-validated Kubernetes resources and durable source-PVC metadata. It reattaches to running Jobs, resumes finalization, or performs cleanup-only work without rerunning an already finalized pipeline.
+- **Concurrency Limiting**: Counts every active Restic backup, verification, restore, and restore-only bootstrap-probe Job against the configured capacity, including Jobs discovered before PVC filtering after a restart.
 - **Automated Verification**: Periodically restores backups and runs file diffs to guarantee data recoverability.
 
 ## What it *Doesn't* Do
@@ -38,14 +38,14 @@ The orchestrator utilizes the **Snapshot-and-Clone** pattern to back up live per
 
 ## Behavioral Contract
 
-The approved behavioral contract is maintained in [docs/REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md). It is authoritative when the current implementation or older documentation disagrees; the plan also identifies known gaps assigned to later phases.
+The approved behavioral contract is maintained in [docs/REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md). The completed audit remediation and its verification record are in [docs/REFACTOR_REMEDIATION_PLAN.md](docs/REFACTOR_REMEDIATION_PLAN.md).
 
 - **Success**: A backup succeeds only when Restic creates a snapshot and its exact ID is captured. When verification is due, that same ID must be restored and compared with the clone that was backed up. Restore, bootstrap restore, no-op, and backup outcomes are distinct.
 - **Verification recovery**: A failed verification is recorded separately from backup success and retains the complete pipeline evidence for inspection. After correcting the cause, run explicit managed-resource cleanup; the next normal run creates a fresh pipeline.
-- **Ownership and identity**: Related ephemeral resources carry management, source, operation, stage, and pipeline identity. A matching name is never sufficient to adopt, mutate, or delete a resource. Conflicting or incomplete groups require attention rather than a newest-resource guess.
-- **Resumption**: Kubernetes resources and durable PVC metadata are the state store. Completed runner evidence remains available until the source PVC result is durably finalized.
+- **Ownership and identity**: Related ephemeral resources carry management, source, operation, stage, and pipeline identity. A matching name or metadata alone is never sufficient to adopt, mutate, observe as authoritative, or delete a resource: immutable workflow relationships and exact Job/Pod controller UIDs are validated first. Conflicting or incomplete groups require attention rather than a newest-resource guess.
+- **Resumption**: Kubernetes resources and durable PVC metadata are the state store. Completed runner evidence remains available until the source PVC result is durably finalized; remaining resources for that finalized pipeline reconstruct as cleanup-only work.
 - **Cleanup**: Read the runner outcome first, persist the source PVC result second, and clean up ephemeral resources last. Failed finalization preserves evidence. Cleanup is ownership-aware, ordered, bounded, and fails closed if listing, ownership validation, or active-mount inspection fails.
-- **Concurrency**: Every active backup, verification, and restore Job consumes one slot. Existing Jobs are reattached even if a reduced limit is already exceeded, but no new runner starts until capacity is available. The deployment keeps `CronJob.spec.concurrencyPolicy: Forbid`.
+- **Concurrency**: Every active backup, verification, restore, and bootstrap-probe Job consumes one slot. Inventory happens before PVC selection and restore-only filtering. Existing Jobs are reattached even if a reduced limit is already exceeded, but no new runner starts until capacity is available. A Pending timeout or observation failure keeps the slot reserved and stops queued dispatch for that run. The deployment keeps `CronJob.spec.concurrencyPolicy: Forbid`.
 - **NFS infrastructure**: The orchestrator ensures one stable managed NFS PV/PVC pair per target namespace. Normal runs validate and reuse it; only explicit managed-resource cleanup may remove it. Same-named unmanaged or incompatibly configured resources are rejected and left untouched.
 
 ---
@@ -137,9 +137,9 @@ When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you 
 | Parameter | Default Value | Description / Recommended Overrides |
 |---|---|---|
 | `schedule` | `'0 2 * * *'` | The CronJob schedule. Default runs daily at 2:00 AM. For active environments, consider setting it to `'0 */12 * * *'` (every 12 hours). |
-| `maxConcurrentJobs` | `3` | Maximum active Restic backup, verification, and restore Jobs. For resource-constrained clusters, set this to `1` or `2` to limit CPU/Memory/NFS-IO stress. |
+| `maxConcurrentJobs` | `3` | Maximum active Restic backup, verification, restore, and bootstrap-probe Jobs. For resource-constrained clusters, set this to `1` or `2` to limit CPU/Memory/NFS-IO stress. |
 | `restoreVerificationInterval` | `""` (Disabled) | Enable periodic automated recovery testing. Set to a Go duration string like `'168h'` (weekly validation) or `'24h'` (daily validation) to automatically run recovery validation. |
-| `restoreOnly` | `false` | If set to `true`, the orchestrator CronJob runs in restore-only mode, processing pending manual restore triggers and auto-restores while skipping regular backups. |
+| `restoreOnly` | `false` | If set to `true`, the orchestrator skips regular backups, processes explicit restore triggers, and runs non-backup bootstrap eligibility probes for untriggered state-less PVCs. |
 | `targetNamespace` | `""` | Namespace to scan for annotated PVCs. If left empty, the orchestrator scans all namespaces it has RBAC permissions to access. |
 | `clusterName` | `'kubernetes'` | A name used to tag Restic snapshots, helping differentiate backups if multiple clusters backup to the same NFS share. |
 | `namespace` | `'backup-system'` | The Kubernetes namespace where the orchestrator controller (CronJob, Secret reference) is deployed. |
@@ -177,7 +177,7 @@ If you have annotated one or more PVCs with a restore trigger (e.g. `backup.rest
 
 Cleanup is a separate maintenance operation, not part of a successful backup run. Invoke the orchestrator image as a one-off Job using its normal ServiceAccount and the `--cleanup-managed-resources` flag. Add `--namespace=<target-namespace>` to restrict cleanup; without it, the command scans every namespace allowed by RBAC. The command has a 10-minute overall deadline by default; use `--cleanup-timeout=<duration>` to select another positive Go duration.
 
-The command inventories and preflights the full cleanup scope before mutation, then deletes owned runner Jobs/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and per-target runner credential Secrets in dependency order. It removes each stable managed NFS PV/PVC pair last, only when both resources pass ownership validation and no active Pod may still mount the claim. A timeout or safety failure stops later dependent phases and reports the resources that remain; it never triggers force deletion. The operator-provisioned source credential Secret is never deleted. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
+The command inventories and preflights the full cleanup scope before mutation, then deletes owned runner Jobs/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and per-target runner credential Secrets in dependency order. To remove stable NFS infrastructure, pass the same `--nfs-server`, `--nfs-path`, optional `--nfs-subpath`, and `--nfs-csi-driver` configuration used by normal reconciliation. Without sufficient configuration, independently validated pipeline cleanup may proceed, but the NFS pair is preserved and the command returns an actionable error. The pair is removed last, only when both resources match the expected immutable configuration and no active Pod may still mount the claim. A timeout or safety failure stops later dependent phases and reports the resources that remain; it never triggers force deletion. The operator-provisioned source credential Secret is never deleted. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
 
 ### Upgrading Restic
 
@@ -197,9 +197,12 @@ Restoration can be handled automatically by the orchestrator (during disaster re
 ### 1. Automatic Disaster Recovery (Safety Lock Auto-Restore)
 If your entire cluster is lost and rebuilt:
 1. Re-apply your PersistentVolumeClaims (PVCs) matching the original names and namespaces. They will start empty and lack backup annotations.
-2. The orchestrator will discover the PVCs and execute a pre-backup safety check:
-   - If a restic repository exists for the PVC and the PVC is empty, the orchestrator **automatically triggers a restore** of the `latest` snapshot.
-   - If the repository exists but the PVC is NOT empty (to prevent overwriting new data), the orchestrator blocks the run and fails the job with a safety lock error.
+2. The orchestrator discovers the PVC and applies the safety lock before any bootstrap restore:
+   - During a normal run, the snapshot-and-clone backup preflight detects an existing repository. An empty clone triggers a distinct `bootstrap-restore`; a non-empty clone is rejected rather than overwriting repository history.
+   - During `--restore-only`, an untriggered PVC with no durable state first runs a distinct `bootstrap-probe` Job against the live target. The probe never initializes a repository or performs a backup.
+   - If the repository exists and the PVC is empty, the orchestrator starts `bootstrap-restore`, resolves `latest` to an exact Restic snapshot ID, and restores `${SNAPSHOT_ID}:/data` to the PVC root.
+   - If the repository exists but the PVC is not empty, the orchestrator records `SafetyLockRejected`, starts no Restore Job, and fails the run.
+   - If the repository is missing in restore-only mode, the orchestrator records `RepositoryMissing` and skips the PVC without creating a repository or stamping backup success.
 
 ### 2. Declarative Restore (Manual Trigger)
 To manually trigger a restore of a PVC's data via the orchestrator:

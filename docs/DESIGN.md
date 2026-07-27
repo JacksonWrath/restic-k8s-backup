@@ -2,7 +2,7 @@
 
 This document defines the architectural design of the **restic-k8s-backup** application—a lightweight, highly resilient, and declarative backup orchestrator designed for personal Kubernetes clusters running Rook-Ceph storage.
 
-This document describes the approved behavioral contract. [REFACTOR_PLAN.md](REFACTOR_PLAN.md) is authoritative and records known implementation gaps that are intentionally corrected in later phases; those gaps must not be treated as alternative design decisions.
+This document describes the approved behavioral contract. [REFACTOR_PLAN.md](REFACTOR_PLAN.md) is authoritative, and [REFACTOR_REMEDIATION_PLAN.md](REFACTOR_REMEDIATION_PLAN.md) records the audit fixes and integrated verification that brought the implementation back into agreement with it.
 
 ---
 
@@ -144,13 +144,13 @@ Every ephemeral resource provisioned by the orchestrator is stamped with metadat
 - Labels:
   - `backup.restic.io/managed-by: restic-backup-orchestrator`
   - `backup.restic.io/source-pvc: <safe-source-identity>`
-  - `backup.restic.io/operation: <backup | verification | restore>`
-  - `backup.restic.io/stage: <snapshot | clone | backup | verification | restore>`
+  - `backup.restic.io/operation: <backup | restore | bootstrap-restore | bootstrap-probe>`
+  - `backup.restic.io/stage: <snapshot | clone | backup | verify-restore | verify | restore | bootstrap-probe | nfs | credentials>`
   - `backup.restic.io/pipeline-id: <safe-pipeline-identity>`
 - Annotations:
   - Full human-readable source and pipeline values that cannot safely fit in labels.
 
-Resource names alone do not establish ownership. Before adopting, mutating, or deleting an existing resource, the orchestrator validates management identity, pipeline identity, and relevant immutable configuration.
+`verify` and `verify-restore` are stages of a `backup` operation rather than separate operations. Resource names and metadata alone do not establish ownership. Before adopting, observing as authoritative, mutating, or deleting an existing resource, the orchestrator validates management identity, pipeline identity, and the workflow-relevant immutable configuration.
 
 ### State Reconstruction on Resumption
 If the orchestrator is terminated (e.g. node eviction, OOM kill) mid-run, a restarted instance does not blind-delete resources or start from scratch. Instead, it **reconstructs the state of the pipeline** for each target PVC:
@@ -165,16 +165,18 @@ stateDiagram-v2
         DetectGaps --> State_NoResources : No snapshot, PVC, or Job found
         DetectGaps --> State_SnapshotOnly : Snapshot exists, no Clone PVC
         DetectGaps --> State_CloneOnly : Snapshot & Clone PVC exist, no Job
-        DetectGaps --> State_JobActive : Job exists and running
-        DetectGaps --> State_JobCompleted : Job exists and finished (Success/Failure)
+        DetectGaps --> State_JobActive : Exact runner Job is active
+        DetectGaps --> State_JobCompleted : Exact runner Job is terminal
+        DetectGaps --> State_CleanupOnly : Matching durable finalization exists
         DetectGaps --> State_NeedsAttention : Conflicting/incomplete identity group
     }
 
     State_NoResources --> Phase1_Snapshot : Create Snapshot
     State_SnapshotOnly --> Phase2_Clone : Wait for Snapshot ready -> Create Clone PVC
     State_CloneOnly --> Phase3_Backup : Wait for PVC bound -> Launch Restic Job
-    State_JobActive --> Phase4_Wait : Re-attach to Job logs -> Wait for completion
+    State_JobActive --> Phase4_Wait : Reattach by Job UID -> observe owned Pod
     State_JobCompleted --> Phase5_Finalize : Read runner outcome
+    State_CleanupOnly --> Phase5_Cleanup : Never create another runner
     State_NeedsAttention --> [*] : Report explicit conflict
     
     Phase1_Snapshot --> Phase2_Clone
@@ -187,12 +189,15 @@ stateDiagram-v2
 ```
 
 - **Detecting Completed Jobs**: If a runner Job is already complete, the resumed orchestrator reads its exact outcome and retries durable finalization before considering cleanup. Completed evidence is not discarded merely because the Job stopped running.
+- **Immutable reconstruction**: A candidate snapshot, derived PVC, or runner Job must prove its source, data source, mounts, selector, credential reference, script contract, operation, stage, source, and pipeline relationships. Metadata-correct but spec-incompatible resources become `NeedsAttention` and remain untouched.
+- **UID-bound runner observation**: Pod labels only narrow discovery. Logs, termination results, failure details, and deletion use the single Pod whose controlling owner reference matches the exact Job UID. Missing or ambiguous ownership fails closed; creation time is never a tiebreaker.
 - **Runner Job retention**: Runner Jobs do not set an automatic Kubernetes TTL. Successful Jobs are removed only after durable finalization; interrupted or failed evidence remains until resumption or explicit managed-resource cleanup.
 - **Independent Finalization per PVC**: Each PVC pipeline is independent. Once one pipeline has a durable result, its owned ephemeral resources can be cleaned up without waiting for other PVCs. A failed finalization preserves that pipeline's evidence.
+- **Cleanup-only reconstruction**: If durable source-PVC metadata matches a remaining pipeline's identity, operation, status, and exact result identity, that pipeline is closed and may only resume idempotent cleanup. It cannot transition back to Restic runner creation after partial cleanup.
 - **Durable Run Tracking**: Before successful cleanup, the orchestrator stamps a state marker on the **Source PVC** using annotations:
   - `backup.restic.io/last-attempt-timestamp: <rfc3339-timestamp>`
-  - `backup.restic.io/last-attempt-status: <Succeeded | Failed | VerificationFailed | BootstrapRequired | SafetyLockRejected>`
-  - `backup.restic.io/last-attempt-operation: <backup | restore | bootstrap-restore>`
+  - `backup.restic.io/last-attempt-status: <Succeeded | Failed | VerificationFailed | BootstrapRequired | SafetyLockRejected | RepositoryMissing>`
+  - `backup.restic.io/last-attempt-operation: <backup | restore | bootstrap-restore | bootstrap-probe>`
   - `backup.restic.io/last-attempt-pipeline-id: <pipeline-identity>`
   - `backup.restic.io/last-backup-run: <orchestrator-job-name>` (the parent execution Job ID, e.g., `backup-orchestrator-28634120`)
   - `backup.restic.io/last-backup-timestamp: <rfc3339-timestamp>`
@@ -236,6 +241,7 @@ Rather than defining inline NFS mounts in every runner Job, the orchestrator ens
 - A same-named unmanaged resource or incompatible managed resource causes a clear error and remains untouched. Reconciliation reads and validates both sides of the pair before creating a missing resource or changing binding metadata.
 - A stale claim UID may be cleared only on a proven-compatible managed PV after the paired PVC has also passed validation; a matching name alone is never sufficient.
 - NFS infrastructure is removed only by explicit managed-resource cleanup. That cleanup prevalidates ownership of the full pair and preserves the resources if resource reads, Pod listing, or active-mount inspection fails. A terminating non-terminal Pod is still considered active.
+- Explicit NFS cleanup requires the same server, share/subpath, and CSI-driver configuration used to render the expected pair. Missing configuration preserves the pair and returns an actionable error while independently validated pipeline cleanup may continue.
 
 ### Repository Layout
 A separate Restic repository is established for every target PVC to ensure isolation and performance:
@@ -280,7 +286,7 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 | `""` (Core) | `namespaces` | `get`, `list` | Discover target namespaces |
 | `""` (Core) | `secrets` | `get`, `create`, `update`, `delete` | Read the source password and reconcile owned target-namespace runner credentials |
 | `""` (Core) | `pods`, `pods/log` | `get`, `list`, `delete` | Monitor runner Pods, fetch logs, and perform owned cleanup |
-| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, and restore Jobs |
+| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, restore, and bootstrap-probe Jobs |
 | `snapshot.storage.k8s.io` | `volumesnapshots` | `get`, `list`, `create`, `delete` | Provision and clean up CSI Volume Snapshots |
 
 ---
@@ -291,9 +297,10 @@ To prevent a cluster-wide backup wave from overwhelming Rook-Ceph storage pools 
 
 ### Concurrency Architecture
 - **Configurable Limit**: `--max-concurrent-jobs` limits active Restic runners, not merely newly queued PVC pipelines.
-- **Complete accounting**: Every active backup, verification, and restore Job consumes one slot, including Jobs discovered during restart.
+- **Complete accounting**: Before PVC selection or restore-only filtering, the orchestrator inventories every managed active backup, verification, restore, and bootstrap-probe Job in scope. Each consumes one slot, including valid work for a disabled PVC and orphaned work whose source PVC is missing.
 - **Dynamic Queueing**: No new runner starts while the active runner count is at or above the configured limit.
 - **Non-blocking Re-attachment**: Existing Jobs are reattached and observed rather than terminated if a lower configuration means they already exceed the limit. New runners wait until the active count falls below the limit.
+- **Observation uncertainty**: Pending timeouts are `still-active`, not terminal failures. A non-terminal observation exit or API inspection failure keeps capacity reserved and stops remaining queued dispatch for that orchestrator run.
 - **Scheduled-run exclusion**: `CronJob.spec.concurrencyPolicy: Forbid` prevents overlapping scheduled orchestrator Jobs. The in-process scheduler separately controls per-PVC Restic runner capacity.
 
 ---
@@ -305,7 +312,7 @@ The orchestrator integrates disaster recovery mechanisms and declarative manual 
 ### Safety Lock & Automatic Restoration (Disaster Recovery)
 When a Kubernetes cluster is completely recreated, stateful workloads and their PersistentVolumeClaims (PVCs) are provisioned empty and without their historical annotations. If the orchestrator executes blindly, it runs a backup of the empty volume over the existing NFS restic repository, which can eventually prune valid historical snapshots.
 
-To protect data, the orchestrator implements a safety check during the initial backup phase:
+To protect data, the normal backup workflow implements a safety check during its initial snapshot-and-clone flow:
 1. **Targeting**: The orchestrator detects a PVC that has no backup annotations.
 2. **Pre-flight Check**: It snapshots and inspects the source without treating the probe as a successful backup.
 3. **Execution**: The bootstrap workflow performs the check:
@@ -315,13 +322,15 @@ To protect data, the orchestrator implements a safety check during the initial b
      - **PVC is Empty (Auto-Restore)**: The orchestrator resolves the intended Restic snapshot, records the resolved ID durably, and runs a distinct restore operation.
      - **PVC is Not Empty (Safety Block)**: The orchestrator aborts and reports an explicit safety-lock failure. This prevents overwriting valid history.
 
+Restore-only mode uses a separate `bootstrap-probe` operation for an untriggered PVC with no durable backup or restore state. The probe mounts the target PVC, consumes runner capacity, and reports a structured result without initializing or backing up a repository. A missing repository records `RepositoryMissing` and skips restore; an existing repository plus an empty PVC starts a new `bootstrap-restore` pipeline; an existing repository plus a non-empty PVC records `SafetyLockRejected` and starts no Restore Job. Explicit validated restore triggers bypass this eligibility probe because they are an intentional restore request.
+
 ### Declarative Manual Restore
 Users can manually trigger a restore of a PVC's backup at any time:
 1. **Trigger**: Workloads mounting the PVC are scaled down, and the PVC is annotated with `backup.restic.io/restore-trigger: "latest"` or a specific restic snapshot ID (e.g. `3a0c598b`). The selector is validated before it is used in metadata, an environment variable, or a Restic command.
 2. **Restore Execution**: The orchestrator detects the annotation, bypasses the backup pipeline, and creates a Restore Job that mounts the target PVC (Read-Write) and NFS.
 3. **Completion**:
-   - The Job restores data and returns the resolved exact snapshot ID through the runner result protocol.
+   - The Job resolves the selector, restores `${SNAPSHOT_ID}:/data` to the target PVC root, and returns the resolved exact snapshot ID through the runner result protocol. It does not mutate the snapshot identity by tagging it afterward.
    - The orchestrator persists restore-specific outcome metadata, including the resolved snapshot ID, before removing the Restore Job or trigger. Restore state is not represented by overloading backup-specific fields.
 
 ### Restore-Only Mode
-Using the `--restore-only` CLI flag (or `restoreOnly: true` Jsonnet config), you can run the orchestrator in a mode that skips regular backups and only processes pending manual restore triggers or auto-restores. This is particularly useful for cluster bootstrapping or emergency restores.
+Using the `--restore-only` CLI flag (or `restoreOnly: true` Jsonnet config), you can run the orchestrator in a mode that skips regular backups, processes explicit restore triggers, and runs bootstrap eligibility probes for untriggered state-less PVCs. This is particularly useful for cluster bootstrapping or emergency restores.

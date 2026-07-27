@@ -887,6 +887,7 @@ run_orchestrator_failure_validation() {
   fi
 
   kubectl get job -n "${namespace}" -l 'backup.restic.io/stage=verify,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
+  kubectl get job -n "${namespace}" -l 'backup.restic.io/stage=backup,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
   kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=verify-restore,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
   kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=clone,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
   kubectl get volumesnapshot -n "${namespace}" -l 'backup.restic.io/stage=snapshot,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
@@ -1231,6 +1232,12 @@ kubectl logs -n "${namespace}" "job/${job_name}" -c backup-orchestrator
 log "Verifying backup annotations"
 wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-run}' "${job_name}"
 wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
+backup_snapshot_id="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-snapshot}')"
+if [[ -z "${backup_snapshot_id}" ]]; then
+  printf 'Expected last-backup-snapshot annotation to contain the exact Restic snapshot ID.\n' >&2
+  exit 1
+fi
+assert_restic_snapshot_discoverable "${backup_snapshot_id}"
 wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/managed-by}' 'restic-backup-orchestrator'
 wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/stage}' 'credentials'
 validation_timestamp="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-restore-validation-timestamp}')"

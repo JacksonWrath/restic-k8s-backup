@@ -25,15 +25,15 @@ remediation tasks satisfy their acceptance criteria.
 
 | Phase | Description | Status |
 |---|---|---|
-| 0 | Record and maintain the behavioral contract | Pending |
-| 1 | Extract configuration and process wiring | Pending |
+| 0 | Record and maintain the behavioral contract | Complete |
+| 1 | Extract configuration and process wiring | Complete |
 | 2 | Centralize metadata, identity, time, and runner protocols | Complete |
 | 3 | Deduplicate resource and Job builders | Complete |
-| 4 | Introduce the Kubernetes facade | Pending |
-| 5 | Replace resource guessing with explicit state reconstruction | Pending |
-| 6 | Separate workflows and transactional finalization | Pending |
+| 4 | Introduce the Kubernetes facade | Complete |
+| 5 | Replace resource guessing with explicit state reconstruction | Complete |
+| 6 | Separate workflows and transactional finalization | Complete |
 | 7 | Replace the concurrency scheduler | Complete |
-| 8 | Make NFS infrastructure behavior explicit | Pending |
+| 8 | Make NFS infrastructure behavior explicit | Complete |
 | 9 | Credential and operational hardening | Complete |
 
 Allowed status values are `Pending`, `In progress`, `Blocked`, and `Complete`.
@@ -534,6 +534,21 @@ available. If it is unavailable, report that clearly; do not claim E2E
 verification.
 
 ## Decision log
+
+### 2026-07-26: Refactor remediation and integrated verification are complete
+
+All tasks in `REFACTOR_REMEDIATION_PLAN.md` are complete, closing the audited
+acceptance-criteria gaps in original Phases 0, 1, and 4 through 8. The public
+documentation now matches the implemented restore layout and exact-ID
+protocol, restore-only bootstrap probe, immutable reconstruction,
+cleanup-only finalization, UID-bound Job/Pod handling, complete active-runner
+accounting, non-terminal capacity preservation, configuration-aware NFS
+cleanup, and bounded explicit cleanup behavior. The final closeout passed `go
+test ./...`, `go vet ./...`, `go test -race ./...`, shell syntax validation,
+Tanka rendering and inspection, and the full minikube smoke suite. The smoke
+suite also proved that a durably recorded backup ID remains discoverable and
+that failed verification preserves both runner Jobs and all supporting volume
+evidence.
 
 ### 2026-07-26: Explicit managed cleanup uses a single bounded phase plan
 
