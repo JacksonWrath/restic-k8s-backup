@@ -49,7 +49,15 @@ This invokes
 [`jsonnet/environments/minikube/run-e2e.sh`](../jsonnet/environments/minikube/run-e2e.sh).
 The script uses the `restic-e2e-test` profile by default, starts it when needed,
 and mutates test resources in that profile. Override its profile and runtime
-settings with the environment variables defined at the top of the script.
+settings with the environment variables in
+[`e2e/config.sh`](../jsonnet/environments/minikube/e2e/config.sh). Set
+`E2E_PARALLEL_TESTS=0` to serialize every scenario while debugging.
+
+The entrypoint is intentionally small. Files under
+[`jsonnet/environments/minikube/e2e`](../jsonnet/environments/minikube/e2e)
+separate configuration, reusable Kubernetes/wait/debug helpers, cluster
+setup/cleanup, core backup and reconstruction checks, restore checks, NFS
+checks, and suite orchestration.
 
 The suite currently performs these checks:
 
@@ -61,11 +69,13 @@ The suite currently performs these checks:
    ephemeral cleanup.
 3. Reconstructs a partially cleaned, durably finalized pipeline as
    `cleanup-only`, removes its remaining snapshot, and proves that it creates
-   no new runner or derived PVC.
-4. Resumes a compatible pre-existing snapshot and rejects a metadata-correct
-   snapshot whose immutable source PVC is wrong, leaving the incompatible
-   resource untouched.
-5. Reattaches an active Restore Job for a disabled PVC under a one-runner limit.
+   no new runner or derived PVC. This runs concurrently with the standalone
+   restore in step 6 because cleanup-only performs no Restic repository write.
+4. In the isolated `restic-e2e-reconstruction` namespace, resumes a compatible
+   pre-existing snapshot and rejects a metadata-correct snapshot whose
+   immutable source PVC is wrong, leaving the incompatible resource untouched.
+5. Concurrently with step 4, in the isolated `restic-e2e-inventory` namespace,
+   reattaches an active Restore Job for a disabled PVC under a one-runner limit.
    A forced Pending observation returns `still-active`, preserves the Job and
    its capacity, and prevents a queued PVC from creating any resource.
 6. Restores `latest:/data` into a standalone PVC root and verifies sentinel
@@ -81,6 +91,12 @@ The suite currently performs these checks:
    backup Job, and verification Job for inspection.
 10. Runs explicit NFS cleanup against a compatible managed pair, then proves an
     incompatibly configured same-named pair is rejected and preserved.
+
+The suite has two bounded parallel groups: steps 3 and 6, followed by steps 4
+and 5. The baseline backup must create the repository first; the remaining
+restore checks delete or annotate `default/mock-app-pvc` and change the shared
+CronJob mode; and explicit NFS cleanup deletes shared infrastructure. Those
+dependencies require the other checks to stay linear on one minikube cluster.
 
 ## 3. Minikube Fixtures
 
