@@ -73,7 +73,7 @@ Do not combine unrelated tasks merely because they touch the same file.
 | R7 | Preserve capacity after non-terminal runner observation exits | R6 | Complete |
 | R8 | Make explicit NFS cleanup configuration-aware | R0 | Complete |
 | R9 | Validate per-PVC retention overrides | R0 | Complete |
-| R10 | Bound explicit managed-resource cleanup | R5, R8 | Pending |
+| R10 | Bound explicit managed-resource cleanup | R5, R8 | Complete |
 | R11 | Reconcile documentation and run final integrated verification | R1-R10 | Pending |
 
 Allowed status values are `Pending`, `In progress`, `Blocked`, and `Complete`.
@@ -766,6 +766,26 @@ cleanup collision safety.
 > marking phases complete without evidence.
 
 ## Remediation decision log
+
+### 2026-07-26: Explicit managed cleanup has one ordered overall deadline
+
+Task R10 adds a positive `--cleanup-timeout` with a 10-minute default and
+derives one context deadline for the complete explicit managed-resource
+cleanup command. Cleanup inventories and preflights the full target scope
+before mutation, then processes runner Jobs and their UID-bound Pods, derived
+PVCs, VolumeSnapshots, non-NFS PVs, runner credential Secrets, and validated
+inactive NFS infrastructure in dependency order. Errors from independent
+resources in one phase are joined, while any failed or timed-out phase
+preserves all later dependent phases. Runner Pods are deleted and observed
+before their Jobs so a Pod that remains terminating leaves its Job evidence
+inspectable. Cancellation is honored directly; explicit cleanup does not use
+an unbounded background context or force deletion.
+
+Focused tests cover failed inventory with no mutation, a stuck Pod deadline,
+dependent-resource preservation, joined runner errors, and cancellation. `go
+test ./...`, `go vet ./...`, `go test -race ./...`, and the full minikube smoke
+suite passed, including the compatible and incompatible explicit NFS cleanup
+scenarios.
 
 ### 2026-07-26: Retention overrides are validated before pipeline creation
 

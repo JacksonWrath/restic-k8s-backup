@@ -30,6 +30,13 @@ func PipelineOwnership(identity pipeline.Identity, stages ...pipeline.Stage) Own
 	}
 }
 
+// ValidateOwnership exposes the facade's ownership rule for callers that have
+// already listed an object as part of a read-only cleanup preflight. Mutating
+// methods repeat this validation against the current object before deletion.
+func ValidateOwnership(object metav1.Object, expected Ownership) error {
+	return validateOwnership(object, expected)
+}
+
 func validateOwnership(object metav1.Object, expected Ownership) error {
 	labels := object.GetLabels()
 	annotations := object.GetAnnotations()

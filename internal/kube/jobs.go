@@ -371,39 +371,57 @@ func (c *Client) JobContainerTermination(ctx context.Context, namespace, jobName
 }
 
 func (c *Client) DeleteJobAndPods(ctx context.Context, namespace, jobName string, ownership Ownership) error {
-	jobs := c.typed.BatchV1().Jobs(namespace)
-	job, err := jobs.Get(ctx, jobName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("get Job %s/%s before deletion: %w", namespace, jobName, err)
-	}
-	if err := validateOwnership(job, ownership); err != nil {
-		return fmt.Errorf("refuse to delete Job %s/%s: %w", namespace, jobName, err)
-	}
-	pod, err := c.jobPod(ctx, job)
-	if err != nil {
-		return fmt.Errorf("preflight Pods before deleting Job %s/%s: %w", namespace, jobName, err)
-	}
-	background := metav1.DeletePropagationBackground
-	jobUID := job.UID
-	if err := jobs.Delete(ctx, jobName, metav1.DeleteOptions{PropagationPolicy: &background, Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete Job %s/%s: %w", namespace, jobName, err)
+	job, pod, err := c.preflightJobDeletion(ctx, namespace, jobName, ownership)
+	if err != nil || job == nil {
+		return err
 	}
 	if pod != nil {
 		podUID := pod.UID
 		if err := c.typed.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete pod %s/%s for Job %s: %w", namespace, pod.Name, jobName, err)
 		}
-	}
-	return poll(ctx, 2*time.Second, func() (bool, error) {
-		remaining, err := c.jobPodByUID(ctx, namespace, jobName, jobUID)
-		if err != nil {
-			return false, err
+		if err := poll(ctx, 2*time.Second, func() (bool, error) {
+			remaining, err := c.jobPodByUID(ctx, namespace, jobName, job.UID)
+			if err != nil {
+				return false, err
+			}
+			return remaining == nil, nil
+		}); err != nil {
+			return fmt.Errorf("wait for pod %s/%s controlled by Job %s UID %q to disappear: %w", namespace, pod.Name, jobName, job.UID, err)
 		}
-		return remaining == nil, nil
-	})
+	}
+	background := metav1.DeletePropagationBackground
+	jobUID := job.UID
+	if err := c.typed.BatchV1().Jobs(namespace).Delete(ctx, jobName, metav1.DeleteOptions{PropagationPolicy: &background, Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete Job %s/%s: %w", namespace, jobName, err)
+	}
+	return nil
+}
+
+// PreflightJobDeletion resolves the exact Job UID and validates the complete
+// candidate Pod set without mutating either resource.
+func (c *Client) PreflightJobDeletion(ctx context.Context, namespace, jobName string, ownership Ownership) error {
+	_, _, err := c.preflightJobDeletion(ctx, namespace, jobName, ownership)
+	return err
+}
+
+func (c *Client) preflightJobDeletion(ctx context.Context, namespace, jobName string, ownership Ownership) (*batchv1.Job, *corev1.Pod, error) {
+	jobs := c.typed.BatchV1().Jobs(namespace)
+	job, err := jobs.Get(ctx, jobName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("get Job %s/%s before deletion: %w", namespace, jobName, err)
+	}
+	if err := validateOwnership(job, ownership); err != nil {
+		return nil, nil, fmt.Errorf("refuse to delete Job %s/%s: %w", namespace, jobName, err)
+	}
+	pod, err := c.jobPod(ctx, job)
+	if err != nil {
+		return nil, nil, fmt.Errorf("preflight Pods before deleting Job %s/%s: %w", namespace, jobName, err)
+	}
+	return job.DeepCopy(), pod, nil
 }
 
 func (c *Client) DeleteJob(ctx context.Context, namespace, name string, ownership Ownership) error {

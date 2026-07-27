@@ -11,7 +11,10 @@ import (
 
 var resticSnapshotIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{1,64}$`)
 
-const DefaultResticImage = "restic/restic:0.18.1"
+const (
+	DefaultResticImage    = "restic/restic:0.18.1"
+	DefaultCleanupTimeout = 10 * time.Minute
+)
 
 const (
 	jobNameEnv                        = "JOB_NAME"
@@ -51,6 +54,7 @@ type Config struct {
 	CurrentJobName          string
 	RestoreOnly             bool
 	CleanupManagedResources bool
+	CleanupTimeout          time.Duration
 	Kubeconfig              string
 	TestHooks               TestHooks
 }
@@ -129,6 +133,9 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.RestoreVerifyInterval < 0 {
 		problems = append(problems, restoreVerificationIntervalEnv+" must be non-negative")
+	}
+	if cfg.CleanupTimeout <= 0 {
+		problems = append(problems, "--cleanup-timeout must be positive")
 	}
 	switch strings.ToLower(cfg.LogLevel) {
 	case "debug", "info", "warn", "error":
@@ -214,6 +221,7 @@ func newFlagSet(cfg *Config, output io.Writer) *flag.FlagSet {
 	flags.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flags.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
 	flags.BoolVar(&cfg.CleanupManagedResources, "cleanup-managed-resources", false, "Explicitly delete owned pipeline resources and unused managed NFS infrastructure in the target scope, then exit.")
+	flags.DurationVar(&cfg.CleanupTimeout, "cleanup-timeout", DefaultCleanupTimeout, "Overall deadline for explicit managed-resource cleanup.")
 	return flags
 }
 

@@ -215,11 +215,34 @@ func compatiblePVSpec(expected, actual corev1.PersistentVolumeSpec) bool {
 // fails closed when resource or pod inspection cannot prove deletion is safe.
 // It returns the active pod name when the resources must be preserved.
 func (c *Client) CleanupNFSResources(ctx context.Context, expectedPV *corev1.PersistentVolume, expectedPVC *corev1.PersistentVolumeClaim) (string, error) {
+	activePod, present, err := c.preflightNFSResourceCleanup(ctx, expectedPV, expectedPVC)
+	if err != nil || activePod != "" || !present {
+		return activePod, err
+	}
+	ownership := ManagedOwnership(pipeline.StageNFS)
+	if err := c.DeletePVC(ctx, expectedPVC.Namespace, expectedPVC.Name, ownership, true); err != nil {
+		return "", err
+	}
+	if err := c.DeletePV(ctx, expectedPV.Name, ownership, true); err != nil {
+		return "", err
+	}
+	return "", nil
+}
+
+// PreflightNFSResourceCleanup validates the complete immutable pair and Pod
+// usage without mutation. The returned Pod name means the pair is compatible
+// but active and must be preserved.
+func (c *Client) PreflightNFSResourceCleanup(ctx context.Context, expectedPV *corev1.PersistentVolume, expectedPVC *corev1.PersistentVolumeClaim) (string, error) {
+	activePod, _, err := c.preflightNFSResourceCleanup(ctx, expectedPV, expectedPVC)
+	return activePod, err
+}
+
+func (c *Client) preflightNFSResourceCleanup(ctx context.Context, expectedPV *corev1.PersistentVolume, expectedPVC *corev1.PersistentVolumeClaim) (string, bool, error) {
 	if expectedPV == nil || expectedPVC == nil {
-		return "", fmt.Errorf("expected NFS PV and PVC are required for cleanup")
+		return "", false, fmt.Errorf("expected NFS PV and PVC are required for cleanup")
 	}
 	if err := validateExpectedNFSPair(expectedPV, expectedPVC); err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	namespace := expectedPVC.Namespace
@@ -227,46 +250,39 @@ func (c *Client) CleanupNFSResources(ctx context.Context, expectedPV *corev1.Per
 	pvcName := expectedPVC.Name
 	pv, err := c.typed.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return "", fmt.Errorf("get NFS PV %s before cleanup: %w", pvName, err)
+		return "", false, fmt.Errorf("get NFS PV %s before cleanup: %w", pvName, err)
 	}
 	if err == nil {
 		if err := validateExistingNFSPV(pv, expectedPV); err != nil {
-			return "", fmt.Errorf("refuse NFS cleanup for PV %s: %w", pvName, err)
+			return "", false, fmt.Errorf("refuse NFS cleanup for PV %s: %w", pvName, err)
 		}
 	}
 	pvc, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return "", fmt.Errorf("get NFS PVC %s/%s before cleanup: %w", namespace, pvcName, err)
+		return "", false, fmt.Errorf("get NFS PVC %s/%s before cleanup: %w", namespace, pvcName, err)
 	}
 	if err == nil {
 		if err := validateExistingNFSPVC(pvc, expectedPVC); err != nil {
-			return "", fmt.Errorf("refuse NFS cleanup for PVC %s/%s: %w", namespace, pvcName, err)
+			return "", false, fmt.Errorf("refuse NFS cleanup for PVC %s/%s: %w", namespace, pvcName, err)
 		}
 	}
 	if err := validateNFSPairLabelGeneration(pv, pvc); err != nil {
-		return "", fmt.Errorf("refuse NFS cleanup for pair %s and %s/%s: %w", pvName, namespace, pvcName, err)
+		return "", false, fmt.Errorf("refuse NFS cleanup for pair %s and %s/%s: %w", pvName, namespace, pvcName, err)
 	}
 	if pv == nil && pvc == nil {
-		return "", nil
+		return "", false, nil
 	}
 
 	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return "", fmt.Errorf("list pods before NFS cleanup in namespace %s: %w", namespace, err)
+		return "", false, fmt.Errorf("list pods before NFS cleanup in namespace %s: %w", namespace, err)
 	}
 	for _, pod := range pods.Items {
 		if podMayUsePVC(&pod, pvcName) {
-			return pod.Name, nil
+			return pod.Name, true, nil
 		}
 	}
-	ownership := ManagedOwnership(pipeline.StageNFS)
-	if err := c.DeletePVC(ctx, namespace, pvcName, ownership, true); err != nil {
-		return "", err
-	}
-	if err := c.DeletePV(ctx, pvName, ownership, true); err != nil {
-		return "", err
-	}
-	return "", nil
+	return "", true, nil
 }
 
 func podMayUsePVC(pod *corev1.Pod, pvcName string) bool {

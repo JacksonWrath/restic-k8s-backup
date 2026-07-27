@@ -175,9 +175,9 @@ If you have annotated one or more PVCs with a restore trigger (e.g. `backup.rest
 
 ### 3. Explicit Managed-Resource Cleanup
 
-Cleanup is a separate maintenance operation, not part of a successful backup run. Invoke the orchestrator image as a one-off Job using its normal ServiceAccount and the `--cleanup-managed-resources` flag. Add `--namespace=<target-namespace>` to restrict cleanup; without it, the command scans every namespace allowed by RBAC.
+Cleanup is a separate maintenance operation, not part of a successful backup run. Invoke the orchestrator image as a one-off Job using its normal ServiceAccount and the `--cleanup-managed-resources` flag. Add `--namespace=<target-namespace>` to restrict cleanup; without it, the command scans every namespace allowed by RBAC. The command has a 10-minute overall deadline by default; use `--cleanup-timeout=<duration>` to select another positive Go duration.
 
-The command deletes owned pipeline artifacts and per-target runner credential Secrets, then removes each stable managed NFS PV/PVC pair only when both resources pass ownership validation and no active Pod may still mount the claim. The operator-provisioned source credential Secret is never deleted. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
+The command inventories and preflights the full cleanup scope before mutation, then deletes owned runner Jobs/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and per-target runner credential Secrets in dependency order. It removes each stable managed NFS PV/PVC pair last, only when both resources pass ownership validation and no active Pod may still mount the claim. A timeout or safety failure stops later dependent phases and reports the resources that remain; it never triggers force deletion. The operator-provisioned source credential Secret is never deleted. Same-named unmanaged resources, incompatible managed resources, active mounts, and resources whose ownership or Pod usage cannot be inspected are preserved. Review the one-off Job logs before returning to scheduled operation.
 
 ### Upgrading Restic
 

@@ -92,19 +92,35 @@ func (c *Client) EnsureRunnerCredentialSecret(ctx context.Context, expected *cor
 }
 
 func (c *Client) DeleteRunnerCredentialSecret(ctx context.Context, namespace string) error {
+	secret, err := c.preflightRunnerCredentialSecretDeletion(ctx, namespace)
+	if err != nil || secret == nil {
+		return err
+	}
 	secrets := c.typed.CoreV1().Secrets(namespace)
-	secret, err := secrets.Get(ctx, RunnerCredentialSecretName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("get runner credential Secret %s/%s before deletion: %w", namespace, RunnerCredentialSecretName, err)
-	}
-	if err := validateOwnership(secret, ManagedOwnership(pipeline.StageCredentials)); err != nil {
-		return fmt.Errorf("refuse to delete runner credential Secret %s/%s: %w", namespace, RunnerCredentialSecretName, err)
-	}
 	if err := secrets.Delete(ctx, RunnerCredentialSecretName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete runner credential Secret %s/%s: %w", namespace, RunnerCredentialSecretName, err)
 	}
 	return nil
+}
+
+// PreflightRunnerCredentialSecretDeletion validates the exact managed Secret
+// without mutating it. Deletion repeats this check to close the race window.
+func (c *Client) PreflightRunnerCredentialSecretDeletion(ctx context.Context, namespace string) error {
+	_, err := c.preflightRunnerCredentialSecretDeletion(ctx, namespace)
+	return err
+}
+
+func (c *Client) preflightRunnerCredentialSecretDeletion(ctx context.Context, namespace string) (*corev1.Secret, error) {
+	secrets := c.typed.CoreV1().Secrets(namespace)
+	secret, err := secrets.Get(ctx, RunnerCredentialSecretName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get runner credential Secret %s/%s before deletion: %w", namespace, RunnerCredentialSecretName, err)
+	}
+	if err := validateOwnership(secret, ManagedOwnership(pipeline.StageCredentials)); err != nil {
+		return nil, fmt.Errorf("refuse to delete runner credential Secret %s/%s: %w", namespace, RunnerCredentialSecretName, err)
+	}
+	return secret.DeepCopy(), nil
 }

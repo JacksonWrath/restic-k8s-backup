@@ -49,6 +49,9 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 	if cfg.ResticImage != DefaultResticImage || strings.HasSuffix(cfg.ResticImage, ":latest") {
 		t.Fatalf("default Restic image = %q, want pinned %q", cfg.ResticImage, DefaultResticImage)
 	}
+	if cfg.CleanupTimeout != DefaultCleanupTimeout {
+		t.Fatalf("default cleanup timeout = %s, want %s", cfg.CleanupTimeout, DefaultCleanupTimeout)
+	}
 
 	if flag.CommandLine.Lookup("namespace") != nil {
 		t.Fatal("Load registered flags on the process-global flag set")
@@ -97,6 +100,7 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 		{name: "negative weekly retention", args: []string{"--dry-run", "--default-keep-weekly=-1"}, wantErr: "default-keep-weekly"},
 		{name: "all-zero retention policy", args: []string{"--dry-run", "--default-keep-daily=0", "--default-keep-weekly=0"}, wantErr: "cannot both be zero"},
 		{name: "zero concurrency", args: []string{"--dry-run", "--max-concurrent-jobs=0"}, wantErr: "max-concurrent-jobs"},
+		{name: "zero cleanup timeout", args: []string{"--dry-run", "--cleanup-timeout=0s"}, wantErr: "cleanup-timeout"},
 		{name: "invalid log level", args: []string{"--dry-run", "--log-level=verbose"}, wantErr: "log-level"},
 		{name: "invalid duration", args: []string{"--dry-run"}, env: map[string]string{restoreVerificationIntervalEnv: "tomorrow"}, wantErr: restoreVerificationIntervalEnv},
 		{name: "negative duration", args: []string{"--dry-run"}, env: map[string]string{restoreVerificationIntervalEnv: "-1h"}, wantErr: "non-negative"},

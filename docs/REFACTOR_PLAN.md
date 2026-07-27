@@ -535,6 +535,17 @@ verification.
 
 ## Decision log
 
+### 2026-07-26: Explicit managed cleanup uses a single bounded phase plan
+
+Explicit managed-resource cleanup now has a configurable positive overall
+deadline, defaulting to 10 minutes. It inventories and preflights the cleanup
+scope before mutation, deletes resources in dependency phases, joins
+independent errors within a phase, and does not advance to later dependent
+phases after uncertainty or timeout. Runner Pods are removed and observed
+before their Jobs so stuck termination preserves durable Job evidence. The
+command honors cancellation without an unbounded background escape and never
+uses timeout as permission for force deletion.
+
 ### 2026-07-26: Explicit NFS cleanup requires the expected configuration
 
 Managed NFS cleanup now derives the expected immutable PV/PVC pair from the

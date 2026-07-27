@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -804,6 +805,166 @@ func TestCleanupAllManagedResourcesPreservesNFSWithoutConfiguration(t *testing.T
 	}
 	if _, getErr := client.CoreV1().PersistentVolumeClaims("ns-1").Get(context.Background(), nfsPVC.Name, metav1.GetOptions{}); getErr != nil {
 		t.Fatalf("NFS PVC was not preserved: %v", getErr)
+	}
+}
+
+func TestCleanupAllManagedResourcesTimesOutOnStuckPodAndStopsDependentDeletion(t *testing.T) {
+	t.Parallel()
+
+	job := managedCleanupJob("stuck-job")
+	pod := terminatedRunnerPod("stuck-pod", job.Namespace, job.Name, "restic", 0, "")
+	pvc := managedCleanupPVC("derived-pvc")
+	typed := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: job.Namespace}},
+		job,
+		pod,
+		pvc,
+	)
+	// Simulate an API server accepting deletion while a finalizer keeps the Pod
+	// visible indefinitely.
+	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	o := managedCleanupOrchestrator(typed, 40*time.Millisecond)
+
+	started := time.Now()
+	err := o.cleanupAllManagedResources(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exceeded its 40ms deadline") || !strings.Contains(err.Error(), job.Name) {
+		t.Fatalf("cleanupAllManagedResources error = %v, want actionable bounded timeout for %s", err, job.Name)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("cleanup exceeded bounded test window: %s", elapsed)
+	}
+	if _, getErr := typed.BatchV1().Jobs(job.Namespace).Get(context.Background(), job.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("Job evidence was deleted while its Pod remained: %v", getErr)
+	}
+	if _, getErr := typed.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("stuck Pod is no longer inspectable: %v", getErr)
+	}
+	if _, getErr := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("dependent PVC was deleted after runner timeout: %v", getErr)
+	}
+}
+
+func TestCleanupAllManagedResourcesInventoryFailureCausesNoMutation(t *testing.T) {
+	t.Parallel()
+
+	job := managedCleanupJob("preserved-job")
+	pod := terminatedRunnerPod("preserved-pod", job.Namespace, job.Name, "restic", 0, "")
+	typed := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: job.Namespace}},
+		job,
+		pod,
+	)
+	typed.PrependReactor("list", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumeclaims"}, "", errors.New("denied"))
+	})
+	o := managedCleanupOrchestrator(typed, time.Second)
+	actionStart := len(typed.Actions())
+
+	err := o.cleanupAllManagedResources(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "preflight managed cleanup inventory") || !strings.Contains(err.Error(), "list managed PVCs") {
+		t.Fatalf("cleanupAllManagedResources error = %v, want inventory failure", err)
+	}
+	for _, action := range typed.Actions()[actionStart:] {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("cleanup mutated resources after failed inventory: %#v", typed.Actions()[actionStart:])
+		}
+	}
+}
+
+func TestCleanupAllManagedResourcesJoinsIndependentRunnerErrors(t *testing.T) {
+	t.Parallel()
+
+	jobA := managedCleanupJob("job-a")
+	jobB := managedCleanupJob("job-b")
+	podA := terminatedRunnerPod("pod-a", jobA.Namespace, jobA.Name, "restic", 0, "")
+	podB := terminatedRunnerPod("pod-b", jobB.Namespace, jobB.Name, "restic", 0, "")
+	pvc := managedCleanupPVC("derived-pvc")
+	typed := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: jobA.Namespace}},
+		jobA,
+		jobB,
+		podA,
+		podB,
+		pvc,
+	)
+	typed.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		name := action.(k8stesting.DeleteAction).GetName()
+		return true, nil, fmt.Errorf("injected deletion failure for %s", name)
+	})
+	o := managedCleanupOrchestrator(typed, time.Second)
+
+	err := o.cleanupAllManagedResources(context.Background())
+	if err == nil || !strings.Contains(err.Error(), jobA.Name) || !strings.Contains(err.Error(), jobB.Name) || !strings.Contains(err.Error(), "later cleanup phases were preserved") {
+		t.Fatalf("cleanupAllManagedResources error = %v, want joined runner errors and dependency stop", err)
+	}
+	if _, getErr := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("dependent PVC was deleted after runner cleanup errors: %v", getErr)
+	}
+}
+
+func TestCleanupAllManagedResourcesHonorsCancellationWithoutBackgroundEscape(t *testing.T) {
+	t.Parallel()
+
+	job := managedCleanupJob("cancel-job")
+	pod := terminatedRunnerPod("cancel-pod", job.Namespace, job.Name, "restic", 0, "")
+	typed := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: job.Namespace}},
+		job,
+		pod,
+	)
+	deleteStarted := make(chan struct{})
+	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		close(deleteStarted)
+		return true, nil, nil
+	})
+	o := managedCleanupOrchestrator(typed, time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-deleteStarted
+		cancel()
+	}()
+
+	err := o.cleanupAllManagedResources(ctx)
+	if err == nil || !strings.Contains(err.Error(), "cleanup was canceled") {
+		t.Fatalf("cleanupAllManagedResources error = %v, want cancellation", err)
+	}
+	if _, getErr := typed.BatchV1().Jobs(job.Namespace).Get(context.Background(), job.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("Job evidence was deleted after cancellation: %v", getErr)
+	}
+}
+
+func managedCleanupJob(name string) *batchv1.Job {
+	return &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "ns-1", UID: types.UID(name + "-uid"),
+		Labels: map[string]string{managedByLabel: managedByValue, stageLabel: string(pipeline.StageBackup)},
+	}}
+}
+
+func managedCleanupPVC(name string) *corev1.PersistentVolumeClaim {
+	return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "ns-1",
+		Labels: map[string]string{managedByLabel: managedByValue, stageLabel: string(pipeline.StageClone)},
+	}}
+}
+
+func managedCleanupOrchestrator(typed *fake.Clientset, timeout time.Duration) *Orchestrator {
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}: "VolumeSnapshotList",
+	})
+	return &Orchestrator{
+		kubeClient: kube.NewClient(typed, dynamicClient),
+		config: config.Config{
+			Namespace:               "ns-1",
+			CleanupManagedResources: true,
+			CleanupTimeout:          timeout,
+			NFSServer:               "nfs.internal",
+			NFSPath:                 "/exports/restic",
+			NFSCSIDriver:            "nfs.csi.k8s.io",
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
 
