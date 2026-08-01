@@ -357,8 +357,8 @@ func (c *Client) JobContainerTermination(ctx context.Context, namespace, jobName
 	return ContainerTermination{}, nil
 }
 
-func (c *Client) DeleteJobAndPods(ctx context.Context, namespace, jobName string, ownership Ownership) error {
-	job, pod, err := c.preflightJobDeletion(ctx, namespace, jobName, ownership)
+func (c *Client) DeleteRunner(ctx context.Context, namespace, jobName string, ownership Ownership) error {
+	job, pod, err := c.preflightRunnerDeletion(ctx, namespace, jobName, ownership)
 	if err != nil || job == nil {
 		return err
 	}
@@ -385,14 +385,14 @@ func (c *Client) DeleteJobAndPods(ctx context.Context, namespace, jobName string
 	return nil
 }
 
-// PreflightJobDeletion resolves the exact Job UID and validates the complete
+// PreflightRunnerDeletion resolves the exact Job UID and validates the complete
 // candidate Pod set without mutating either resource.
-func (c *Client) PreflightJobDeletion(ctx context.Context, namespace, jobName string, ownership Ownership) error {
-	_, _, err := c.preflightJobDeletion(ctx, namespace, jobName, ownership)
+func (c *Client) PreflightRunnerDeletion(ctx context.Context, namespace, jobName string, ownership Ownership) error {
+	_, _, err := c.preflightRunnerDeletion(ctx, namespace, jobName, ownership)
 	return err
 }
 
-func (c *Client) preflightJobDeletion(ctx context.Context, namespace, jobName string, ownership Ownership) (*batchv1.Job, *corev1.Pod, error) {
+func (c *Client) preflightRunnerDeletion(ctx context.Context, namespace, jobName string, ownership Ownership) (*batchv1.Job, *corev1.Pod, error) {
 	jobs := c.typed.BatchV1().Jobs(namespace)
 	job, err := jobs.Get(ctx, jobName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -409,27 +409,4 @@ func (c *Client) preflightJobDeletion(ctx context.Context, namespace, jobName st
 		return nil, nil, fmt.Errorf("preflight Pods before deleting Job %s/%s: %w", namespace, jobName, err)
 	}
 	return job.DeepCopy(), pod, nil
-}
-
-func (c *Client) DeleteJob(ctx context.Context, namespace, name string, ownership Ownership) error {
-	jobs := c.typed.BatchV1().Jobs(namespace)
-	job, err := jobs.Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("get Job %s/%s before deletion: %w", namespace, name, err)
-	}
-	if err := validateOwnership(job, ownership); err != nil {
-		return fmt.Errorf("refuse to delete Job %s/%s: %w", namespace, name, err)
-	}
-	if _, err := c.jobPod(ctx, job); err != nil {
-		return fmt.Errorf("preflight Pods before deleting Job %s/%s: %w", namespace, name, err)
-	}
-	background := metav1.DeletePropagationBackground
-	jobUID := job.UID
-	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &background, Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete Job %s/%s: %w", namespace, name, err)
-	}
-	return nil
 }

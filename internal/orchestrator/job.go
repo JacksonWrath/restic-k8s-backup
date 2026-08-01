@@ -350,10 +350,11 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 				return fmt.Errorf("persist restore failure before cleanup: %w", err)
 			}
 
-			if err := o.deleteRestoreJobBounded(ctx, pvc.Namespace, state); err != nil {
-				o.logger.Warn("failed to clean up failed restore job", "namespace", pvc.Namespace, "job", state.RestoreJobName(), "error", err)
+			restoreErr := fmt.Errorf("restore job %s failed for PVC %s: %s", state.RestoreJobName(), pvc.Name, failureDetail)
+			if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.RestoreJobName()); err != nil {
+				return errors.Join(restoreErr, fmt.Errorf("clean up failed restore Job %s: %w", state.RestoreJobName(), err))
 			}
-			return fmt.Errorf("restore job %s failed for PVC %s: %s", state.RestoreJobName(), pvc.Name, failureDetail)
+			return restoreErr
 		}
 
 		if err := o.persistRestoreAttempt(ctx, pvc, state, result, true); err != nil {
@@ -361,8 +362,8 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 		}
 
 		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.RestoreJobName())
-		if err := o.deleteRestoreJobBounded(ctx, pvc.Namespace, state); err != nil {
-			o.logger.Warn("failed to clean up completed restore job", "namespace", pvc.Namespace, "job", state.RestoreJobName(), "error", err)
+		if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.RestoreJobName()); err != nil {
+			return fmt.Errorf("clean up completed restore Job %s: %w", state.RestoreJobName(), err)
 		}
 	}
 
@@ -390,14 +391,8 @@ func (o *Orchestrator) readRunnerResult(ctx context.Context, namespace, jobName,
 	return result, nil
 }
 
-func (o *Orchestrator) deleteBootstrapProbeJobBounded(ctx context.Context, namespace string, state pipeline.State) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+func (o *Orchestrator) deleteRunnerBounded(ctx context.Context, namespace string, state pipeline.State, stage pipeline.Stage, jobName string) error {
+	cleanupCtx, cancel := boundedCleanupContext(ctx)
 	defer cancel()
-	return o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.BootstrapProbeJobName(), kube.PipelineOwnership(state.Identity(), pipeline.StageBootstrapProbe))
-}
-
-func (o *Orchestrator) deleteRestoreJobBounded(ctx context.Context, namespace string, state pipeline.State) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	defer cancel()
-	return o.kubeClient.DeleteJob(cleanupCtx, namespace, state.RestoreJobName(), kube.PipelineOwnership(state.Identity(), pipeline.StageRestore))
+	return o.kubeClient.DeleteRunner(cleanupCtx, namespace, jobName, kube.PipelineOwnership(state.Identity(), stage))
 }

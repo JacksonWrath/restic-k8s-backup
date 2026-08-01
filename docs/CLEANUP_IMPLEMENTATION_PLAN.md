@@ -21,7 +21,7 @@ separately in [DESIGN_CHANGE_PROPOSALS.md](DESIGN_CHANGE_PROPOSALS.md).
 | Phase | Description | Status |
 | --- | --- | --- |
 | 1 | Remove dead and redundant plumbing | Complete |
-| 2 | Unify runner deletion and cleanup reporting | Pending |
+| 2 | Unify runner deletion and cleanup reporting | Complete |
 | 3 | Discover actionable work before reconciling prerequisites | Pending |
 | 4 | Flatten the pipeline state representation | Pending |
 | 5 | Make one runner-stage contract drive creation and validation | Pending |

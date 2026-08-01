@@ -13,6 +13,12 @@ type cleanupOptions struct {
 	PreserveVerificationArtifacts bool
 }
 
+const normalCleanupTimeout = 2 * time.Minute
+
+func boundedCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), normalCleanupTimeout)
+}
+
 func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace string, state pipeline.State, opts cleanupOptions) error {
 	o.logger.Info(
 		"cleaning up completed pipeline resources",
@@ -28,7 +34,7 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		return nil
 	}
 
-	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	cleanupCtx, cancel := boundedCleanupContext(ctx)
 	defer cancel()
 	backupOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageBackup)
 	verificationOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageVerification)
@@ -40,7 +46,7 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		if opts.PreserveVerificationArtifacts {
 			o.logger.Warn("preserving failed verification Job for inspection", "namespace", namespace, "job", state.VerificationJobName())
 		} else {
-			if err := o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.VerificationJobName(), verificationOwnership); err != nil {
+			if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, state.VerificationJobName(), verificationOwnership); err != nil {
 				return fmt.Errorf("delete verification Job %s: %w", state.VerificationJobName(), err)
 			}
 		}
@@ -50,7 +56,7 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		if opts.PreserveVerificationArtifacts {
 			o.logger.Warn("preserving backup Job supporting failed verification", "namespace", namespace, "job", state.BackupJobName())
 		} else {
-			if err := o.kubeClient.DeleteJobAndPods(cleanupCtx, namespace, state.BackupJobName(), backupOwnership); err != nil {
+			if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, state.BackupJobName(), backupOwnership); err != nil {
 				return fmt.Errorf("delete backup Job %s: %w", state.BackupJobName(), err)
 			}
 		}

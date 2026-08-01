@@ -98,6 +98,130 @@ func TestRestoreFinalizationDoesNotStampBackupSuccess(t *testing.T) {
 	}
 }
 
+func TestSuccessfulRestoreCleanupFailureReturnsErrorAndRestartsCleanupOnly(t *testing.T) {
+	t.Parallel()
+
+	o, typed, pvc, state := completedRestoreReconcileFixture(t, true)
+	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("injected Pod cleanup failure")
+	})
+
+	err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{})
+	if err == nil || !strings.Contains(err.Error(), "clean up completed restore Job") || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
+		t.Fatalf("reconcileRestore error = %v, want surfaced cleanup failure", err)
+	}
+	updated, err := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Annotations[lastRestoreStatusAnnotation] != attemptSucceeded || updated.Annotations[lastRestoreSnapshotAnnotation] != "abc123" {
+		t.Fatalf("restore success was not durable before cleanup: %#v", updated.Annotations)
+	}
+
+	detected, err := o.detectPipelineState(context.Background(), updated)
+	if err != nil {
+		t.Fatalf("detectPipelineState after cleanup failure returned error: %v", err)
+	}
+	if detected.Phase() != pipeline.PhaseCleanupOnly {
+		t.Fatalf("restart phase = %q, want cleanup-only; reasons: %v", detected.Phase(), detected.Reasons())
+	}
+	actionStart := len(typed.Actions())
+	if err := o.reconcilePVC(context.Background(), updated, detected); err == nil || !strings.Contains(err.Error(), "resume cleanup") {
+		t.Fatalf("cleanup-only reconciliation error = %v, want repeated cleanup failure", err)
+	}
+	for _, action := range typed.Actions()[actionStart:] {
+		if action.GetVerb() == "create" {
+			t.Fatalf("cleanup-only restart created %s", action.GetResource().Resource)
+		}
+	}
+}
+
+func TestSuccessfulRestoreDeletesControlledPodBeforeJob(t *testing.T) {
+	t.Parallel()
+
+	o, typed, pvc, state := completedRestoreReconcileFixture(t, true)
+	if err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{}); err != nil {
+		t.Fatalf("reconcileRestore returned error: %v", err)
+	}
+	var deleted []string
+	for _, action := range typed.Actions() {
+		if action.GetVerb() == "delete" {
+			deleted = append(deleted, action.GetResource().Resource)
+		}
+	}
+	if len(deleted) != 2 || deleted[0] != "pods" || deleted[1] != "jobs" {
+		t.Fatalf("restore deletion order = %v, want [pods jobs]", deleted)
+	}
+}
+
+func TestFailedRestoreAndCleanupFailureReturnsBothErrors(t *testing.T) {
+	t.Parallel()
+
+	o, typed, pvc, state := completedRestoreReconcileFixture(t, false)
+	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("injected Pod cleanup failure")
+	})
+
+	err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{})
+	if err == nil || !strings.Contains(err.Error(), "restore job "+state.RestoreJobName()+" failed") || !strings.Contains(err.Error(), "clean up failed restore Job") || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
+		t.Fatalf("reconcileRestore error = %v, want restore and cleanup failures", err)
+	}
+	updated, getErr := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if updated.Annotations[lastRestoreStatusAnnotation] != attemptFailed {
+		t.Fatalf("restore failure was not durable before cleanup: %#v", updated.Annotations)
+	}
+}
+
+func completedRestoreReconcileFixture(t *testing.T, succeeded bool) (*Orchestrator, *fake.Clientset, *corev1.PersistentVolumeClaim, pipeline.State) {
+	t.Helper()
+
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore}
+	job := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: "abc123"}, []corev1.VolumeMount{
+		{Name: "target-data", MountPath: "/target"}, restic.NFSVolumeMount(),
+	}, []corev1.Volume{
+		restic.PVCVolume("target-data", pvc.Name, false), restic.NFSVolume(kube.NFSClaimName),
+	}, "restic", "abc123")
+	exitCode := int32(restic.ExitCodeFailure)
+	message := ""
+	if succeeded {
+		job.Status.Succeeded = 1
+		exitCode = int32(restic.ExitCodeSuccess)
+		message = `{"version":1,"stage":"restore","outcome":"succeeded","snapshotId":"abc123"}`
+	} else {
+		job.Status.Failed = 1
+	}
+	pod := terminatedRunnerPod("restore-pod", pvc.Namespace, job.Name, "restic", exitCode, message)
+	secret, err := kube.BuildRunnerCredentialSecret(pvc.Namespace, "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := fake.NewSimpleClientset(pvc, job, pod, secret)
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(typed, newSnapshotDynamicClient()),
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		identitySource: pipeline.IdentitySource{
+			Now: func() time.Time { return time.Date(2026, time.August, 1, 12, 0, 0, 0, time.UTC) },
+		},
+	}
+	state, err := pipeline.Ready(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = state.WithRestoreJob("abc123", job.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err = state.CompleteRunner(succeeded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o, typed, pvc, state
+}
+
 func terminatedRunnerPod(name, namespace, jobName, containerName string, exitCode int32, message string) *corev1.Pod {
 	controller := true
 	return &corev1.Pod{

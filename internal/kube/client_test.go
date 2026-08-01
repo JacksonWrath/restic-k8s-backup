@@ -252,7 +252,7 @@ func TestWaitForJobCompletionReportsObservationFailure(t *testing.T) {
 	}
 }
 
-func TestDeleteJobAndPodsFailsClosedBeforeMutation(t *testing.T) {
+func TestDeleteRunnerFailsClosedBeforeMutation(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -277,56 +277,47 @@ func TestDeleteJobAndPodsFailsClosedBeforeMutation(t *testing.T) {
 				return err
 			},
 		},
-	}
-	deletions := []struct {
-		name string
-		run  func(*Client, *batchv1.Job) error
-	}{
 		{
-			name: "Job and Pod deletion",
-			run: func(client *Client, job *batchv1.Job) error {
-				return client.DeleteJobAndPods(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup))
-			},
-		},
-		{
-			name: "ordinary Job deletion",
-			run: func(client *Client, job *batchv1.Job) error {
-				return client.DeleteJob(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup))
+			name: "multiple controlled Pods",
+			prepare: func(typed *fake.Clientset, job *batchv1.Job) error {
+				for _, name := range []string{"first", "second"} {
+					if _, err := typed.CoreV1().Pods(job.Namespace).Create(context.Background(), ownedJobPod(job, name), metav1.CreateOptions{}); err != nil {
+						return err
+					}
+				}
+				return nil
 			},
 		},
 	}
 
 	for _, test := range tests {
 		test := test
-		for _, deletion := range deletions {
-			deletion := deletion
-			t.Run(test.name+"/"+deletion.name, func(t *testing.T) {
-				job := managedJob("backup-job")
-				typed := fake.NewSimpleClientset(job)
-				if err := test.prepare(typed, job); err != nil {
-					t.Fatal(err)
-				}
-				actionStart := len(typed.Actions())
-				client := NewClient(typed, nil)
+		t.Run(test.name, func(t *testing.T) {
+			job := managedJob("backup-job")
+			typed := fake.NewSimpleClientset(job)
+			if err := test.prepare(typed, job); err != nil {
+				t.Fatal(err)
+			}
+			actionStart := len(typed.Actions())
+			client := NewClient(typed, nil)
 
-				err := deletion.run(client, job)
-				if err == nil {
-					t.Fatal("deletion returned nil error")
+			err := client.DeleteRunner(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup))
+			if err == nil {
+				t.Fatal("deletion returned nil error")
+			}
+			for _, action := range typed.Actions()[actionStart:] {
+				if action.GetVerb() == "delete" {
+					t.Fatalf("cleanup mutated resources after failed preflight: %#v", typed.Actions()[actionStart:])
 				}
-				for _, action := range typed.Actions()[actionStart:] {
-					if action.GetVerb() == "delete" {
-						t.Fatalf("cleanup mutated resources after failed preflight: %#v", typed.Actions()[actionStart:])
-					}
-				}
-				if _, getErr := typed.BatchV1().Jobs(job.Namespace).Get(context.Background(), job.Name, metav1.GetOptions{}); getErr != nil {
-					t.Fatalf("Job was deleted after failed preflight: %v", getErr)
-				}
-			})
-		}
+			}
+			if _, getErr := typed.BatchV1().Jobs(job.Namespace).Get(context.Background(), job.Name, metav1.GetOptions{}); getErr != nil {
+				t.Fatalf("Job was deleted after failed preflight: %v", getErr)
+			}
+		})
 	}
 }
 
-func TestDeleteJobAndPodsUsesExactUIDPreconditions(t *testing.T) {
+func TestDeleteRunnerUsesExactUIDPreconditions(t *testing.T) {
 	t.Parallel()
 
 	job := managedJob("backup-job")
@@ -334,8 +325,8 @@ func TestDeleteJobAndPodsUsesExactUIDPreconditions(t *testing.T) {
 	typed := fake.NewSimpleClientset(job, pod)
 	client := NewClient(typed, nil)
 
-	if err := client.DeleteJobAndPods(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup)); err != nil {
-		t.Fatalf("DeleteJobAndPods returned error: %v", err)
+	if err := client.DeleteRunner(context.Background(), job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup)); err != nil {
+		t.Fatalf("DeleteRunner returned error: %v", err)
 	}
 	wantUIDs := map[string]types.UID{"jobs": job.UID, "pods": pod.UID}
 	for _, action := range typed.Actions() {
@@ -355,6 +346,28 @@ func TestDeleteJobAndPodsUsesExactUIDPreconditions(t *testing.T) {
 	}
 	if len(wantUIDs) != 0 {
 		t.Fatalf("missing UID-bound deletes for %v", wantUIDs)
+	}
+}
+
+func TestDeleteRunnerIsBoundedWhenPodDoesNotDisappear(t *testing.T) {
+	t.Parallel()
+
+	job := managedJob("backup-job")
+	pod := ownedJobPod(job, "backup-pod")
+	typed := fake.NewSimpleClientset(job, pod)
+	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	client := NewClient(typed, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+
+	err := client.DeleteRunner(ctx, job.Namespace, job.Name, ManagedOwnership(pipeline.StageBackup))
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DeleteRunner error = %v, want bounded deadline", err)
+	}
+	if _, getErr := typed.BatchV1().Jobs(job.Namespace).Get(context.Background(), job.Name, metav1.GetOptions{}); getErr != nil {
+		t.Fatalf("Job was deleted while its Pod remained: %v", getErr)
 	}
 }
 

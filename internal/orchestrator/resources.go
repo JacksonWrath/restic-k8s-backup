@@ -294,7 +294,7 @@ func refLess(left, right managedCleanupRef) bool {
 func (o *Orchestrator) preflightManagedCleanup(ctx context.Context, plan *managedCleanupPlan, ownership kube.Ownership) (error, error) {
 	var preflightErrs error
 	for _, job := range plan.jobs {
-		if err := o.kubeClient.PreflightJobDeletion(ctx, job.namespace, job.name, ownership); err != nil {
+		if err := o.kubeClient.PreflightRunnerDeletion(ctx, job.namespace, job.name, ownership); err != nil {
 			preflightErrs = errors.Join(preflightErrs, fmt.Errorf("preflight managed Job %s/%s: %w", job.namespace, job.name, err))
 		}
 	}
@@ -352,7 +352,7 @@ func (o *Orchestrator) runnerCleanupActions(plan managedCleanupPlan, ownership k
 		ref := ref
 		actions = append(actions, managedCleanupAction{description: fmt.Sprintf("delete managed Job %s/%s and its owned Pod", ref.namespace, ref.name), run: func(ctx context.Context) error {
 			o.logger.Info("deleting managed Job", "namespace", ref.namespace, "job", ref.name)
-			return o.kubeClient.DeleteJobAndPods(ctx, ref.namespace, ref.name, ownership)
+			return o.kubeClient.DeleteRunner(ctx, ref.namespace, ref.name, ownership)
 		}})
 	}
 	return actions

@@ -199,11 +199,11 @@ func (o *Orchestrator) reconcileFinalizedCleanup(ctx context.Context, pvc *corev
 	var err error
 	switch {
 	case state.Identity().Operation == pipeline.OperationBackup:
-		err = o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{})
+		err = o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{})
 	case pipeline.IsRestoreOperation(state.Identity().Operation):
-		err = o.deleteRestoreJobBounded(ctx, pvc.Namespace, state)
+		err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.RestoreJobName())
 	case state.Identity().Operation == pipeline.OperationBootstrapProbe:
-		err = o.deleteBootstrapProbeJobBounded(ctx, pvc.Namespace, state)
+		err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageBootstrapProbe, state.BootstrapProbeJobName())
 	default:
 		return fmt.Errorf("cleanup-only pipeline %s has unsupported operation %q", state.Identity().PipelineID, state.Identity().Operation)
 	}
@@ -280,7 +280,7 @@ func (o *Orchestrator) reconcileBootstrapProbe(ctx context.Context, pvc *corev1.
 	if err := o.persistBootstrapProbeAttempt(ctx, pvc, state, status); err != nil {
 		return fmt.Errorf("persist bootstrap probe attempt before cleanup: %w", err)
 	}
-	if err := o.deleteBootstrapProbeJobBounded(ctx, pvc.Namespace, state); err != nil {
+	if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageBootstrapProbe, state.BootstrapProbeJobName()); err != nil {
 		return fmt.Errorf("clean up bootstrap probe Job %s: %w", state.BootstrapProbeJobName(), err)
 	}
 	if selector := strings.TrimSpace(pvc.Annotations[restoreTriggerAnnotation]); selector != "" {
@@ -393,7 +393,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 				if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptBootstrapRequired, false); err != nil {
 					return fmt.Errorf("persist bootstrap-required backup attempt before cleanup: %w", err)
 				}
-				if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
+				if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{}); err != nil {
 					return err
 				}
 				state, err = o.newPipelineState(pvc.Name, pipeline.OperationBootstrapRestore)
@@ -415,7 +415,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 				if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptSafetyLockRejected, false); err != nil {
 					return fmt.Errorf("persist safety-lock backup attempt before cleanup: %w", err)
 				}
-				if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
+				if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{}); err != nil {
 					return err
 				}
 				return fmt.Errorf("%s", failureMsg)
@@ -426,7 +426,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 			if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptFailed, false); err != nil {
 				return fmt.Errorf("persist backup failure before cleanup: %w", err)
 			}
-			if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{}); err != nil {
+			if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{}); err != nil {
 				return err
 			}
 			return fmt.Errorf("backup job %s failed for PVC %s: %s", state.BackupJobName(), pvc.Name, failureDetail)
@@ -450,7 +450,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 			if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptSucceeded, false); err != nil {
 				return fmt.Errorf("persist backup success before cleanup: %w", err)
 			}
-			return o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{})
+			return o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{})
 		}
 	}
 
@@ -518,7 +518,7 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 				"detail", failureDetail,
 			)
 		}
-		if err := o.cleanupCompletedResources(context.WithoutCancel(ctx), pvc.Namespace, state, cleanupOptions{
+		if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{
 			PreserveVerificationArtifacts: state.Outcome() != pipeline.OutcomeSucceeded,
 		}); err != nil {
 			return err
