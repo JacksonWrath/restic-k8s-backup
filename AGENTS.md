@@ -1,25 +1,24 @@
 # Repository guidance for AI agents
 
-## Refactoring plan
+## Architecture and behavioral contract
 
-The approved Go organization and maintainability plan is documented in
-`docs/REFACTOR_PLAN.md`.
+The approved architecture and behavioral contract are documented in
+`docs/DESIGN.md`; the current package boundaries and operational details are in
+`docs/IMPLEMENTATION.md`.
 
 Before changing the Go orchestrator's structure, state handling, Kubernetes
 resource lifecycle, Restic jobs, scheduling, or cleanup behavior:
 
-1. Read `docs/REFACTOR_PLAN.md` in full.
-2. Identify the requested phase and its prerequisites.
-3. Implement only that phase unless the user explicitly expands the scope.
-4. Preserve the behavioral invariants and obey the "Designs to avoid" section.
-5. Update the plan's status table and decision log when a phase is completed or
-   an approved design decision changes.
+1. Read `docs/DESIGN.md` in full.
+2. Read the relevant sections of `docs/IMPLEMENTATION.md` and `docs/TESTING.md`.
+3. Preserve the documented behavioral contract and keep the public docs aligned
+   with approved behavior changes.
 
 Do not treat the current implementation as the specification when it conflicts
-with an invariant or explicit decision in the plan. Do not silently change an
-invariant; document the conflict and ask the user to approve the design change.
+with the approved behavioral contract. Do not silently change an invariant;
+document the conflict and ask the user to approve the design change.
 
-## Refactoring workflow
+## Change workflow
 
 - Prefer small, reviewable, behavior-preserving changes over a big-bang rewrite.
 - Keep the application a finite CronJob-driven CLI. Do not convert it into a
@@ -42,16 +41,14 @@ invariant; document the conflict and ask the user to approve the design change.
 
 ## Verification scope
 
-Test coverage expansion is intentionally a separate effort. During each
-refactoring phase, add or update only the narrow change detectors needed to
-show that the behavior being moved or corrected remains stable. At minimum,
-run:
+Keep changes focused and add or update the narrow change detectors needed to
+show that moved or corrected behavior remains stable. At minimum, run:
 
 ```sh
 go test ./...
 go vet ./...
 ```
 
-Run the relevant minikube smoke scenario when a phase changes Kubernetes
+Run the relevant minikube smoke scenario when a change affects Kubernetes
 resource specifications or end-to-end workflow behavior and the environment is
 available.

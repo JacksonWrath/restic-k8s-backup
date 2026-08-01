@@ -29,7 +29,7 @@ The orchestrator utilizes the **Snapshot-and-Clone** pattern to back up live per
 ### Key Features
 - **Resilience & Resumption**: If the orchestrator is terminated (e.g. node eviction or OOM), a restarted instance reconstructs the pipeline from spec-validated Kubernetes resources and durable source-PVC metadata. It reattaches to running Jobs, resumes finalization, or performs cleanup-only work without rerunning an already finalized pipeline.
 - **Concurrency Limiting**: Counts every active Restic backup, verification, restore, and restore-only bootstrap-probe Job against the configured capacity, including Jobs discovered before PVC filtering after a restart.
-- **Automated Verification**: Periodically restores backups and runs file diffs to guarantee data recoverability.
+- **Automated Verification**: Periodically restores backups and compares their contents with the point-in-time clone to check recoverability.
 
 ## What it *Doesn't* Do
 
@@ -38,7 +38,10 @@ The orchestrator utilizes the **Snapshot-and-Clone** pattern to back up live per
 
 ## Behavioral Contract
 
-The approved behavioral contract is maintained in [docs/REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md). The completed audit remediation and its verification record are in [docs/REFACTOR_REMEDIATION_PLAN.md](docs/REFACTOR_REMEDIATION_PLAN.md).
+The approved behavioral contract is summarized below and maintained in
+[docs/DESIGN.md](docs/DESIGN.md). Current code boundaries and verification
+procedures are documented in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)
+and [docs/TESTING.md](docs/TESTING.md).
 
 - **Success**: A backup succeeds only when Restic creates a snapshot and its exact ID is captured. When verification is due, that same ID must be restored and compared with the clone that was backed up. Restore, bootstrap restore, no-op, and backup outcomes are distinct.
 - **Verification recovery**: A failed verification is recorded separately from backup success and retains the complete pipeline evidence for inspection. After correcting the cause, run explicit managed-resource cleanup; the next normal run creates a fresh pipeline.
@@ -140,7 +143,7 @@ When importing `backup.libsonnet` and calling `backupOrchestrator(config)`, you 
 | `maxConcurrentJobs` | `3` | Maximum active Restic backup, verification, restore, and bootstrap-probe Jobs. For resource-constrained clusters, set this to `1` or `2` to limit CPU/Memory/NFS-IO stress. |
 | `restoreVerificationInterval` | `""` (Disabled) | Enable periodic automated recovery testing. Set to a Go duration string like `'168h'` (weekly validation) or `'24h'` (daily validation) to automatically run recovery validation. |
 | `restoreOnly` | `false` | If set to `true`, the orchestrator skips regular backups, processes explicit restore triggers, and runs non-backup bootstrap eligibility probes for untriggered state-less PVCs. |
-| `targetNamespace` | `""` | Namespace to scan for annotated PVCs. If left empty, the orchestrator scans all namespaces it has RBAC permissions to access. |
+| `targetNamespace` | `""` | Namespace to scan for enabled PVCs. If left empty, the orchestrator scans all namespaces it has RBAC permissions to access. |
 | `clusterName` | `'kubernetes'` | A name used to tag Restic snapshots, helping differentiate backups if multiple clusters backup to the same NFS share. |
 | `namespace` | `'backup-system'` | The Kubernetes namespace where the orchestrator controller (CronJob, Secret reference) is deployed. |
 | `snapshotClass` | `'rook-ceph-block'` | Default VolumeSnapshotClass used if the target PVC doesn't specify one. |

@@ -1,8 +1,12 @@
-# Rook-Ceph PVC Backups via CSI Snapshot & Restic
+# Kubernetes PVC Backups via CSI Snapshots and Restic
 
-This document defines the architectural design of the **restic-k8s-backup** application—a lightweight, highly resilient, and declarative backup orchestrator designed for personal Kubernetes clusters running Rook-Ceph storage.
+This document defines the architectural design of the **restic-k8s-backup**
+application—a lightweight, highly resilient, and declarative backup
+orchestrator for personal Kubernetes clusters with CSI snapshot support.
 
-This document describes the approved behavioral contract. [REFACTOR_PLAN.md](REFACTOR_PLAN.md) is authoritative, and [REFACTOR_REMEDIATION_PLAN.md](REFACTOR_REMEDIATION_PLAN.md) records the audit fixes and integrated verification that brought the implementation back into agreement with it.
+This document is the approved behavioral contract. The current code boundaries
+and operational details are described in [IMPLEMENTATION.md](IMPLEMENTATION.md),
+and the verification procedures are maintained in [TESTING.md](TESTING.md).
 
 ---
 
@@ -44,7 +48,7 @@ sequenceDiagram
     autonumber
     participant O as Go Orchestrator
     participant API as K8s API Server
-    participant CSI as Rook-Ceph CSI
+    participant CSI as CSI Storage Driver
     participant J as Restic Backup Job
     participant P as Source PVC
     
@@ -53,7 +57,7 @@ sequenceDiagram
     
     rect rgb(20, 30, 40)
         note right of O: Phase 2: Snapshot
-        O->>API: Create VolumeSnapshot (backup-app-data-pvc-timestamp)
+        O->>API: Create identity-bound VolumeSnapshot
         API->>CSI: Provision Snapshot
         loop Wait until readyToUse == true
             O->>API: Get VolumeSnapshot status
@@ -93,7 +97,7 @@ sequenceDiagram
 ### Phase Details
 
 #### Phase 1: Discovery & Trigger
-- The Orchestrator queries the Kubernetes API for PVCs matching a specific label or annotation:
+- The Orchestrator queries the Kubernetes API for PVCs matching a specific label:
   - Label: `backup.restic.io/enabled: "true"`
 - Standard configurations (such as retention policy, snapshot class name, etc.) are read from the PVC's annotations:
   - `backup.restic.io/retention-keep-daily: "7"`
@@ -102,13 +106,15 @@ sequenceDiagram
 
 #### Phase 2: Volume Snapshotting
 - A new `VolumeSnapshot` CRD object is created under the same namespace as the target PVC.
-- The orchestrator waits for `status.readyToUse == true`. Rook-Ceph handles this in a crash-consistent manner at the block/Ceph layer instantly, minimizing filesystem locks.
+- The orchestrator waits for `status.readyToUse == true`. The configured CSI
+  driver provides the crash-consistent storage snapshot.
 
 #### Phase 3: Volume Cloning
 - A temporary `PersistentVolumeClaim` is created.
 - The `spec.dataSource` points to the newly created `VolumeSnapshot`.
 - The storage class and capacity are derived exactly from the source PVC to ensure structural compatibility.
-- By binding a temporary PVC to the snapshot, we create an isolated, read-only accessible replica of the filesystem at that exact point-in-time.
+- Binding a temporary PVC to the snapshot creates an isolated replica of the
+  filesystem at that point in time; the backup Job mounts that clone read-only.
 
 #### Phase 4: Restic Backup Execution
 - A Kubernetes `Job` is spun up to run the Restic runner image.
@@ -117,7 +123,7 @@ sequenceDiagram
   2. The stable managed **namespace NFS PVC** is mounted **Read-Write** (e.g., at `/mnt/restic-nfs`).
 - **Commands Executed:**
   - `restic init` (executed only if the specific subfolder repository does not exist on the NFS mount).
-  - `restic backup /data --host <cluster-name> --tag <pvc-name>`
+  - `restic backup /data --host <cluster-name> --tag <namespace> --tag <pvc-name>`
   - `restic forget --keep-daily <keep-daily> --keep-weekly <keep-weekly> --prune`
 - Successful backup requires both a successful Restic backup and capture of the exact Restic snapshot ID it created. A no-op or restore-only probe is not a successful backup.
 - The Orchestrator polls the Job status. Logs are available for operators, but are not the sole durable machine-readable result channel.
@@ -129,8 +135,8 @@ sequenceDiagram
 - After durable finalization succeeds, the orchestrator performs ownership-aware cleanup in this order:
   1. Delete the applicable backup, verification, or restore `Job` resources (and their associated Pods to release resource claims).
   2. Delete any verification PVC.
-  3. Delete the **Clone PVC** (freeing the Ceph RBD/FS cloned image).
-  4. Delete the **VolumeSnapshot** (allowing Rook/Ceph to merge delta blocks and reclaim storage space).
+  3. Delete the **Clone PVC** so the storage provider can reclaim the derived volume.
+  4. Delete the **VolumeSnapshot** so the storage provider can reclaim its snapshot data according to the configured snapshot policy.
 - Cleanup is bounded and fails closed. A failed list, ownership check, or active-mount check is not permission to delete. Stable per-namespace NFS resources are not part of normal pipeline cleanup.
 
 ---
@@ -293,7 +299,9 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 
 ## 6. Concurrency and Rate Limiting
 
-To prevent a cluster-wide backup wave from overwhelming Rook-Ceph storage pools or saturating the bandwidth of the external NFS server, the orchestrator implements **strict execution concurrency limiting**.
+To prevent a cluster-wide backup wave from overwhelming the CSI storage
+backend or saturating the bandwidth of the external NFS server, the
+orchestrator implements **strict execution concurrency limiting**.
 
 ### Concurrency Architecture
 - **Configurable Limit**: `--max-concurrent-jobs` limits active Restic runners, not merely newly queued PVC pipelines.

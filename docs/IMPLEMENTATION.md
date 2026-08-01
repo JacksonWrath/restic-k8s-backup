@@ -2,7 +2,9 @@
 
 This guide details the codebase structure, Go orchestrator CLI design, Kubernetes manifest setup via Jsonnet, and operation procedures (initialization and restoration) for the **restic-k8s-backup** application.
 
-The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). The completed implementation audit and remediation record are maintained in [REFACTOR_REMEDIATION_PLAN.md](REFACTOR_REMEDIATION_PLAN.md).
+The approved behavioral contract is maintained in [DESIGN.md](DESIGN.md), and
+the current verification procedures are maintained in
+[TESTING.md](TESTING.md).
 
 ---
 
@@ -10,15 +12,16 @@ The approved contract is maintained in [REFACTOR_PLAN.md](REFACTOR_PLAN.md). The
 
 The project layout separates the Go implementation from the deployment configurations:
 
-* **[cmd/backup-orchestrator](../cmd/backup-orchestrator)**: Contains process wiring plus the finite orchestration workflow:
-  - Process wiring, signal handling, client initialization, logging, and exit status ([main.go](../cmd/backup-orchestrator/main.go))
-  - Main execution and workflow transitions ([orchestrator_run.go](../cmd/backup-orchestrator/orchestrator_run.go))
-  - Active-runner inventory before PVC filtering ([orchestrator_inventory.go](../cmd/backup-orchestrator/orchestrator_inventory.go))
-  - State discovery and reconstruction ([orchestrator_state.go](../cmd/backup-orchestrator/orchestrator_state.go))
-  - Kubernetes resource orchestration and explicit cleanup planning ([orchestrator_resources.go](../cmd/backup-orchestrator/orchestrator_resources.go))
-  - Runner Job execution and typed observation handling ([orchestrator_job.go](../cmd/backup-orchestrator/orchestrator_job.go))
-  - Transactional source-PVC finalization ([orchestrator_finalization.go](../cmd/backup-orchestrator/orchestrator_finalization.go))
-  - Normal pipeline cleanup ([cleanup.go](../cmd/backup-orchestrator/cleanup.go))
+* **[cmd/backup-orchestrator](../cmd/backup-orchestrator)**: Contains the CLI entry point and process wiring: configuration loading, signal handling, client initialization, logging, and exit status ([main.go](../cmd/backup-orchestrator/main.go)).
+* **[internal/orchestrator](../internal/orchestrator)**: Owns the finite orchestration workflow:
+  - Top-level execution and workflow transitions ([service.go](../internal/orchestrator/service.go))
+  - Active-runner inventory before PVC filtering ([inventory.go](../internal/orchestrator/inventory.go))
+  - State discovery and reconstruction ([state.go](../internal/orchestrator/state.go))
+  - Kubernetes resource orchestration and explicit cleanup planning ([resources.go](../internal/orchestrator/resources.go))
+  - Runner Job execution and typed observation handling ([job.go](../internal/orchestrator/job.go))
+  - Transactional source-PVC finalization ([finalization.go](../internal/orchestrator/finalization.go))
+  - Normal pipeline cleanup ([cleanup.go](../internal/orchestrator/cleanup.go))
+  - Shared runner-capacity scheduling ([scheduler.go](../internal/orchestrator/scheduler.go))
 * **[internal/config](../internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
 * **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, validated resource-group reconstruction, durable finalization records, cleanup-only state, and legal in-process transitions.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.

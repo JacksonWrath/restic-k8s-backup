@@ -1,4 +1,4 @@
-package main
+package orchestrator
 
 import (
 	"log/slog"
@@ -50,4 +50,15 @@ type Orchestrator struct {
 	config         config.Config
 	logger         *slog.Logger
 	identitySource pipeline.IdentitySource
+}
+
+// New returns a finite orchestrator service wired to the supplied Kubernetes
+// client, configuration, and logger.
+func New(kubeClient *kube.Client, cfg config.Config, logger *slog.Logger) *Orchestrator {
+	return &Orchestrator{
+		kubeClient:     kubeClient,
+		config:         cfg,
+		logger:         logger,
+		identitySource: pipeline.NewIdentitySource(),
+	}
 }

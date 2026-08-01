@@ -15,7 +15,7 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
-	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/orchestrator"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -44,17 +44,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	orchestrator := &Orchestrator{
-		kubeClient:     kubeClient,
-		config:         cfg,
-		logger:         logger,
-		identitySource: pipeline.NewIdentitySource(),
-	}
+	service := orchestrator.New(kubeClient, cfg, logger)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	if err := orchestrator.Run(ctx); err != nil {
+	if err := service.Run(ctx); err != nil {
 		logger.Error("backup run failed", "error", err)
 		os.Exit(1)
 	}
