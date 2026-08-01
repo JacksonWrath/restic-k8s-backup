@@ -146,3 +146,58 @@ func TestRunDoesNotDispatchWhenActiveRunnerReconstructionListFails(t *testing.T)
 		}
 	}
 }
+
+func TestRunnerPrerequisiteNamespacesIncludesOnlyWorkThatMayCreateRunner(t *testing.T) {
+	t.Parallel()
+
+	backupIdentity := pipeline.Identity{SourcePVC: "backup", PipelineID: "backup-pipeline", Operation: pipeline.OperationBackup}
+	backupReady, err := pipeline.Ready(backupIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupCompleted, _ := backupReady.WithSnapshot("snapshot")
+	backupCompleted, _ = backupCompleted.WithClone("clone")
+	backupCompleted, _ = backupCompleted.WithBackupJob("backup-job")
+	backupActive := backupCompleted
+	backupCompleted, _ = backupCompleted.CompleteRunner(true)
+
+	verificationCompleted, _ := backupCompleted.WithVerificationPVC("verify-pvc", "snapshot-id")
+	verificationCompleted, _ = verificationCompleted.WithVerificationJob("verify-job")
+	verificationActive := verificationCompleted
+	verificationCompleted, _ = verificationCompleted.CompleteRunner(true)
+
+	restoreReady, _ := pipeline.Ready(pipeline.Identity{SourcePVC: "restore", PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore})
+	restoreCompleted, _ := restoreReady.WithRestoreJob("abc123", "restore-job")
+	restoreCompleted, _ = restoreCompleted.CompleteRunner(true)
+
+	probeReady, _ := pipeline.Ready(pipeline.Identity{SourcePVC: "probe", PipelineID: "probe-pipeline", Operation: pipeline.OperationBootstrapProbe})
+	probeCompleted, _ := probeReady.WithBootstrapProbeJob("probe-job")
+	probeCompleted, _ = probeCompleted.CompleteRunner(true)
+
+	cleanupOnly := pipeline.ReconstructWithFinalization("cleanup", false, []pipeline.ObservedResource{{
+		Kind: pipeline.ResourceSnapshot, Name: "snapshot", SourcePVC: "cleanup", PipelineID: "cleanup-pipeline",
+		Operation: pipeline.OperationBackup, Stage: pipeline.StageSnapshot,
+	}}, &pipeline.FinalizationRecord{
+		PipelineID: "cleanup-pipeline", Operation: pipeline.OperationBackup, Status: pipeline.FinalizationSucceeded, ResticSnapshotID: "abc123",
+	})
+
+	work := []pipelineWork{
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: "needs-backup"}}, state: backupReady},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "completed-backup", Namespace: "needs-completed-backup"}}, state: backupCompleted},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "needs-restore"}}, state: restoreReady},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: "needs-probe-result"}}, state: probeCompleted},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "active-backup", Namespace: "excluded-active"}}, state: backupActive},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "active-verification", Namespace: "excluded-active"}}, state: verificationActive},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "verification-completed", Namespace: "excluded-terminal"}}, state: verificationCompleted},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "restore-completed", Namespace: "excluded-terminal"}}, state: restoreCompleted},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "cleanup", Namespace: "excluded-cleanup"}}, state: cleanupOnly},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "attention", Namespace: "excluded-attention"}}, state: pipeline.NeedsAttention("attention", "conflict")},
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "skipped", Namespace: "excluded-skipped"}}, state: pipeline.Skipped("skipped")},
+	}
+
+	got := runnerPrerequisiteNamespaces(work)
+	want := []string{"needs-backup", "needs-completed-backup", "needs-probe-result", "needs-restore"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("runnerPrerequisiteNamespaces = %v, want %v", got, want)
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
@@ -16,15 +15,6 @@ import (
 func (o *Orchestrator) Run(ctx context.Context) error {
 	if o.config.CleanupManagedResources {
 		return o.cleanupAllManagedResources(ctx)
-	}
-
-	var resticPassword string
-	if !o.config.DryRun {
-		password, err := o.loadResticPassword(ctx)
-		if err != nil {
-			return err
-		}
-		resticPassword = password
 	}
 
 	namespaces, err := o.listTargetNamespaces(ctx)
@@ -45,30 +35,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return nil
 	}
 
-	sort.Slice(pvcs.Items, func(i, j int) bool {
-		if pvcs.Items[i].Namespace == pvcs.Items[j].Namespace {
-			return pvcs.Items[i].Name < pvcs.Items[j].Name
-		}
-		return pvcs.Items[i].Namespace < pvcs.Items[j].Namespace
-	})
-
-	nsMap := make(map[string]bool)
-	for _, pvc := range pvcs.Items {
-		nsMap[pvc.Namespace] = true
-	}
-	targetNamespaces := make([]string, 0, len(nsMap))
-	for ns := range nsMap {
-		targetNamespaces = append(targetNamespaces, ns)
-	}
-	sort.Strings(targetNamespaces)
-	if err := o.ensureRunnerCredentialsForNamespaces(ctx, targetNamespaces, resticPassword); err != nil {
-		return fmt.Errorf("ensure runner credentials: %w", err)
-	}
-
-	if err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
-		return fmt.Errorf("ensure static NFS storage: %w", err)
-	}
-
 	type runStats struct {
 		succeeded int
 		failed    int
@@ -77,6 +43,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	work, reservedActive, inventoryProblems, err := o.preparePipelineWork(ctx, pvcs.Items, activeRunners)
 	if err != nil {
+		return err
+	}
+	if err := o.ensureRunnerPrerequisites(ctx, work); err != nil {
 		return err
 	}
 	var runErrs error
@@ -104,6 +73,29 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return runErrs
 	}
 
+	return nil
+}
+
+func (o *Orchestrator) ensureRunnerPrerequisites(ctx context.Context, work []pipelineWork) error {
+	targetNamespaces := runnerPrerequisiteNamespaces(work)
+	if len(targetNamespaces) == 0 {
+		return nil
+	}
+
+	var resticPassword string
+	if !o.config.DryRun {
+		password, err := o.loadResticPassword(ctx)
+		if err != nil {
+			return err
+		}
+		resticPassword = password
+	}
+	if err := o.ensureRunnerCredentialsForNamespaces(ctx, targetNamespaces, resticPassword); err != nil {
+		return fmt.Errorf("ensure runner credentials: %w", err)
+	}
+	if err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
+		return fmt.Errorf("ensure static NFS storage: %w", err)
+	}
 	return nil
 }
 

@@ -160,3 +160,34 @@ func activeRunnerJobName(state pipeline.State) string {
 func namespacedName(namespace, name string) string {
 	return namespace + "/" + name
 }
+
+func runnerPrerequisiteNamespaces(work []pipelineWork) []string {
+	namespaces := make(map[string]struct{})
+	for _, item := range work {
+		if pipelineWorkMayCreateRunner(item) {
+			namespaces[item.pvc.Namespace] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(namespaces))
+	for namespace := range namespaces {
+		result = append(result, namespace)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func pipelineWorkMayCreateRunner(work pipelineWork) bool {
+	if work.state.ActiveRunner() {
+		return false
+	}
+	switch work.state.Phase() {
+	case pipeline.PhaseSkipped,
+		pipeline.PhaseVerificationJobCompleted,
+		pipeline.PhaseRestoreJobCompleted,
+		pipeline.PhaseCleanupOnly,
+		pipeline.PhaseNeedsAttention:
+		return false
+	default:
+		return true
+	}
+}
