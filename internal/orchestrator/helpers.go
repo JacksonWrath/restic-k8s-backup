@@ -93,7 +93,7 @@ func (o *Orchestrator) loadResticPassword(ctx context.Context) (string, error) {
 func (o *Orchestrator) metadataFor(identity pipeline.Identity, stage pipeline.Stage, related kube.Relationships) kube.Metadata {
 	return kube.MetadataBuilder{
 		OrchestratedBy: o.orchestratedByValue(),
-		Clock:          o.clock(),
+		Now:            o.now,
 	}.Build(identity, stage, related)
 }
 
@@ -108,20 +108,16 @@ func (o *Orchestrator) resourceName(prefix string, identity pipeline.Identity) s
 	return pipeline.ResourceName(prefix, identity.SourcePVC, identity.PipelineID)
 }
 
-func (o *Orchestrator) clock() pipeline.Clock {
-	if o.identitySource.Clock != nil {
-		return o.identitySource.Clock
-	}
-	return pipeline.RealClock{}
-}
-
 func (o *Orchestrator) now() time.Time {
-	return o.clock().Now()
+	if o.identitySource.Now != nil {
+		return o.identitySource.Now()
+	}
+	return time.Now()
 }
 
 func (o *Orchestrator) newPipelineState(pvcName string, operation pipeline.Operation) (pipeline.State, error) {
 	source := o.identitySource
-	if source.Clock == nil && source.IDs == nil {
+	if source.Now == nil && source.NewID == nil {
 		source = pipeline.NewIdentitySource()
 	}
 	identity, err := source.New(pvcName, operation)
@@ -129,25 +125,4 @@ func (o *Orchestrator) newPipelineState(pvcName string, operation pipeline.Opera
 		return nil, err
 	}
 	return pipeline.Ready(identity)
-}
-
-func pollWithContext(ctx context.Context, interval time.Duration, fn func() (bool, error)) error {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		done, err := fn()
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
 }

@@ -157,9 +157,9 @@ func TestListBackupPVCsAcrossNamespacesSkipsForbidden(t *testing.T) {
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
-	pvcs, err := orchestrator.listBackupPVCs(context.Background())
+	pvcs, err := orchestrator.listBackupPVCsInNamespaces(context.Background(), []string{"allowed-a", "blocked", "allowed-b"})
 	if err != nil {
-		t.Fatalf("listBackupPVCs returned error: %v", err)
+		t.Fatalf("listBackupPVCsInNamespaces returned error: %v", err)
 	}
 
 	if len(pvcs.Items) != 2 {
@@ -379,8 +379,8 @@ func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 		t.Fatalf("created Jobs = %d, want one restore Job", len(jobs.Items))
 	}
 	job := jobs.Items[0]
-	if job.Labels[stageLabel] != string(pipeline.StageBootstrapProbe) || job.Labels[operationLabel] != string(pipeline.OperationBootstrapProbe) {
-		t.Fatalf("restore-only created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[operationLabel])
+	if job.Labels[stageLabel] != string(pipeline.StageBootstrapProbe) || job.Labels[kube.LabelOperation] != string(pipeline.OperationBootstrapProbe) {
+		t.Fatalf("restore-only created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[kube.LabelOperation])
 	}
 	container := job.Spec.Template.Spec.Containers[0]
 	if container.Name != "restic-probe" || strings.Contains(container.Args[0], "restic backup") || strings.Contains(container.Args[0], "restic -r \"$RESTIC_REPOSITORY\" init") {
@@ -424,8 +424,8 @@ func TestExplicitRestoreTriggerBypassesBootstrapProbe(t *testing.T) {
 		t.Fatalf("created Jobs = %d, want one restore Job", len(jobs.Items))
 	}
 	job := jobs.Items[0]
-	if job.Labels[stageLabel] != string(pipeline.StageRestore) || job.Labels[operationLabel] != string(pipeline.OperationRestore) {
-		t.Fatalf("explicit trigger created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[operationLabel])
+	if job.Labels[stageLabel] != string(pipeline.StageRestore) || job.Labels[kube.LabelOperation] != string(pipeline.OperationRestore) {
+		t.Fatalf("explicit trigger created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[kube.LabelOperation])
 	}
 }
 
@@ -634,16 +634,11 @@ func TestEnsureReuseAndExplicitCleanupNFSVolumes(t *testing.T) {
 	}
 
 	targetNS := []string{"target-ns-1", "target-ns-2"}
-	nfsMap, err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS)
-	if err != nil {
+	if err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS); err != nil {
 		t.Fatalf("ensureNFSVolumesForNamespaces returned error: %v", err)
 	}
-	if _, err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS); err != nil {
+	if err := o.ensureNFSVolumesForNamespaces(context.Background(), targetNS); err != nil {
 		t.Fatalf("ensureNFSVolumesForNamespaces retry returned error: %v", err)
-	}
-
-	if len(nfsMap) != 2 || nfsMap["target-ns-1"] != "backup-nfs-pvc" || nfsMap["target-ns-2"] != "backup-nfs-pvc" {
-		t.Fatalf("unexpected nfs map output: %v", nfsMap)
 	}
 
 	pvList, err := client.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})
@@ -660,8 +655,18 @@ func TestEnsureReuseAndExplicitCleanupNFSVolumes(t *testing.T) {
 		}
 	}
 
-	if err := o.cleanupAllNFSVolumes(context.Background(), targetNS); err != nil {
-		t.Fatalf("cleanupAllNFSVolumes returned error: %v", err)
+	for _, namespace := range targetNS {
+		pv, pvc, err := kube.BuildNFSResources(o.nfsInfrastructureSpec(namespace))
+		if err != nil {
+			t.Fatalf("BuildNFSResources returned error: %v", err)
+		}
+		activePod, err := o.kubeClient.CleanupNFSResources(context.Background(), pv, pvc)
+		if err != nil {
+			t.Fatalf("CleanupNFSResources returned error: %v", err)
+		}
+		if activePod != "" {
+			t.Fatalf("CleanupNFSResources found unexpected active pod %q", activePod)
+		}
 	}
 
 	pvListAfter, err := client.CoreV1().PersistentVolumes().List(context.Background(), metav1.ListOptions{})

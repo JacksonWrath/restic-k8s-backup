@@ -6,6 +6,12 @@ The approved behavioral contract is maintained in [DESIGN.md](DESIGN.md), and
 the current verification procedures are maintained in
 [TESTING.md](TESTING.md).
 
+Ordered, behavior-preserving simplification work is tracked in
+[CLEANUP_IMPLEMENTATION_PLAN.md](CLEANUP_IMPLEMENTATION_PLAN.md). Design ideas
+that are not yet approved are kept separately in
+[DESIGN_CHANGE_PROPOSALS.md](DESIGN_CHANGE_PROPOSALS.md) and must not be treated
+as current behavior.
+
 ---
 
 ## 1. Directory Structure

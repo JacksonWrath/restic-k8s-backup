@@ -122,14 +122,6 @@ func (c *Client) ListJobs(ctx context.Context, namespace, selector string) (*bat
 	return c.typed.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 }
 
-func (c *Client) InspectJob(ctx context.Context, namespace, name string) (JobStatus, error) {
-	job, err := c.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return JobStatus{}, err
-	}
-	return c.inspectJob(ctx, job)
-}
-
 func (c *Client) inspectJob(ctx context.Context, job *batchv1.Job) (JobStatus, error) {
 	complete, succeeded := JobCompletion(job.Status)
 	if complete {
@@ -343,11 +335,6 @@ func (c *Client) InspectJobFailure(ctx context.Context, namespace, jobName strin
 		}
 	}
 	return failure, nil
-}
-
-func (c *Client) JobContainerExitCode(ctx context.Context, namespace, jobName, containerName string) (int32, bool, error) {
-	termination, err := c.JobContainerTermination(ctx, namespace, jobName, containerName)
-	return termination.ExitCode, termination.Found, err
 }
 
 func (c *Client) JobContainerTermination(ctx context.Context, namespace, jobName, containerName string) (ContainerTermination, error) {

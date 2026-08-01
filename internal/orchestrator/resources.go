@@ -98,13 +98,9 @@ func (o *Orchestrator) createVerificationRestorePVC(ctx context.Context, sourceP
 	return nil
 }
 
-func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, targetNamespaces []string) (map[string]string, error) {
-	nfsPvcMap := make(map[string]string)
+func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, targetNamespaces []string) error {
 	if o.config.DryRun {
-		for _, ns := range targetNamespaces {
-			nfsPvcMap[ns] = kube.NFSClaimName
-		}
-		return nfsPvcMap, nil
+		return nil
 	}
 
 	for _, ns := range targetNamespaces {
@@ -116,17 +112,15 @@ func (o *Orchestrator) ensureNFSVolumesForNamespaces(ctx context.Context, target
 
 		pv, pvc, err := kube.BuildNFSResources(spec)
 		if err != nil {
-			return nil, fmt.Errorf("build static NFS PV/PVC for namespace %s: %w", ns, err)
+			return fmt.Errorf("build static NFS PV/PVC for namespace %s: %w", ns, err)
 		}
 
 		if err := o.kubeClient.EnsureNFSResources(ctx, pv, pvc); err != nil {
-			return nil, fmt.Errorf("ensure static NFS PV/PVC for namespace %s: %w", ns, err)
+			return fmt.Errorf("ensure static NFS PV/PVC for namespace %s: %w", ns, err)
 		}
-
-		nfsPvcMap[ns] = pvcName
 	}
 
-	return nfsPvcMap, nil
+	return nil
 }
 
 func (o *Orchestrator) nfsInfrastructureSpec(namespace string) kube.NFSInfrastructureSpec {
@@ -156,46 +150,6 @@ func (o *Orchestrator) ensureRunnerCredentialsForNamespaces(ctx context.Context,
 		}
 	}
 	return nil
-}
-
-func (o *Orchestrator) cleanupAllNFSVolumes(ctx context.Context, targetNamespaces []string) error {
-	o.logger.Info("cleaning up static NFS PVs and PVCs across target namespaces", "namespaces", targetNamespaces)
-	if o.config.DryRun {
-		return nil
-	}
-
-	cleanupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-
-	var cleanupErrs error
-	for _, ns := range targetNamespaces {
-		if o.config.NFSPath == "" {
-			cleanupErrs = errors.Join(cleanupErrs, fmt.Errorf(
-				"preserve static NFS PV/PVC for namespace %s because cleanup configuration is insufficient: --nfs-path is required for NFS cleanup validation",
-				ns,
-			))
-			continue
-		}
-		pv, pvc, err := kube.BuildNFSResources(o.nfsInfrastructureSpec(ns))
-		if err != nil {
-			cleanupErrs = errors.Join(cleanupErrs, fmt.Errorf(
-				"preserve static NFS PV/PVC for namespace %s because cleanup configuration is insufficient: %w",
-				ns,
-				err,
-			))
-			continue
-		}
-		activePod, err := o.kubeClient.CleanupNFSResources(cleanupCtx, pv, pvc)
-		if err != nil {
-			cleanupErrs = errors.Join(cleanupErrs, err)
-			continue
-		}
-		if activePod != "" {
-			o.logger.Warn("preserving static NFS PVC and PV because an active pod mounts it", "namespace", ns, "pvc", pvc.Name, "pod", activePod)
-		}
-	}
-
-	return cleanupErrs
 }
 
 func (o *Orchestrator) cleanupAllManagedResources(ctx context.Context) error {

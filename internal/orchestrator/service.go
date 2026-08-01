@@ -65,7 +65,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return fmt.Errorf("ensure runner credentials: %w", err)
 	}
 
-	if _, err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
+	if err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
 		return fmt.Errorf("ensure static NFS storage: %w", err)
 	}
 
@@ -105,14 +105,6 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func (o *Orchestrator) listBackupPVCs(ctx context.Context) (*corev1.PersistentVolumeClaimList, error) {
-	namespaces, err := o.listTargetNamespaces(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return o.listBackupPVCsInNamespaces(ctx, namespaces)
 }
 
 func (o *Orchestrator) listBackupPVCsInNamespaces(ctx context.Context, namespaces []string) (*corev1.PersistentVolumeClaimList, error) {

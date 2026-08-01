@@ -49,7 +49,6 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 			restic.PVCVolume("clone-data", cloneName, !o.config.TestHooks.MutateVerificationSnapshot),
 			restic.NFSVolume("backup-nfs-pvc"),
 		},
-		ResultExpectation: restic.ExpectBackupSnapshotID,
 	})
 	if err != nil {
 		return fmt.Errorf("build backup Job %s: %w", jobName, err)
@@ -85,7 +84,6 @@ func (o *Orchestrator) runBootstrapProbeJob(ctx context.Context, pvc *corev1.Per
 			restic.PVCVolume("target-data", pvc.Name, true),
 			restic.NFSVolume("backup-nfs-pvc"),
 		},
-		ResultExpectation: restic.ExpectBootstrapEligibility,
 	})
 	if err != nil {
 		return fmt.Errorf("build bootstrap probe Job %s: %w", jobName, err)
@@ -132,7 +130,6 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 			restic.PVCVolume("restore-data", restorePVCName, false),
 			restic.NFSVolume("backup-nfs-pvc"),
 		},
-		ResultExpectation: restic.ExpectVerificationID,
 	})
 	if err != nil {
 		return fmt.Errorf("build verification Job %s: %w", jobName, err)
@@ -246,14 +243,6 @@ func (o *Orchestrator) streamJobLogs(ctx context.Context, namespace, jobName str
 	}
 }
 
-func (o *Orchestrator) waitForJobPod(ctx context.Context, namespace, jobName string) (string, error) {
-	pod, err := o.kubeClient.WaitForJobPod(ctx, namespace, jobName, 3*time.Second)
-	if err != nil {
-		return "", err
-	}
-	return pod.Name, nil
-}
-
 func (o *Orchestrator) describeJobFailure(ctx context.Context, namespace, jobName string) string {
 	failure, err := o.kubeClient.InspectJobFailure(ctx, namespace, jobName)
 	if err != nil {
@@ -290,7 +279,6 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 			restic.PVCVolume("target-data", pvc.Name, false),
 			restic.NFSVolume("backup-nfs-pvc"),
 		},
-		ResultExpectation: restic.ExpectRestoreSnapshotID,
 	})
 	if err != nil {
 		return fmt.Errorf("build restore Job %s: %w", jobName, err)

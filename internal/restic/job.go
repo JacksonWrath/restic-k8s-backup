@@ -16,27 +16,17 @@ const (
 	NFSMountPath  = "/mnt/restic-nfs"
 )
 
-type ResultExpectation string
-
-const (
-	ExpectBackupSnapshotID     ResultExpectation = "backup-snapshot-id"
-	ExpectVerificationID       ResultExpectation = "verification-snapshot-id"
-	ExpectRestoreSnapshotID    ResultExpectation = "restore-snapshot-id"
-	ExpectBootstrapEligibility ResultExpectation = "bootstrap-eligibility"
-)
-
 type RunnerSpec struct {
-	Name              string
-	Namespace         string
-	Image             string
-	ContainerName     string
-	Stage             pipeline.Stage
-	Metadata          kube.Metadata
-	Script            string
-	Environment       []corev1.EnvVar
-	VolumeMounts      []corev1.VolumeMount
-	Volumes           []corev1.Volume
-	ResultExpectation ResultExpectation
+	Name          string
+	Namespace     string
+	Image         string
+	ContainerName string
+	Stage         pipeline.Stage
+	Metadata      kube.Metadata
+	Script        string
+	Environment   []corev1.EnvVar
+	VolumeMounts  []corev1.VolumeMount
+	Volumes       []corev1.Volume
 }
 
 func BuildRunnerJob(spec RunnerSpec) (*batchv1.Job, error) {
@@ -49,8 +39,10 @@ func BuildRunnerJob(spec RunnerSpec) (*batchv1.Job, error) {
 	if metadataStage := spec.Metadata.Labels[kube.LabelStage]; metadataStage != string(spec.Stage) {
 		return nil, fmt.Errorf("runner stage %q does not match metadata stage %q", spec.Stage, metadataStage)
 	}
-	if err := validateResultExpectation(spec.Stage, spec.ResultExpectation); err != nil {
-		return nil, err
+	switch spec.Stage {
+	case pipeline.StageBackup, pipeline.StageVerification, pipeline.StageRestore, pipeline.StageBootstrapProbe:
+	default:
+		return nil, fmt.Errorf("unsupported runner stage %q", spec.Stage)
 	}
 
 	backoffLimit := int32(0)
@@ -129,24 +121,4 @@ func PVCVolume(name, claimName string, readOnly bool) corev1.Volume {
 			},
 		},
 	}
-}
-
-func validateResultExpectation(stage pipeline.Stage, expectation ResultExpectation) error {
-	var want ResultExpectation
-	switch stage {
-	case pipeline.StageBackup:
-		want = ExpectBackupSnapshotID
-	case pipeline.StageVerification:
-		want = ExpectVerificationID
-	case pipeline.StageRestore:
-		want = ExpectRestoreSnapshotID
-	case pipeline.StageBootstrapProbe:
-		want = ExpectBootstrapEligibility
-	default:
-		return fmt.Errorf("unsupported runner stage %q", stage)
-	}
-	if expectation != want {
-		return fmt.Errorf("runner stage %q requires result expectation %q, got %q", stage, want, expectation)
-	}
-	return nil
 }

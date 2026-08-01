@@ -12,14 +12,8 @@ const (
 	backupEnabledLabel             = kube.LabelBackupEnabled
 	managedByLabel                 = kube.LabelManagedBy
 	managedByValue                 = kube.ManagedByValue
-	orchestratedByLabel            = kube.LabelOrchestratedBy
 	sourcePVCLabel                 = kube.LabelSourcePVC
-	operationLabel                 = kube.LabelOperation
 	stageLabel                     = kube.LabelStage
-	pipelineIDLabel                = kube.LabelPipelineID
-	snapshotNameLabel              = kube.LabelSnapshotName
-	clonePVCNameLabel              = kube.LabelClonePVCName
-	restorePVCNameLabel            = kube.LabelRestorePVCName
 	lastBackupRunAnnotation        = kube.AnnotationLastBackupRun
 	lastBackupAtAnnotation         = kube.AnnotationLastBackupAt
 	lastBackupStatusAnnotation     = kube.AnnotationLastBackupStatus

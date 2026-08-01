@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -68,13 +69,13 @@ type Metadata struct {
 
 type MetadataBuilder struct {
 	OrchestratedBy string
-	Clock          pipeline.Clock
+	Now            func() time.Time
 }
 
 func (b MetadataBuilder) Build(identity pipeline.Identity, stage pipeline.Stage, related Relationships) Metadata {
-	clock := b.Clock
-	if clock == nil {
-		clock = pipeline.RealClock{}
+	now := b.Now
+	if now == nil {
+		now = time.Now
 	}
 	labels := map[string]string{
 		LabelManagedBy:      ManagedByValue,
@@ -85,7 +86,7 @@ func (b MetadataBuilder) Build(identity pipeline.Identity, stage pipeline.Stage,
 		LabelPipelineID:     SafeLabelValue(identity.PipelineID),
 	}
 	annotations := map[string]string{
-		AnnotationTimestamp:      strconv.FormatInt(clock.Now().Unix(), 10),
+		AnnotationTimestamp:      strconv.FormatInt(now().Unix(), 10),
 		AnnotationOrchestratedBy: defaultOrchestrator(b.OrchestratedBy),
 		AnnotationSourcePVC:      identity.SourcePVC,
 	}

@@ -49,26 +49,9 @@ type Identity struct {
 	PipelineID string
 	SourcePVC  string
 	Operation  Operation
-	StartedAt  time.Time
 }
 
-type Clock interface {
-	Now() time.Time
-}
-
-type RealClock struct{}
-
-func (RealClock) Now() time.Time {
-	return time.Now()
-}
-
-type IDSource interface {
-	NewID() (string, error)
-}
-
-type RandomIDSource struct{}
-
-func (RandomIDSource) NewID() (string, error) {
+func randomID() (string, error) {
 	var value [8]byte
 	if _, err := rand.Read(value[:]); err != nil {
 		return "", fmt.Errorf("generate pipeline ID: %w", err)
@@ -77,33 +60,32 @@ func (RandomIDSource) NewID() (string, error) {
 }
 
 type IdentitySource struct {
-	Clock Clock
-	IDs   IDSource
+	Now   func() time.Time
+	NewID func() (string, error)
 }
 
 func NewIdentitySource() IdentitySource {
-	return IdentitySource{Clock: RealClock{}, IDs: RandomIDSource{}}
+	return IdentitySource{Now: time.Now, NewID: randomID}
 }
 
 func (s IdentitySource) New(sourcePVC string, operation Operation) (Identity, error) {
-	clock := s.Clock
-	if clock == nil {
-		clock = RealClock{}
+	now := s.Now
+	if now == nil {
+		now = time.Now
 	}
-	ids := s.IDs
-	if ids == nil {
-		ids = RandomIDSource{}
+	newID := s.NewID
+	if newID == nil {
+		newID = randomID
 	}
 
-	id, err := ids.NewID()
+	id, err := newID()
 	if err != nil {
 		return Identity{}, err
 	}
-	startedAt := clock.Now().UTC()
+	startedAt := now().UTC()
 	return Identity{
 		PipelineID: strings.ToLower(startedAt.Format("20060102t150405.000000000z-")) + id,
 		SourcePVC:  sourcePVC,
 		Operation:  operation,
-		StartedAt:  startedAt,
 	}, nil
 }

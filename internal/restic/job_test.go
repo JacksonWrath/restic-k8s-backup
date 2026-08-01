@@ -13,23 +13,20 @@ import (
 func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		stage       pipeline.Stage
-		expectation ResultExpectation
-	}{
-		{stage: pipeline.StageBackup, expectation: ExpectBackupSnapshotID},
-		{stage: pipeline.StageVerification, expectation: ExpectVerificationID},
-		{stage: pipeline.StageRestore, expectation: ExpectRestoreSnapshotID},
-		{stage: pipeline.StageBootstrapProbe, expectation: ExpectBootstrapEligibility},
+	tests := []pipeline.Stage{
+		pipeline.StageBackup,
+		pipeline.StageVerification,
+		pipeline.StageRestore,
+		pipeline.StageBootstrapProbe,
 	}
 	for _, test := range tests {
 		test := test
-		t.Run(string(test.stage), func(t *testing.T) {
+		t.Run(string(test), func(t *testing.T) {
 			t.Parallel()
 			job, err := BuildRunnerJob(RunnerSpec{
 				Name: "runner", Namespace: "apps", Image: "restic:test", ContainerName: "restic",
-				Stage: test.stage, Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test.stage)}},
-				Script: Script(test.stage), ResultExpectation: test.expectation,
+				Stage: test, Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test)}},
+				Script: Script(test),
 			})
 			if err != nil {
 				t.Fatalf("BuildRunnerJob returned error: %v", err)
@@ -48,6 +45,19 @@ func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
 				t.Fatalf("command = %#v, want /bin/sh -c", got)
 			}
 		})
+	}
+}
+
+func TestBuildRunnerJobRejectsUnsupportedStage(t *testing.T) {
+	t.Parallel()
+
+	_, err := BuildRunnerJob(RunnerSpec{
+		Name: "runner", Namespace: "apps", Image: "restic:test", ContainerName: "restic",
+		Stage: pipeline.StageClone, Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(pipeline.StageClone)}},
+		Script: "true",
+	})
+	if err == nil || !strings.Contains(err.Error(), "unsupported runner stage") {
+		t.Fatalf("BuildRunnerJob error = %v, want unsupported runner stage", err)
 	}
 }
 

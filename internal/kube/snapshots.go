@@ -12,11 +12,9 @@ import (
 )
 
 type SnapshotInfo struct {
-	Name              string
-	Labels            map[string]string
-	Annotations       map[string]string
-	CreationTimestamp metav1.Time
-	DeletionTimestamp *metav1.Time
+	Name        string
+	Labels      map[string]string
+	Annotations map[string]string
 }
 
 func (c *Client) CreateOrValidateSnapshot(ctx context.Context, snapshot *unstructured.Unstructured) error {
@@ -78,7 +76,6 @@ func (c *Client) ListSnapshots(ctx context.Context, namespace, selector string) 
 	for _, snapshot := range list.Items {
 		items = append(items, SnapshotInfo{
 			Name: snapshot.GetName(), Labels: snapshot.GetLabels(), Annotations: snapshot.GetAnnotations(),
-			CreationTimestamp: snapshot.GetCreationTimestamp(), DeletionTimestamp: snapshot.GetDeletionTimestamp(),
 		})
 	}
 	return items, nil

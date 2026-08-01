@@ -429,14 +429,10 @@ func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeli
 	if selector != "" {
 		environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: selector})
 	}
-	expectation := map[pipeline.Stage]restic.ResultExpectation{
-		pipeline.StageBackup: restic.ExpectBackupSnapshotID, pipeline.StageVerification: restic.ExpectVerificationID,
-		pipeline.StageRestore: restic.ExpectRestoreSnapshotID, pipeline.StageBootstrapProbe: restic.ExpectBootstrapEligibility,
-	}[stage]
 	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
 		Name: "job-" + string(stage), Namespace: "apps", Image: "restic:old-but-compatible", ContainerName: containerName,
 		Stage: stage, Metadata: kube.MetadataBuilder{}.Build(identity, stage, relationships), Script: restic.Script(stage),
-		Environment: environment, VolumeMounts: mounts, Volumes: volumes, ResultExpectation: expectation,
+		Environment: environment, VolumeMounts: mounts, Volumes: volumes,
 	})
 	if err != nil {
 		t.Fatal(err)

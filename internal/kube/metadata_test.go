@@ -9,14 +9,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-type fixedClock struct {
-	value time.Time
-}
-
-func (c fixedClock) Now() time.Time {
-	return c.value
-}
-
 func TestMetadataBuilderPreservesFullValuesOutsideLabels(t *testing.T) {
 	t.Parallel()
 
@@ -29,7 +21,7 @@ func TestMetadataBuilderPreservesFullValuesOutsideLabels(t *testing.T) {
 	}
 	metadata := MetadataBuilder{
 		OrchestratedBy: strings.Repeat("cronjob/", 12),
-		Clock:          fixedClock{value: time.Unix(1234, 0)},
+		Now:            func() time.Time { return time.Unix(1234, 0) },
 	}.Build(identity, pipeline.StageRestore, Relationships{SnapshotName: longSnapshot})
 
 	for key, value := range metadata.Labels {
