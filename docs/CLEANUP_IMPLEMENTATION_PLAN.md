@@ -27,7 +27,7 @@ separately in [DESIGN_CHANGE_PROPOSALS.md](DESIGN_CHANGE_PROPOSALS.md).
 | 5 | Make one runner-stage contract drive creation and validation | Complete |
 | 6 | Compare only relevant immutable NFS configuration | Complete |
 | 7 | Reorganize tests and reduce documentation duplication | Complete |
-| 8 | Run integrated verification and reconcile implementation docs | Pending |
+| 8 | Run integrated verification and reconcile implementation docs | Complete |
 
 ## Non-negotiable invariants
 

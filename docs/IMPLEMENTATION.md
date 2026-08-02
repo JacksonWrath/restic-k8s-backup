@@ -85,6 +85,24 @@ state only after the corresponding Kubernetes mutation succeeds; a restart
 always reconstructs the authoritative phase from durable resources and source
 PVC metadata.
 
+The pipeline package has one concrete `State` value rather than parallel
+phase-specific state types. Its private fields carry the phase, outcome,
+identity, finalization status, reasons, and one `Artifacts` value containing
+exact resource and Restic result identities. Accessors return copied views,
+and validated reconstruction constructors are the only path from observed
+Kubernetes resources to authoritative state. In-process transition methods
+return an updated value after a successful Kubernetes mutation; they do not
+replace durable reconstruction on restart.
+
+Runner creation and resumption share one stage contract in `internal/restic`.
+For each supported stage, that contract defines the container and script,
+command, restart and retry policy, PVC roles and mounts, read-only settings,
+credential reference, and selector/result requirements. Typed Job builders
+render from it, while discovery validates an existing Job against the same
+contract before reattachment. Mutable deployment choices that do not change
+workflow identity, such as the current image default or retention values, are
+deliberately excluded from resumption compatibility.
+
 ### Upgrade boundary for legacy pipeline resources
 
 Ephemeral resources created before the `backup.restic.io/pipeline-id` metadata
@@ -99,6 +117,17 @@ remain resumable across ordinary upgrades.
 - `POD_NAMESPACE`: Populated through the Downward API and used as the fallback namespace for the shared Restic password Secret.
 - `KUBECONFIG`: Optional out-of-cluster Kubernetes client configuration path.
 - `RESTORE_VERIFICATION_INTERVAL`: Optional Go duration string (for example `24h` or `168h`). When set, the orchestrator periodically verifies recoverability by restoring the exact Restic snapshot ID created by the current backup pipeline into a temporary PVC and comparing it with the source clone before cleanup.
+
+### Run and prerequisite ordering
+
+A normal run lists its namespace scope, inventories active runners, discovers
+enabled PVCs, and reconstructs actionable pipeline work before reconciling
+runner prerequisites. Only namespaces containing work that can still create a
+runner cause the source password to be read or namespace credentials and NFS
+storage to be ensured. Idle scopes, cleanup-only pipelines, needs-attention
+states, and restore-only filtered backup work do not reconcile those
+prerequisites. Scheduling begins only after prerequisite reconciliation for
+the actionable namespace set succeeds.
 
 ---
 
@@ -121,6 +150,13 @@ NFS compatibility uses explicit normalized comparisons rather than whole Kuberne
 Discovery returns typed, workflow-relevant descriptions instead of exposing raw Kubernetes objects to orchestration. Reconstruction validates VolumeSnapshot sources, PVC data sources, stage-specific mounts, exact snapshot-selector environment values, embedded script contracts, and owned credential `SecretKeyRef` relationships. It does not compare mutable defaults such as the current runner image when reattaching compatible work from an older deployment.
 
 Every runner observation first resolves the exact Job and UID. Pod labels narrow the list, but only the single Pod controlled by that Job UID may supply logs, termination results, or failure details. Cleanup preflights the full Pod list and owner references before mutation and uses UID preconditions for explicit Pod and Job deletion. A list failure, owner mismatch, or multiple plausible controlled Pods leaves the Job and Pods untouched.
+
+Normal pipeline cleanup and explicit managed-resource cleanup both use the
+same Kubernetes runner-deletion operation. It preflights Job ownership and the
+complete controlled-Pod set before any mutation, deletes the exact Pod and Job
+with UID preconditions, and bounds the wait for Pod disappearance with the
+caller's context. The orchestration layers add stage-specific ownership and
+phase reporting, but do not implement separate deletion semantics.
 
 ---
 

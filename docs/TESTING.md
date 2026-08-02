@@ -19,6 +19,30 @@ typed state reconstruction, immutable runner contracts, UID-bound Job/Pod
 observation and deletion, scheduler capacity preservation, transactional
 finalization, and bounded explicit cleanup.
 
+Test files follow their owning production concerns:
+
+- `internal/pipeline/state_test.go` covers concrete state reconstruction,
+  finalization, and cleanup-only behavior.
+- `internal/restic/job_test.go` and `protocol_test.go` cover canonical runner
+  rendering and structured outcomes.
+- `internal/kube/jobs_test.go`, `discovery_test.go`, `volumes_test.go`,
+  `credentials_test.go`, and `infrastructure_test.go` cover facade operations
+  at their Kubernetes ownership boundary.
+- `internal/orchestrator/run_test.go`, `backup_test.go`, `restore_test.go`,
+  `runner_observation_test.go`, `infrastructure_test.go`,
+  `explicit_cleanup_test.go`, `inventory_test.go`, `scheduler_test.go`, and
+  `state_test.go` cover finite workflow orchestration by concern.
+
+Use package-scoped commands while iterating, for example:
+
+```bash
+go test ./internal/pipeline ./internal/restic
+go test ./internal/kube
+go test ./internal/orchestrator
+```
+
+The repository-wide commands remain the required final local verification.
+
 To render the minikube Tanka environment without applying it:
 
 ```bash
