@@ -3,12 +3,12 @@ package kube
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -192,23 +192,86 @@ func (c *Client) EnsureNFSResources(ctx context.Context, expectedPV *corev1.Pers
 }
 
 func compatiblePVSpec(expected, actual corev1.PersistentVolumeSpec) bool {
-	expectedCopy := expected.DeepCopy()
-	actualCopy := actual.DeepCopy()
-	if expectedCopy.ClaimRef != nil {
-		expectedCopy.ClaimRef = &corev1.ObjectReference{
-			Namespace: expectedCopy.ClaimRef.Namespace,
-			Name:      expectedCopy.ClaimRef.Name,
+	expectedSource, expectedSourceValid := normalizedNFSPVSource(expected.PersistentVolumeSource)
+	actualSource, actualSourceValid := normalizedNFSPVSource(actual.PersistentVolumeSource)
+	expectedCapacity, expectedCapacitySet := expected.Capacity[corev1.ResourceStorage]
+	actualCapacity, actualCapacitySet := actual.Capacity[corev1.ResourceStorage]
+
+	return expectedSourceValid && actualSourceValid && expectedSource == actualSource &&
+		expected.StorageClassName == actual.StorageClassName &&
+		slices.Equal(normalizedAccessModes(expected.AccessModes), normalizedAccessModes(actual.AccessModes)) &&
+		expectedCapacitySet == actualCapacitySet && (!expectedCapacitySet || expectedCapacity.Cmp(actualCapacity) == 0) &&
+		normalizedPVVolumeMode(expected) == normalizedPVVolumeMode(actual) &&
+		expected.PersistentVolumeReclaimPolicy == actual.PersistentVolumeReclaimPolicy &&
+		normalizedClaimReference(expected.ClaimRef) == normalizedClaimReference(actual.ClaimRef)
+}
+
+type nfsPVSource struct {
+	kind         string
+	driver       string
+	volumeHandle string
+	server       string
+	share        string
+	hostPath     string
+	hostPathType corev1.HostPathType
+}
+
+func normalizedNFSPVSource(source corev1.PersistentVolumeSource) (nfsPVSource, bool) {
+	if persistentVolumeSourceCount(source) != 1 {
+		return nfsPVSource{}, false
+	}
+	if source.CSI != nil {
+		return nfsPVSource{
+			kind: "csi", driver: source.CSI.Driver, volumeHandle: source.CSI.VolumeHandle,
+			server: source.CSI.VolumeAttributes["server"], share: source.CSI.VolumeAttributes["share"],
+		}, true
+	}
+	if source.HostPath != nil {
+		hostPathType := corev1.HostPathType("")
+		if source.HostPath.Type != nil {
+			hostPathType = *source.HostPath.Type
+		}
+		return nfsPVSource{kind: "hostPath", hostPath: source.HostPath.Path, hostPathType: hostPathType}, true
+	}
+	return nfsPVSource{}, false
+}
+
+func persistentVolumeSourceCount(source corev1.PersistentVolumeSource) int {
+	count := 0
+	for _, present := range []bool{
+		source.GCEPersistentDisk != nil, source.AWSElasticBlockStore != nil,
+		source.HostPath != nil, source.Glusterfs != nil, source.NFS != nil,
+		source.RBD != nil, source.ISCSI != nil, source.Cinder != nil,
+		source.CephFS != nil, source.FC != nil, source.Flocker != nil,
+		source.FlexVolume != nil, source.AzureFile != nil, source.VsphereVolume != nil,
+		source.Quobyte != nil, source.AzureDisk != nil, source.PhotonPersistentDisk != nil,
+		source.PortworxVolume != nil, source.ScaleIO != nil, source.Local != nil,
+		source.StorageOS != nil, source.CSI != nil,
+	} {
+		if present {
+			count++
 		}
 	}
-	if actualCopy.ClaimRef != nil {
-		actualCopy.ClaimRef = &corev1.ObjectReference{
-			Namespace: actualCopy.ClaimRef.Namespace,
-			Name:      actualCopy.ClaimRef.Name,
-		}
+	return count
+}
+
+type nfsClaimReference struct {
+	present   bool
+	namespace string
+	name      string
+}
+
+func normalizedClaimReference(reference *corev1.ObjectReference) nfsClaimReference {
+	if reference == nil {
+		return nfsClaimReference{}
 	}
-	defaultPVVolumeMode(expectedCopy)
-	defaultPVVolumeMode(actualCopy)
-	return apiequality.Semantic.DeepEqual(*expectedCopy, *actualCopy)
+	return nfsClaimReference{present: true, namespace: reference.Namespace, name: reference.Name}
+}
+
+func normalizedAccessModes(modes []corev1.PersistentVolumeAccessMode) []corev1.PersistentVolumeAccessMode {
+	normalized := append([]corev1.PersistentVolumeAccessMode(nil), modes...)
+	slices.Sort(normalized)
+	return normalized
 }
 
 // CleanupNFSResources validates the complete expected pair before mutation and
@@ -333,11 +396,7 @@ func validateExistingNFSPVC(actual, expected *corev1.PersistentVolumeClaim) erro
 	if err := validateNFSPairLabels(actual, expected); err != nil {
 		return fmt.Errorf("NFS PVC name collision %s/%s is not reusable and was left untouched: %w", expected.Namespace, expected.Name, err)
 	}
-	expectedSpec := expected.Spec.DeepCopy()
-	actualSpec := actual.Spec.DeepCopy()
-	defaultPVCVolumeMode(expectedSpec)
-	defaultPVCVolumeMode(actualSpec)
-	if !apiequality.Semantic.DeepEqual(*expectedSpec, *actualSpec) {
+	if !compatiblePVCSpec(expected.Spec, actual.Spec) {
 		return fmt.Errorf("managed NFS PVC %s/%s has incompatible immutable configuration and was left untouched: got %s; want %s", expected.Namespace, expected.Name, describePVCSpec(actual.Spec), describePVCSpec(expected.Spec))
 	}
 	return nil
@@ -416,18 +475,40 @@ func staleNFSClaimRef(pv *corev1.PersistentVolume, pvc *corev1.PersistentVolumeC
 	return pvc == nil || pvc.UID != pv.Spec.ClaimRef.UID
 }
 
-func defaultPVVolumeMode(spec *corev1.PersistentVolumeSpec) {
-	if spec.VolumeMode == nil {
-		mode := corev1.PersistentVolumeFilesystem
-		spec.VolumeMode = &mode
-	}
+func compatiblePVCSpec(expected, actual corev1.PersistentVolumeClaimSpec) bool {
+	expectedRequest, expectedRequestSet := expected.Resources.Requests[corev1.ResourceStorage]
+	actualRequest, actualRequestSet := actual.Resources.Requests[corev1.ResourceStorage]
+	return normalizedStorageClass(expected.StorageClassName) == normalizedStorageClass(actual.StorageClassName) &&
+		slices.Equal(normalizedAccessModes(expected.AccessModes), normalizedAccessModes(actual.AccessModes)) &&
+		expectedRequestSet == actualRequestSet && (!expectedRequestSet || expectedRequest.Cmp(actualRequest) == 0) &&
+		normalizedPVCVolumeMode(expected) == normalizedPVCVolumeMode(actual) &&
+		expected.VolumeName == actual.VolumeName
 }
 
-func defaultPVCVolumeMode(spec *corev1.PersistentVolumeClaimSpec) {
-	if spec.VolumeMode == nil {
-		mode := corev1.PersistentVolumeFilesystem
-		spec.VolumeMode = &mode
+type nfsStorageClass struct {
+	present bool
+	value   string
+}
+
+func normalizedStorageClass(storageClass *string) nfsStorageClass {
+	if storageClass == nil {
+		return nfsStorageClass{}
 	}
+	return nfsStorageClass{present: true, value: *storageClass}
+}
+
+func normalizedPVVolumeMode(spec corev1.PersistentVolumeSpec) corev1.PersistentVolumeMode {
+	if spec.VolumeMode == nil {
+		return corev1.PersistentVolumeFilesystem
+	}
+	return *spec.VolumeMode
+}
+
+func normalizedPVCVolumeMode(spec corev1.PersistentVolumeClaimSpec) corev1.PersistentVolumeMode {
+	if spec.VolumeMode == nil {
+		return corev1.PersistentVolumeFilesystem
+	}
+	return *spec.VolumeMode
 }
 
 func describePVSpec(spec corev1.PersistentVolumeSpec) string {
@@ -435,13 +516,18 @@ func describePVSpec(spec corev1.PersistentVolumeSpec) string {
 	if spec.CSI != nil {
 		source = fmt.Sprintf("CSI(driver=%q,handle=%q,server=%q,share=%q)", spec.CSI.Driver, spec.CSI.VolumeHandle, spec.CSI.VolumeAttributes["server"], spec.CSI.VolumeAttributes["share"])
 	} else if spec.HostPath != nil {
-		source = fmt.Sprintf("hostPath(path=%q,type=%v)", spec.HostPath.Path, spec.HostPath.Type)
+		hostPathType := corev1.HostPathType("")
+		if spec.HostPath.Type != nil {
+			hostPathType = *spec.HostPath.Type
+		}
+		source = fmt.Sprintf("hostPath(path=%q,type=%q)", spec.HostPath.Path, hostPathType)
 	}
 	claim := "<nil>"
 	if spec.ClaimRef != nil {
 		claim = spec.ClaimRef.Namespace + "/" + spec.ClaimRef.Name
 	}
-	return fmt.Sprintf("storageClass=%q accessModes=%v reclaimPolicy=%q claimRef=%s source=%s", spec.StorageClassName, spec.AccessModes, spec.PersistentVolumeReclaimPolicy, claim, source)
+	capacity := spec.Capacity[corev1.ResourceStorage]
+	return fmt.Sprintf("storageClass=%q accessModes=%v capacity=%s volumeMode=%q reclaimPolicy=%q claimRef=%s source=%s", spec.StorageClassName, spec.AccessModes, capacity.String(), normalizedPVVolumeMode(spec), spec.PersistentVolumeReclaimPolicy, claim, source)
 }
 
 func describePVCSpec(spec corev1.PersistentVolumeClaimSpec) string {
@@ -449,7 +535,8 @@ func describePVCSpec(spec corev1.PersistentVolumeClaimSpec) string {
 	if spec.StorageClassName != nil {
 		storageClass = *spec.StorageClassName
 	}
-	return fmt.Sprintf("storageClass=%q accessModes=%v volumeName=%q requests=%v", storageClass, spec.AccessModes, spec.VolumeName, spec.Resources.Requests)
+	request := spec.Resources.Requests[corev1.ResourceStorage]
+	return fmt.Sprintf("storageClass=%q accessModes=%v request=%s volumeMode=%q volumeName=%q", storageClass, spec.AccessModes, request.String(), normalizedPVCVolumeMode(spec), spec.VolumeName)
 }
 
 func copyStringMap(values map[string]string) map[string]string {

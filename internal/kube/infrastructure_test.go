@@ -52,11 +52,38 @@ func TestEnsureNFSResourcesReusesCompatibleManagedPair(t *testing.T) {
 	existingPV.Spec.ClaimRef.UID = existingPVC.UID
 	existingPV.Spec.ClaimRef.APIVersion = "v1"
 	existingPV.Spec.ClaimRef.Kind = "PersistentVolumeClaim"
+	existingPV.Spec.ClaimRef.ResourceVersion = "server-owned"
 
 	typed := fake.NewSimpleClientset(existingPV, existingPVC)
 	client := NewClient(typed, nil)
 	if err := client.EnsureNFSResources(context.Background(), expectedPV, expectedPVC); err != nil {
 		t.Fatalf("EnsureNFSResources returned error for compatible pair: %v", err)
+	}
+	assertNoMutatingActions(t, typed.Actions())
+}
+
+func TestEnsureNFSResourcesIgnoresDefaultedAndIrrelevantFields(t *testing.T) {
+	t.Parallel()
+
+	expectedPV, expectedPVC := testNFSResources(t)
+	expectedPV.Spec.AccessModes = append(expectedPV.Spec.AccessModes, corev1.ReadOnlyMany)
+	expectedPVC.Spec.AccessModes = append(expectedPVC.Spec.AccessModes, corev1.ReadOnlyMany)
+	actualPV := expectedPV.DeepCopy()
+	actualPVC := expectedPVC.DeepCopy()
+	actualPV.Spec.AccessModes[0], actualPV.Spec.AccessModes[1] = actualPV.Spec.AccessModes[1], actualPV.Spec.AccessModes[0]
+	actualPVC.Spec.AccessModes[0], actualPVC.Spec.AccessModes[1] = actualPVC.Spec.AccessModes[1], actualPVC.Spec.AccessModes[0]
+	actualPV.Spec.VolumeMode = nil
+	actualPVC.Spec.VolumeMode = nil
+	actualPV.Spec.MountOptions = []string{"hard", "timeo=600"}
+	actualPV.Spec.Capacity[corev1.ResourceEphemeralStorage] = apiresource.MustParse("1Gi")
+	actualPVC.Spec.Resources.Limits = corev1.ResourceList{corev1.ResourceStorage: apiresource.MustParse("200Ti")}
+	actualPVC.Spec.Resources.Requests[corev1.ResourceEphemeralStorage] = apiresource.MustParse("1Gi")
+	actualPVC.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"api-default": "ignored"}}
+
+	typed := fake.NewSimpleClientset(actualPV, actualPVC)
+	client := NewClient(typed, nil)
+	if err := client.EnsureNFSResources(context.Background(), expectedPV, expectedPVC); err != nil {
+		t.Fatalf("EnsureNFSResources rejected compatible normalized fields: %v", err)
 	}
 	assertNoMutatingActions(t, typed.Actions())
 }
@@ -106,23 +133,6 @@ func TestEnsureNFSResourcesRejectsUnmanagedPVBeforeCreatingPVC(t *testing.T) {
 	assertNoMutatingActions(t, typed.Actions())
 }
 
-func TestEnsureNFSResourcesRejectsIncompatibleManagedConfiguration(t *testing.T) {
-	t.Parallel()
-
-	expectedPV, expectedPVC := testNFSResources(t)
-	existingPV := expectedPV.DeepCopy()
-	existingPV.Spec.CSI.VolumeAttributes["share"] = "/other/export"
-	existingPVC := expectedPVC.DeepCopy()
-	typed := fake.NewSimpleClientset(existingPV, existingPVC)
-	client := NewClient(typed, nil)
-
-	err := client.EnsureNFSResources(context.Background(), expectedPV, expectedPVC)
-	if err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") || !strings.Contains(err.Error(), "/other/export") || !strings.Contains(err.Error(), "/exports/restic") {
-		t.Fatalf("EnsureNFSResources error = %v, want actionable immutable configuration mismatch", err)
-	}
-	assertNoMutatingActions(t, typed.Actions())
-}
-
 func TestEnsureNFSResourcesRepairsStaleClaimRefOnlyAfterPreflight(t *testing.T) {
 	t.Parallel()
 
@@ -146,6 +156,32 @@ func TestEnsureNFSResourcesRepairsStaleClaimRefOnlyAfterPreflight(t *testing.T) 
 	}
 }
 
+func TestEnsureNFSResourcesPreservesStaleClaimRefWhenPairedPVCIsIncompatible(t *testing.T) {
+	t.Parallel()
+
+	expectedPV, expectedPVC := testNFSResources(t)
+	existingPV := expectedPV.DeepCopy()
+	existingPV.Spec.ClaimRef.UID = types.UID("stale-claim")
+	existingPVC := expectedPVC.DeepCopy()
+	existingPVC.UID = types.UID("current-claim")
+	otherStorageClass := "other"
+	existingPVC.Spec.StorageClassName = &otherStorageClass
+	typed := fake.NewSimpleClientset(existingPV, existingPVC)
+	client := NewClient(typed, nil)
+
+	if err := client.EnsureNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") {
+		t.Fatalf("EnsureNFSResources error = %v, want incompatible paired PVC", err)
+	}
+	actualPV, err := typed.CoreV1().PersistentVolumes().Get(context.Background(), expectedPV.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actualPV.Spec.ClaimRef.UID != types.UID("stale-claim") {
+		t.Fatalf("PV claimRef was repaired before full-pair validation: %#v", actualPV.Spec.ClaimRef)
+	}
+	assertNoMutatingActions(t, typed.Actions())
+}
+
 func TestCleanupNFSResourcesPrevalidatesPairOwnership(t *testing.T) {
 	t.Parallel()
 
@@ -163,7 +199,7 @@ func TestCleanupNFSResourcesPrevalidatesPairOwnership(t *testing.T) {
 	}
 }
 
-func TestCleanupNFSResourcesRejectsIncompatiblePVConfiguration(t *testing.T) {
+func TestNFSResourcesRejectIncompatiblePVConfigurationForReuseAndCleanup(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -171,9 +207,14 @@ func TestCleanupNFSResourcesRejectsIncompatiblePVConfiguration(t *testing.T) {
 		mutate func(*corev1.PersistentVolume)
 	}{
 		{
-			name: "server and share",
+			name: "server",
 			mutate: func(pv *corev1.PersistentVolume) {
 				pv.Spec.CSI.VolumeAttributes["server"] = "other.internal"
+			},
+		},
+		{
+			name: "share",
+			mutate: func(pv *corev1.PersistentVolume) {
 				pv.Spec.CSI.VolumeAttributes["share"] = "/other/export"
 			},
 		},
@@ -189,6 +230,62 @@ func TestCleanupNFSResourcesRejectsIncompatiblePVConfiguration(t *testing.T) {
 				pv.Spec.CSI.VolumeHandle = "other-handle"
 			},
 		},
+		{
+			name: "source type",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.CSI = nil
+				pv.Spec.HostPath = &corev1.HostPathVolumeSource{Path: "/tmp/other"}
+			},
+		},
+		{
+			name: "multiple sources",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.NFS = &corev1.NFSVolumeSource{Server: "other.internal", Path: "/other"}
+			},
+		},
+		{
+			name: "storage class",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.StorageClassName = "other"
+			},
+		},
+		{
+			name: "access modes",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+			},
+		},
+		{
+			name: "capacity",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.Capacity[corev1.ResourceStorage] = apiresource.MustParse("99Ti")
+			},
+		},
+		{
+			name: "volume mode",
+			mutate: func(pv *corev1.PersistentVolume) {
+				mode := corev1.PersistentVolumeBlock
+				pv.Spec.VolumeMode = &mode
+			},
+		},
+		{
+			name: "reclaim policy",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+			},
+		},
+		{
+			name: "claim namespace",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.ClaimRef.Namespace = "other"
+			},
+		},
+		{
+			name: "claim name",
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.ClaimRef.Name = "other"
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -197,21 +294,35 @@ func TestCleanupNFSResourcesRejectsIncompatiblePVConfiguration(t *testing.T) {
 			t.Parallel()
 
 			expectedPV, expectedPVC := testNFSResources(t)
-			actualPV := expectedPV.DeepCopy()
-			actualPVC := expectedPVC.DeepCopy()
-			test.mutate(actualPV)
-			typed := fake.NewSimpleClientset(actualPV, actualPVC)
-			client := NewClient(typed, nil)
-
-			if _, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") {
-				t.Fatalf("CleanupNFSResources error = %v, want immutable PV mismatch", err)
-			}
-			assertNoMutatingActions(t, typed.Actions())
+			assertNFSConfigurationRejectedForReuseAndCleanup(t, expectedPV, expectedPVC, test.mutate, nil)
 		})
 	}
 }
 
-func TestCleanupNFSResourcesRejectsIncompatiblePVCConfiguration(t *testing.T) {
+func TestNFSResourcesRejectIncompatibleHostPathConfigurationForReuseAndCleanup(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*corev1.PersistentVolume)
+	}{
+		{name: "path", mutate: func(pv *corev1.PersistentVolume) { pv.Spec.HostPath.Path = "/other" }},
+		{name: "type", mutate: func(pv *corev1.PersistentVolume) {
+			hostPathType := corev1.HostPathDirectory
+			pv.Spec.HostPath.Type = &hostPathType
+		}},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			expectedPV, expectedPVC := testHostPathNFSResources(t)
+			assertNFSConfigurationRejectedForReuseAndCleanup(t, expectedPV, expectedPVC, test.mutate, nil)
+		})
+	}
+}
+
+func TestNFSResourcesRejectIncompatiblePVCConfigurationForReuseAndCleanup(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -258,16 +369,7 @@ func TestCleanupNFSResourcesRejectsIncompatiblePVCConfiguration(t *testing.T) {
 			t.Parallel()
 
 			expectedPV, expectedPVC := testNFSResources(t)
-			actualPV := expectedPV.DeepCopy()
-			actualPVC := expectedPVC.DeepCopy()
-			test.mutate(actualPVC)
-			typed := fake.NewSimpleClientset(actualPV, actualPVC)
-			client := NewClient(typed, nil)
-
-			if _, err := client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC); err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") {
-				t.Fatalf("CleanupNFSResources error = %v, want immutable PVC mismatch", err)
-			}
-			assertNoMutatingActions(t, typed.Actions())
+			assertNFSConfigurationRejectedForReuseAndCleanup(t, expectedPV, expectedPVC, nil, test.mutate)
 		})
 	}
 }
@@ -416,6 +518,47 @@ func testNFSResources(t *testing.T) (*corev1.PersistentVolume, *corev1.Persisten
 		t.Fatal(err)
 	}
 	return pv, pvc
+}
+
+func testHostPathNFSResources(t *testing.T) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim) {
+	t.Helper()
+	pv, pvc, err := BuildNFSResources(NFSInfrastructureSpec{Namespace: "apps", Share: "/tmp/restic", CSIDriver: "hostPath"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pv, pvc
+}
+
+func assertNFSConfigurationRejectedForReuseAndCleanup(
+	t *testing.T,
+	expectedPV *corev1.PersistentVolume,
+	expectedPVC *corev1.PersistentVolumeClaim,
+	mutatePV func(*corev1.PersistentVolume),
+	mutatePVC func(*corev1.PersistentVolumeClaim),
+) {
+	t.Helper()
+	for _, operation := range []string{"reuse", "cleanup"} {
+		actualPV := expectedPV.DeepCopy()
+		actualPVC := expectedPVC.DeepCopy()
+		if mutatePV != nil {
+			mutatePV(actualPV)
+		}
+		if mutatePVC != nil {
+			mutatePVC(actualPVC)
+		}
+		typed := fake.NewSimpleClientset(actualPV, actualPVC)
+		client := NewClient(typed, nil)
+		var err error
+		if operation == "reuse" {
+			err = client.EnsureNFSResources(context.Background(), expectedPV, expectedPVC)
+		} else {
+			_, err = client.CleanupNFSResources(context.Background(), expectedPV, expectedPVC)
+		}
+		if err == nil || !strings.Contains(err.Error(), "incompatible immutable configuration") {
+			t.Fatalf("%s error = %v, want immutable configuration mismatch", operation, err)
+		}
+		assertNoMutatingActions(t, typed.Actions())
+	}
 }
 
 func assertNoMutatingActions(t *testing.T, actions []k8stesting.Action) {
