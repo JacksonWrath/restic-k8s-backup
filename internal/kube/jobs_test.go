@@ -3,7 +3,6 @@ package kube
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,76 +58,6 @@ func TestCreateOrValidateJobRejectsIncompatibleSpec(t *testing.T) {
 	err := client.CreateOrValidateJob(context.Background(), expected)
 	if err == nil || !strings.Contains(err.Error(), "incompatible spec") {
 		t.Fatalf("CreateOrValidateJob error = %v, want incompatible spec error", err)
-	}
-}
-
-func TestDeletePVCRejectsPipelineMismatch(t *testing.T) {
-	t.Parallel()
-
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		Name: "clone", Namespace: "apps",
-		Labels: managedPipelineLabels("data", "pipeline-a", pipeline.OperationBackup, pipeline.StageClone),
-	}}
-	typed := fake.NewSimpleClientset(pvc)
-	client := NewClient(typed, nil)
-
-	err := client.DeletePVC(context.Background(), "apps", "clone", PipelineOwnership(
-		pipeline.Identity{SourcePVC: "data", PipelineID: "pipeline-b", Operation: pipeline.OperationBackup},
-		pipeline.StageClone,
-	), false)
-	if err == nil || !strings.Contains(err.Error(), "refuse to delete") {
-		t.Fatalf("DeletePVC error = %v, want ownership error", err)
-	}
-	if _, getErr := typed.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), "clone", metav1.GetOptions{}); getErr != nil {
-		t.Fatalf("mismatched PVC was deleted: %v", getErr)
-	}
-}
-
-func TestDiscoverActiveRunnerJobsExcludesTerminalJobsAndRequiresUID(t *testing.T) {
-	t.Parallel()
-
-	active := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-		Name: "active", Namespace: "apps", Labels: map[string]string{LabelManagedBy: ManagedByValue},
-	}}
-	terminal := active.DeepCopy()
-	terminal.Name = "terminal"
-	terminal.Status.Succeeded = 1
-	secret, err := BuildRunnerCredentialSecret("apps", "password")
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := NewClient(fake.NewSimpleClientset(active, terminal, secret), nil)
-
-	descriptions, err := client.DiscoverActiveRunnerJobs(context.Background(), "apps")
-	if err != nil {
-		t.Fatalf("DiscoverActiveRunnerJobs returned error: %v", err)
-	}
-	if len(descriptions) != 1 || descriptions[0].Name != active.Name {
-		t.Fatalf("active descriptions = %#v, want only %q", descriptions, active.Name)
-	}
-	if !slices.Contains(descriptions[0].ValidationIssues, "active runner Job has no UID") {
-		t.Fatalf("validation issues = %v, want missing UID", descriptions[0].ValidationIssues)
-	}
-}
-
-func TestCleanupNFSResourcesFailsClosedWhenPodListFails(t *testing.T) {
-	t.Parallel()
-
-	pv, pvc := testNFSResources(t)
-	typed := fake.NewSimpleClientset(pv, pvc)
-	typed.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
-	})
-	client := NewClient(typed, nil)
-
-	if _, err := client.CleanupNFSResources(context.Background(), pv, pvc); err == nil {
-		t.Fatal("CleanupNFSResources returned nil error after pod list failure")
-	}
-	if _, err := typed.CoreV1().PersistentVolumes().Get(context.Background(), pv.Name, metav1.GetOptions{}); err != nil {
-		t.Fatalf("PV was deleted after pod list failure: %v", err)
-	}
-	if _, err := typed.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), pvc.Name, metav1.GetOptions{}); err != nil {
-		t.Fatalf("PVC was deleted after pod list failure: %v", err)
 	}
 }
 

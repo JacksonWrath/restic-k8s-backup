@@ -35,6 +35,12 @@ The project layout separates the Go implementation from the deployment configura
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
 * **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 
+Tests follow the same ownership boundaries. Orchestrator tests are grouped by
+run/discovery, backup, restore, runner observation, infrastructure, scheduling,
+state reconstruction, and explicit cleanup. Kubernetes facade tests sit beside
+their corresponding jobs, discovery, volumes, credentials, builders, metadata,
+and infrastructure concerns.
+
 ---
 
 ## 2. Go CLI Design

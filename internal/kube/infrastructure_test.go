@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -10,10 +11,33 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestCleanupNFSResourcesFailsClosedWhenPodListFails(t *testing.T) {
+	t.Parallel()
+
+	pv, pvc := testNFSResources(t)
+	typed := fake.NewSimpleClientset(pv, pvc)
+	typed.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", errors.New("denied"))
+	})
+	client := NewClient(typed, nil)
+
+	if _, err := client.CleanupNFSResources(context.Background(), pv, pvc); err == nil {
+		t.Fatal("CleanupNFSResources returned nil error after pod list failure")
+	}
+	if _, err := typed.CoreV1().PersistentVolumes().Get(context.Background(), pv.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("PV was deleted after pod list failure: %v", err)
+	}
+	if _, err := typed.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), pvc.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("PVC was deleted after pod list failure: %v", err)
+	}
+}
 
 func TestBuildNFSResourcesBindsManagedPair(t *testing.T) {
 	t.Parallel()

@@ -52,3 +52,7 @@ go vet ./...
 Run the relevant minikube smoke scenario when a change affects Kubernetes
 resource specifications or end-to-end workflow behavior and the environment is
 available.
+
+## Documentation editing restrictions
+
+Sections of documentation, including the README, which are labeled as being a "human comment" or otherwise written by the user should not be edited. If a discrepancy is observed, it should be flagged and the user notified of what changes are required.
