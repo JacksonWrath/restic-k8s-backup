@@ -62,9 +62,59 @@ func TestDetectPipelineStateValidatesSnapshotCloneAndBackupJobSpecs(t *testing.T
 			},
 		},
 		{
+			name: "backup Job script changes", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "script does not match",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				fixture.backupJob.Spec.Template.Spec.Containers[0].Args[0] += "\ntrue"
+			},
+		},
+		{
+			name: "backup Job container changes", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "runner container",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				fixture.backupJob.Spec.Template.Spec.Containers[0].Name = "other"
+			},
+		},
+		{
+			name: "backup Job target PVC environment changes", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "TARGET_PVC",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				setLiteralEnvironment(fixture.backupJob, "TARGET_PVC", "other-data")
+			},
+		},
+		{
+			name: "backup Job repository changes", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "RESTIC_REPOSITORY",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				setLiteralEnvironment(fixture.backupJob, "RESTIC_REPOSITORY", "/mnt/restic-nfs/apps-other-data")
+			},
+		},
+		{
 			name: "backup Job embeds password instead of SecretKeyRef", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "RESTIC_PASSWORD must use SecretKeyRef",
 			mutate: func(fixture *backupDiscoveryFixture) {
 				setLiteralEnvironment(fixture.backupJob, "RESTIC_PASSWORD", "embedded-password")
+			},
+		},
+		{
+			name: "backup Job mount path changes", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "uses path",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				fixture.backupJob.Spec.Template.Spec.Containers[0].VolumeMounts[0].MountPath = "/other"
+			},
+		},
+		{
+			name: "backup Job volume becomes writable", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "PVC volume \"clone-data\" readOnly=false",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				fixture.backupJob.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ReadOnly = false
+			},
+		},
+		{
+			name: "backup Job mount becomes writable", wantPhase: pipeline.PhaseNeedsAttention, wantReason: "volume mount \"clone-data\" readOnly=false",
+			mutate: func(fixture *backupDiscoveryFixture) {
+				fixture.backupJob.Spec.Template.Spec.Containers[0].VolumeMounts[0].ReadOnly = false
+			},
+		},
+		{
+			name: "image and retention defaults may change", wantPhase: pipeline.PhaseBackupJobActive,
+			mutate: func(fixture *backupDiscoveryFixture) {
+				fixture.backupJob.Spec.Template.Spec.Containers[0].Image = "restic:new-default"
+				setLiteralEnvironment(fixture.backupJob, "KEEP_DAILY", "30")
+				setLiteralEnvironment(fixture.backupJob, "KEEP_WEEKLY", "12")
 			},
 		},
 		{
@@ -181,6 +231,20 @@ func TestDetectPipelineStateValidatesRestoreTargetAndSelector(t *testing.T) {
 			assertDetectedState(t, state, test.wantPhase, test.wantReason)
 		})
 	}
+}
+
+func TestDetectPipelineStateAcceptsTypedBootstrapProbeJob(t *testing.T) {
+	t.Parallel()
+
+	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: "probe-pipeline", Operation: pipeline.OperationBootstrapProbe}
+	job := buildDiscoveryRunner(t, identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: source.Name}, "")
+	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := detectFixtureState(t, source, []runtime.Object{source, job, secret})
+	assertDetectedState(t, state, pipeline.PhaseBootstrapProbeActive, "")
 }
 
 func TestDurablyFinalizedBackupResumesCleanupAfterEachDeletionFailure(t *testing.T) {
@@ -351,11 +415,7 @@ func newBackupDiscoveryFixture(t *testing.T) *backupDiscoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupJob := buildDiscoveryRunner(t, identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName}, []corev1.VolumeMount{
-		{Name: "clone-data", MountPath: "/data", ReadOnly: true}, restic.NFSVolumeMount(),
-	}, []corev1.Volume{
-		restic.PVCVolume("clone-data", cloneName, true), restic.NFSVolume(kube.NFSClaimName),
-	}, "restic", "")
+	backupJob := buildDiscoveryRunner(t, identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName}, "")
 	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
 	if err != nil {
 		t.Fatal(err)
@@ -386,15 +446,7 @@ func newVerificationDiscoveryFixture(t *testing.T) *verificationDiscoveryFixture
 	if err != nil {
 		t.Fatal(err)
 	}
-	verificationJob := buildDiscoveryRunner(t, backup.identity, pipeline.StageVerification, relationships, []corev1.VolumeMount{
-		{Name: "clone-data", MountPath: "/snapshot", ReadOnly: true},
-		{Name: "restore-data", MountPath: "/restore-target"},
-		restic.NFSVolumeMount(),
-	}, []corev1.Volume{
-		restic.PVCVolume("clone-data", backup.clone.Name, true),
-		restic.PVCVolume("restore-data", verificationPVCName, false),
-		restic.NFSVolume(kube.NFSClaimName),
-	}, "verify-restore", resticSnapshotID)
+	verificationJob := buildDiscoveryRunner(t, backup.identity, pipeline.StageVerification, relationships, resticSnapshotID)
 	return &verificationDiscoveryFixture{backupDiscoveryFixture: backup, verificationPVC: verificationPVC, verificationJob: verificationJob}
 }
 
@@ -409,11 +461,7 @@ func newRestoreDiscoveryFixture(t *testing.T) *restoreDiscoveryFixture {
 	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
 	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore}
 	selector := "abc123"
-	restoreJob := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: selector}, []corev1.VolumeMount{
-		{Name: "target-data", MountPath: "/target"}, restic.NFSVolumeMount(),
-	}, []corev1.Volume{
-		restic.PVCVolume("target-data", source.Name, false), restic.NFSVolume(kube.NFSClaimName),
-	}, "restic", selector)
+	restoreJob := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: selector}, selector)
 	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
 	if err != nil {
 		t.Fatal(err)
@@ -421,19 +469,26 @@ func newRestoreDiscoveryFixture(t *testing.T) *restoreDiscoveryFixture {
 	return &restoreDiscoveryFixture{source: source, restoreJob: restoreJob, secret: secret}
 }
 
-func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeline.Stage, relationships kube.Relationships, mounts []corev1.VolumeMount, volumes []corev1.Volume, containerName, selector string) *batchv1.Job {
+func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeline.Stage, relationships kube.Relationships, selector string) *batchv1.Job {
 	t.Helper()
-	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
-		TargetNamespace: "apps", TargetPVC: identity.SourcePVC, Repository: restic.NFSMountPath + "/apps-" + identity.SourcePVC,
-	})
-	if selector != "" {
-		environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: selector})
+	common := restic.RunnerJob{
+		Name: "job-" + string(stage), Namespace: "apps", Image: "restic:old-but-compatible",
+		Metadata: kube.MetadataBuilder{}.Build(identity, stage, relationships), TargetPVC: identity.SourcePVC,
 	}
-	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
-		Name: "job-" + string(stage), Namespace: "apps", Image: "restic:old-but-compatible", ContainerName: containerName,
-		Stage: stage, Metadata: kube.MetadataBuilder{}.Build(identity, stage, relationships), Script: restic.Script(stage),
-		Environment: environment, VolumeMounts: mounts, Volumes: volumes,
-	})
+	var job *batchv1.Job
+	var err error
+	switch stage {
+	case pipeline.StageBackup:
+		job, err = restic.BuildBackupJob(restic.BackupJob{RunnerJob: common, ClonePVCName: relationships.ClonePVCName, ResticHost: "cluster", KeepDaily: 7, KeepWeekly: 4})
+	case pipeline.StageVerification:
+		job, err = restic.BuildVerificationJob(restic.VerificationJob{RunnerJob: common, ClonePVCName: relationships.ClonePVCName, VerificationPVCName: relationships.RestorePVCName, ResticSnapshotID: selector})
+	case pipeline.StageRestore:
+		job, err = restic.BuildRestoreJob(restic.RestoreJob{RunnerJob: common, ResticSnapshotID: selector})
+	case pipeline.StageBootstrapProbe:
+		job, err = restic.BuildBootstrapProbeJob(restic.BootstrapProbeJob{RunnerJob: common})
+	default:
+		t.Fatalf("unsupported test runner stage %q", stage)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

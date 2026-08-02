@@ -31,7 +31,7 @@ The project layout separates the Go implementation from the deployment configura
 * **[internal/config](../internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
 * **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, one concrete state representation with a copied artifact view, validated resource-graph reconstruction, durable finalization records, cleanup-only state, and in-process advancement after successful API mutations.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
-* **[internal/restic](../internal/restic)**: Owns embedded runner scripts, stage-aware Job construction, immutable runner-contract validation, and the structured result protocol.
+* **[internal/restic](../internal/restic)**: Owns embedded runner scripts, one canonical immutable contract per runner stage, typed backup/verification/restore/bootstrap-probe Job builders and their shared renderer, discovery validation against those same contracts, and the stage-aware structured result protocol.
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
 * **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 

@@ -332,11 +332,7 @@ func completedRestoreReconcileFixture(t *testing.T, succeeded bool) (*Orchestrat
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
 	identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore}
-	job := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: "abc123"}, []corev1.VolumeMount{
-		{Name: "target-data", MountPath: "/target"}, restic.NFSVolumeMount(),
-	}, []corev1.Volume{
-		restic.PVCVolume("target-data", pvc.Name, false), restic.NFSVolume(kube.NFSClaimName),
-	}, "restic", "abc123")
+	job := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: "abc123"}, "abc123")
 	exitCode := int32(restic.ExitCodeFailure)
 	message := ""
 	if succeeded {
@@ -911,18 +907,6 @@ func TestRunVerificationJobUsesExactBackupSnapshotID(t *testing.T) {
 		}
 	}
 	t.Fatalf("verification Job does not receive exact Restic snapshot ID")
-}
-
-func TestResticRepositoryPathUsesNFSShareRoot(t *testing.T) {
-	t.Parallel()
-
-	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "app"},
-	}
-
-	if got, want := resticRepositoryPath(pvc), "/mnt/restic-nfs/app-data"; got != want {
-		t.Errorf("resticRepositoryPath() = %q, want %q", got, want)
-	}
 }
 
 func TestEnsureReuseAndExplicitCleanupNFSVolumes(t *testing.T) {

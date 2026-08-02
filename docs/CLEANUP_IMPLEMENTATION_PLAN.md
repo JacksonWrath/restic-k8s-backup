@@ -24,7 +24,7 @@ separately in [DESIGN_CHANGE_PROPOSALS.md](DESIGN_CHANGE_PROPOSALS.md).
 | 2 | Unify runner deletion and cleanup reporting | Complete |
 | 3 | Discover actionable work before reconciling prerequisites | Complete |
 | 4 | Flatten the pipeline state representation | Complete |
-| 5 | Make one runner-stage contract drive creation and validation | Pending |
+| 5 | Make one runner-stage contract drive creation and validation | Complete |
 | 6 | Compare only relevant immutable NFS configuration | Pending |
 | 7 | Reorganize tests and reduce documentation duplication | Pending |
 | 8 | Run integrated verification and reconcile implementation docs | Pending |

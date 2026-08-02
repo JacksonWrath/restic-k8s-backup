@@ -31,18 +31,24 @@ func TestResultFromExitCode(t *testing.T) {
 func TestResultFromTerminationRequiresExactSnapshotIdentity(t *testing.T) {
 	t.Parallel()
 
-	message := `{"version":1,"stage":"backup","outcome":"succeeded","snapshotId":"abc123"}`
-	result, err := ResultFromTermination(pipeline.StageBackup, ExitCodeSuccess, message)
-	if err != nil {
-		t.Fatalf("ResultFromTermination returned error: %v", err)
-	}
-	if result.SnapshotID != "abc123" || result.Outcome != pipeline.OutcomeSucceeded {
-		t.Fatalf("unexpected runner result: %#v", result)
-	}
+	for _, stage := range []pipeline.Stage{pipeline.StageBackup, pipeline.StageVerification, pipeline.StageRestore} {
+		stage := stage
+		t.Run(string(stage), func(t *testing.T) {
+			message := `{"version":1,"stage":"` + string(stage) + `","outcome":"succeeded","snapshotId":"abc123"}`
+			result, err := ResultFromTermination(stage, ExitCodeSuccess, message)
+			if err != nil {
+				t.Fatalf("ResultFromTermination returned error: %v", err)
+			}
+			if result.SnapshotID != "abc123" || result.Outcome != pipeline.OutcomeSucceeded {
+				t.Fatalf("unexpected runner result: %#v", result)
+			}
 
-	_, err = ResultFromTermination(pipeline.StageBackup, ExitCodeSuccess, `{"version":1,"stage":"backup","outcome":"succeeded"}`)
-	if err == nil || !strings.Contains(err.Error(), "exact Restic snapshot ID") {
-		t.Fatalf("missing snapshot result error = %v", err)
+			missing := `{"version":1,"stage":"` + string(stage) + `","outcome":"succeeded"}`
+			_, err = ResultFromTermination(stage, ExitCodeSuccess, missing)
+			if err == nil || !strings.Contains(err.Error(), "exact Restic snapshot ID") {
+				t.Fatalf("missing snapshot result error = %v", err)
+			}
+		})
 	}
 }
 

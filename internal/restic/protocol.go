@@ -55,6 +55,10 @@ func ResultFromExitCode(code ExitCode) RunnerResult {
 }
 
 func ResultFromTermination(stage pipeline.Stage, code ExitCode, message string) (RunnerResult, error) {
+	contract, supported := contractForStage(stage)
+	if !supported {
+		return RunnerResult{}, fmt.Errorf("unsupported runner result stage %q", stage)
+	}
 	result := ResultFromExitCode(code)
 	result.Stage = stage
 	message = strings.TrimSpace(message)
@@ -89,7 +93,7 @@ func ResultFromTermination(stage pipeline.Stage, code ExitCode, message string) 
 	if code != ExitCodeSuccess || result.Outcome != pipeline.OutcomeSucceeded {
 		return RunnerResult{}, fmt.Errorf("structured runner success conflicts with exit code %d and outcome %q", code, result.Outcome)
 	}
-	if result.SnapshotID == "" {
+	if contract.requiresSnapshotResult && result.SnapshotID == "" {
 		return RunnerResult{}, fmt.Errorf("runner result for stage %q is missing the exact Restic snapshot ID", stage)
 	}
 	return result, nil

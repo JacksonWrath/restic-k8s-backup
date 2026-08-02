@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
@@ -24,31 +23,10 @@ func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentV
 	}
 
 	metadata := o.metadataFor(identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName})
-	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
-		TargetNamespace: pvc.Namespace,
-		TargetPVC:       pvc.Name,
-		Repository:      resticRepositoryPath(pvc),
-	})
-	environment = append(environment,
-		corev1.EnvVar{Name: "RESTIC_HOST", Value: o.config.ClusterName},
-		corev1.EnvVar{Name: "KEEP_DAILY", Value: strconv.Itoa(settings.KeepDaily)},
-		corev1.EnvVar{Name: "KEEP_WEEKLY", Value: strconv.Itoa(settings.KeepWeekly)},
-	)
-	if checkEmptySafety {
-		environment = append(environment, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
-	}
-	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
-		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
-		ContainerName: "restic", Stage: pipeline.StageBackup, Metadata: metadata,
-		Script: restic.Script(pipeline.StageBackup), Environment: environment,
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "clone-data", MountPath: "/data", ReadOnly: true},
-			restic.NFSVolumeMount(),
-		},
-		Volumes: []corev1.Volume{
-			restic.PVCVolume("clone-data", cloneName, !o.config.TestHooks.MutateVerificationSnapshot),
-			restic.NFSVolume("backup-nfs-pvc"),
-		},
+	job, err := restic.BuildBackupJob(restic.BackupJob{
+		RunnerJob:    restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
+		ClonePVCName: cloneName, ResticHost: o.config.ClusterName,
+		KeepDaily: settings.KeepDaily, KeepWeekly: settings.KeepWeekly, CheckEmptySafety: checkEmptySafety,
 	})
 	if err != nil {
 		return fmt.Errorf("build backup Job %s: %w", jobName, err)
@@ -67,23 +45,8 @@ func (o *Orchestrator) runBootstrapProbeJob(ctx context.Context, pvc *corev1.Per
 	}
 
 	metadata := o.metadataFor(identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: pvc.Name})
-	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
-		TargetNamespace: pvc.Namespace,
-		TargetPVC:       pvc.Name,
-		Repository:      resticRepositoryPath(pvc),
-	})
-	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
-		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
-		ContainerName: "restic-probe", Stage: pipeline.StageBootstrapProbe, Metadata: metadata,
-		Script: restic.Script(pipeline.StageBootstrapProbe), Environment: environment,
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "target-data", MountPath: "/data", ReadOnly: true},
-			restic.NFSVolumeMount(),
-		},
-		Volumes: []corev1.Volume{
-			restic.PVCVolume("target-data", pvc.Name, true),
-			restic.NFSVolume("backup-nfs-pvc"),
-		},
+	job, err := restic.BuildBootstrapProbeJob(restic.BootstrapProbeJob{
+		RunnerJob: restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
 	})
 	if err != nil {
 		return fmt.Errorf("build bootstrap probe Job %s: %w", jobName, err)
@@ -107,29 +70,10 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		RestorePVCName:   restorePVCName,
 		ResticSnapshotID: resticSnapshotID,
 	})
-	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
-		TargetNamespace: pvc.Namespace,
-		TargetPVC:       pvc.Name,
-		Repository:      resticRepositoryPath(pvc),
-	})
-	environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: resticSnapshotID})
-	if o.config.TestHooks.MutateVerificationSnapshot {
-		environment = append(environment, corev1.EnvVar{Name: "MUTATE_VERIFICATION_SNAPSHOT", Value: "true"})
-	}
-	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
-		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
-		ContainerName: "verify-restore", Stage: pipeline.StageVerification, Metadata: metadata,
-		Script: restic.Script(pipeline.StageVerification), Environment: environment,
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "clone-data", MountPath: "/snapshot", ReadOnly: !o.config.TestHooks.MutateVerificationSnapshot},
-			{Name: "restore-data", MountPath: "/restore-target"},
-			restic.NFSVolumeMount(),
-		},
-		Volumes: []corev1.Volume{
-			restic.PVCVolume("clone-data", cloneName, !o.config.TestHooks.MutateVerificationSnapshot),
-			restic.PVCVolume("restore-data", restorePVCName, false),
-			restic.NFSVolume("backup-nfs-pvc"),
-		},
+	job, err := restic.BuildVerificationJob(restic.VerificationJob{
+		RunnerJob:    restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
+		ClonePVCName: cloneName, VerificationPVCName: restorePVCName, ResticSnapshotID: resticSnapshotID,
+		MutateSnapshot: o.config.TestHooks.MutateVerificationSnapshot,
 	})
 	if err != nil {
 		return fmt.Errorf("build verification Job %s: %w", jobName, err)
@@ -261,24 +205,9 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 	}
 
 	metadata := o.metadataFor(identity, pipeline.StageRestore, kube.Relationships{SnapshotName: snapshotID})
-	environment := restic.CommonEnvironment(restic.EnvironmentSpec{
-		TargetNamespace: pvc.Namespace,
-		TargetPVC:       pvc.Name,
-		Repository:      resticRepositoryPath(pvc),
-	})
-	environment = append(environment, corev1.EnvVar{Name: "RESTIC_SNAPSHOT_ID", Value: snapshotID})
-	job, err := restic.BuildRunnerJob(restic.RunnerSpec{
-		Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
-		ContainerName: "restic", Stage: pipeline.StageRestore, Metadata: metadata,
-		Script: restic.Script(pipeline.StageRestore), Environment: environment,
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "target-data", MountPath: "/target"},
-			restic.NFSVolumeMount(),
-		},
-		Volumes: []corev1.Volume{
-			restic.PVCVolume("target-data", pvc.Name, false),
-			restic.NFSVolume("backup-nfs-pvc"),
-		},
+	job, err := restic.BuildRestoreJob(restic.RestoreJob{
+		RunnerJob:        restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
+		ResticSnapshotID: snapshotID,
 	})
 	if err != nil {
 		return fmt.Errorf("build restore Job %s: %w", jobName, err)
@@ -288,10 +217,6 @@ func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.Persistent
 		return fmt.Errorf("create restore Job %s: %w", jobName, err)
 	}
 	return nil
-}
-
-func resticRepositoryPath(pvc *corev1.PersistentVolumeClaim) string {
-	return "/mnt/restic-nfs/" + pvc.Namespace + "-" + pvc.Name
 }
 
 type restoreRequest struct {

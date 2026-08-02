@@ -49,15 +49,12 @@ type ObjectReferenceDescription struct {
 }
 
 type RunnerDescription struct {
-	Complete       bool
-	Succeeded      bool
-	BackoffLimit   *int32
-	RestartPolicy  corev1.RestartPolicy
-	InitContainers int
-	Containers     []RunnerContainerDescription
-}
-
-type RunnerContainerDescription struct {
+	Complete              bool
+	Succeeded             bool
+	BackoffLimit          *int32
+	RestartPolicy         corev1.RestartPolicy
+	InitContainers        int
+	ContainerCount        int
 	Name                  string
 	Command               []string
 	Args                  []string
@@ -187,6 +184,7 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 		Succeeded:      succeeded,
 		RestartPolicy:  job.Spec.Template.Spec.RestartPolicy,
 		InitContainers: len(job.Spec.Template.Spec.InitContainers),
+		ContainerCount: len(job.Spec.Template.Spec.Containers),
 	}
 	if job.Spec.BackoffLimit != nil {
 		value := *job.Spec.BackoffLimit
@@ -202,11 +200,13 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 			ReadOnly: volume.PersistentVolumeClaim.ReadOnly,
 		})
 	}
-	for _, container := range job.Spec.Template.Spec.Containers {
-		description := RunnerContainerDescription{
-			Name: container.Name, Command: append([]string(nil), container.Command...), Args: append([]string(nil), container.Args...),
-			PVCVolumes: append([]PVCVolumeDescription(nil), volumes...), HasEnvironmentSources: len(container.EnvFrom) > 0,
-		}
+	if len(job.Spec.Template.Spec.Containers) == 1 {
+		container := job.Spec.Template.Spec.Containers[0]
+		runner.Name = container.Name
+		runner.Command = append([]string(nil), container.Command...)
+		runner.Args = append([]string(nil), container.Args...)
+		runner.PVCVolumes = append([]PVCVolumeDescription(nil), volumes...)
+		runner.HasEnvironmentSources = len(container.EnvFrom) > 0
 		for _, environment := range container.Env {
 			described := EnvironmentDescription{Name: environment.Name, Value: environment.Value}
 			if environment.ValueFrom != nil && environment.ValueFrom.SecretKeyRef != nil {
@@ -217,14 +217,13 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 			if environment.ValueFrom != nil && environment.ValueFrom.SecretKeyRef == nil {
 				described.OtherValueSource = true
 			}
-			description.Environment = append(description.Environment, described)
+			runner.Environment = append(runner.Environment, described)
 		}
 		for _, mount := range container.VolumeMounts {
-			description.VolumeMounts = append(description.VolumeMounts, VolumeMountDescription{
+			runner.VolumeMounts = append(runner.VolumeMounts, VolumeMountDescription{
 				Name: mount.Name, MountPath: mount.MountPath, ReadOnly: mount.ReadOnly,
 			})
 		}
-		runner.Containers = append(runner.Containers, description)
 	}
 
 	return PipelineResourceDescription{

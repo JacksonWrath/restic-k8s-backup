@@ -16,85 +16,240 @@ const (
 	NFSMountPath  = "/mnt/restic-nfs"
 )
 
-type RunnerSpec struct {
-	Name          string
-	Namespace     string
-	Image         string
-	ContainerName string
-	Stage         pipeline.Stage
-	Metadata      kube.Metadata
-	Script        string
-	Environment   []corev1.EnvVar
-	VolumeMounts  []corev1.VolumeMount
-	Volumes       []corev1.Volume
+type role string
+
+const (
+	roleClone              role = "clone"
+	roleVerificationTarget role = "verification-target"
+	roleRestoreTarget      role = "restore-target"
+	roleNFS                role = "nfs"
+)
+
+type pvcContract struct {
+	role           role
+	volumeName     string
+	mountPath      string
+	volumeReadOnly bool
+	mountReadOnly  bool
 }
 
-func BuildRunnerJob(spec RunnerSpec) (*batchv1.Job, error) {
-	if spec.Name == "" || spec.Namespace == "" {
-		return nil, fmt.Errorf("runner name and namespace are required")
+type runnerStageContract struct {
+	stage                  pipeline.Stage
+	containerName          string
+	script                 string
+	command                []string
+	restartPolicy          corev1.RestartPolicy
+	backoffLimit           int32
+	pvcs                   []pvcContract
+	requiresSelector       bool
+	requiresSnapshotResult bool
+	environment            environmentContract
+}
+
+type environmentContract struct {
+	repositoryMountPath string
+	credentialName      string
+	credentialKey       string
+}
+
+func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
+	nfs := pvcContract{role: roleNFS, volumeName: NFSVolumeName, mountPath: NFSMountPath}
+	common := runnerStageContract{
+		stage: stage, script: Script(stage), command: []string{"/bin/sh", "-c"},
+		restartPolicy: corev1.RestartPolicyNever, backoffLimit: 0,
+		environment: environmentContract{
+			repositoryMountPath: NFSMountPath,
+			credentialName:      kube.RunnerCredentialSecretName,
+			credentialKey:       kube.RunnerCredentialSecretKey,
+		},
 	}
-	if spec.Image == "" || spec.ContainerName == "" || spec.Script == "" {
-		return nil, fmt.Errorf("runner image, container name, and script are required")
-	}
-	if metadataStage := spec.Metadata.Labels[kube.LabelStage]; metadataStage != string(spec.Stage) {
-		return nil, fmt.Errorf("runner stage %q does not match metadata stage %q", spec.Stage, metadataStage)
-	}
-	switch spec.Stage {
-	case pipeline.StageBackup, pipeline.StageVerification, pipeline.StageRestore, pipeline.StageBootstrapProbe:
+	switch stage {
+	case pipeline.StageBackup:
+		common.containerName = "restic"
+		common.pvcs = []pvcContract{
+			{role: roleClone, volumeName: "clone-data", mountPath: "/data", volumeReadOnly: true, mountReadOnly: true},
+			nfs,
+		}
+		common.requiresSnapshotResult = true
+	case pipeline.StageVerification:
+		common.containerName = "verify-restore"
+		common.pvcs = []pvcContract{
+			{role: roleClone, volumeName: "clone-data", mountPath: "/snapshot", volumeReadOnly: true, mountReadOnly: true},
+			{role: roleVerificationTarget, volumeName: "restore-data", mountPath: "/restore-target"},
+			nfs,
+		}
+		common.requiresSelector = true
+		common.requiresSnapshotResult = true
+	case pipeline.StageRestore:
+		common.containerName = "restic"
+		common.pvcs = []pvcContract{
+			{role: roleRestoreTarget, volumeName: "target-data", mountPath: "/target"},
+			nfs,
+		}
+		common.requiresSelector = true
+		common.requiresSnapshotResult = true
+	case pipeline.StageBootstrapProbe:
+		common.containerName = "restic-probe"
+		common.pvcs = []pvcContract{
+			{role: roleRestoreTarget, volumeName: "target-data", mountPath: "/data", volumeReadOnly: true, mountReadOnly: true},
+			nfs,
+		}
 	default:
-		return nil, fmt.Errorf("unsupported runner stage %q", spec.Stage)
+		return runnerStageContract{}, false
+	}
+	return common, true
+}
+
+// RunnerJob identifies the common logical inputs for every typed runner Job.
+// Stage-specific Kubernetes behavior is supplied only by the private contract.
+type RunnerJob struct {
+	Name      string
+	Namespace string
+	Image     string
+	Metadata  kube.Metadata
+	TargetPVC string
+}
+
+type BackupJob struct {
+	RunnerJob
+	ClonePVCName     string
+	ResticHost       string
+	KeepDaily        int
+	KeepWeekly       int
+	CheckEmptySafety bool
+}
+
+type VerificationJob struct {
+	RunnerJob
+	ClonePVCName        string
+	VerificationPVCName string
+	ResticSnapshotID    string
+	// MutateSnapshot is an E2E-only fault injection. It intentionally renders a
+	// Job that is incompatible with the normal immutable read-only contract.
+	MutateSnapshot bool
+}
+
+type RestoreJob struct {
+	RunnerJob
+	ResticSnapshotID string
+}
+
+type BootstrapProbeJob struct {
+	RunnerJob
+}
+
+func BuildBackupJob(spec BackupJob) (*batchv1.Job, error) {
+	environment := []corev1.EnvVar{
+		corev1.EnvVar{Name: "RESTIC_HOST", Value: spec.ResticHost},
+		corev1.EnvVar{Name: "KEEP_DAILY", Value: strconv.Itoa(spec.KeepDaily)},
+		corev1.EnvVar{Name: "KEEP_WEEKLY", Value: strconv.Itoa(spec.KeepWeekly)},
+	}
+	if spec.CheckEmptySafety {
+		environment = append(environment, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
+	}
+	return renderRunnerJob(spec.RunnerJob, pipeline.StageBackup, environment, map[role]string{
+		roleClone: spec.ClonePVCName, roleNFS: kube.NFSClaimName,
+	}, false)
+}
+
+func BuildVerificationJob(spec VerificationJob) (*batchv1.Job, error) {
+	if spec.ResticSnapshotID == "" {
+		return nil, fmt.Errorf("verification runner requires an exact Restic snapshot ID")
+	}
+	environment := []corev1.EnvVar{{Name: "RESTIC_SNAPSHOT_ID", Value: spec.ResticSnapshotID}}
+	if spec.MutateSnapshot {
+		environment = append(environment, corev1.EnvVar{Name: "MUTATE_VERIFICATION_SNAPSHOT", Value: "true"})
+	}
+	return renderRunnerJob(spec.RunnerJob, pipeline.StageVerification, environment, map[role]string{
+		roleClone: spec.ClonePVCName, roleVerificationTarget: spec.VerificationPVCName, roleNFS: kube.NFSClaimName,
+	}, spec.MutateSnapshot)
+}
+
+func BuildRestoreJob(spec RestoreJob) (*batchv1.Job, error) {
+	if spec.ResticSnapshotID == "" {
+		return nil, fmt.Errorf("restore runner requires a Restic snapshot selector")
+	}
+	environment := []corev1.EnvVar{{Name: "RESTIC_SNAPSHOT_ID", Value: spec.ResticSnapshotID}}
+	return renderRunnerJob(spec.RunnerJob, pipeline.StageRestore, environment, map[role]string{
+		roleRestoreTarget: spec.TargetPVC, roleNFS: kube.NFSClaimName,
+	}, false)
+}
+
+func BuildBootstrapProbeJob(spec BootstrapProbeJob) (*batchv1.Job, error) {
+	return renderRunnerJob(spec.RunnerJob, pipeline.StageBootstrapProbe, nil, map[role]string{
+		roleRestoreTarget: spec.TargetPVC, roleNFS: kube.NFSClaimName,
+	}, false)
+}
+
+func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.EnvVar, claims map[role]string, mutateSnapshot bool) (*batchv1.Job, error) {
+	contract, supported := contractForStage(stage)
+	if !supported {
+		return nil, fmt.Errorf("unsupported runner stage %q", stage)
+	}
+	if spec.Name == "" || spec.Namespace == "" || spec.TargetPVC == "" {
+		return nil, fmt.Errorf("runner name, namespace, and target PVC are required")
+	}
+	if spec.Image == "" {
+		return nil, fmt.Errorf("runner image is required")
+	}
+	if metadataStage := spec.Metadata.Labels[kube.LabelStage]; metadataStage != string(stage) {
+		return nil, fmt.Errorf("runner stage %q does not match metadata stage %q", stage, metadataStage)
+	}
+	environment = append(commonEnvironment(spec, contract.environment), environment...)
+
+	mounts := make([]corev1.VolumeMount, 0, len(contract.pvcs))
+	volumes := make([]corev1.Volume, 0, len(contract.pvcs))
+	for _, pvc := range contract.pvcs {
+		claimName := claims[pvc.role]
+		if claimName == "" {
+			return nil, fmt.Errorf("runner stage %q requires logical PVC role %q", stage, pvc.role)
+		}
+		volumeReadOnly, mountReadOnly := pvc.volumeReadOnly, pvc.mountReadOnly
+		if mutateSnapshot && pvc.role == roleClone {
+			volumeReadOnly, mountReadOnly = false, false
+		}
+		mounts = append(mounts, corev1.VolumeMount{Name: pvc.volumeName, MountPath: pvc.mountPath, ReadOnly: mountReadOnly})
+		volumes = append(volumes, pvcVolume(pvc.volumeName, claimName, volumeReadOnly))
 	}
 
-	backoffLimit := int32(0)
 	return &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        spec.Name,
-			Namespace:   spec.Namespace,
-			Labels:      spec.Metadata.Labels,
-			Annotations: spec.Metadata.Annotations,
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: spec.Name, Namespace: spec.Namespace, Labels: spec.Metadata.Labels, Annotations: spec.Metadata.Annotations},
 		Spec: batchv1.JobSpec{
-			BackoffLimit: &backoffLimit,
+			BackoffLimit: &contract.backoffLimit,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: spec.Metadata.Labels},
 				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					Containers: []corev1.Container{
-						{
-							Name:            spec.ContainerName,
-							Image:           spec.Image,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Command:         []string{"/bin/sh", "-c"},
-							Args:            []string{spec.Script},
-							Env:             spec.Environment,
-							VolumeMounts:    spec.VolumeMounts,
-						},
-					},
-					Volumes: spec.Volumes,
+					RestartPolicy: contract.restartPolicy,
+					Containers: []corev1.Container{{
+						Name: contract.containerName, Image: spec.Image, ImagePullPolicy: corev1.PullIfNotPresent,
+						Command: append([]string(nil), contract.command...), Args: []string{contract.script},
+						Env: environment, VolumeMounts: mounts,
+					}},
+					Volumes: volumes,
 				},
 			},
 		},
 	}, nil
 }
 
-type EnvironmentSpec struct {
-	TargetNamespace string
-	TargetPVC       string
-	Repository      string
-}
-
-func CommonEnvironment(spec EnvironmentSpec) []corev1.EnvVar {
-	return []corev1.EnvVar{
-		{Name: "TARGET_NS", Value: spec.TargetNamespace},
+func commonEnvironment(spec RunnerJob, contract environmentContract) []corev1.EnvVar {
+	environment := []corev1.EnvVar{
+		{Name: "TARGET_NS", Value: spec.Namespace},
 		{Name: "TARGET_PVC", Value: spec.TargetPVC},
-		{Name: "RESTIC_REPOSITORY", Value: spec.Repository},
+		{Name: "RESTIC_REPOSITORY", Value: contract.repositoryMountPath + "/" + spec.Namespace + "-" + spec.TargetPVC},
 		{
 			Name: "RESTIC_PASSWORD",
 			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: kube.RunnerCredentialSecretName},
-				Key:                  kube.RunnerCredentialSecretKey,
+				LocalObjectReference: corev1.LocalObjectReference{Name: contract.credentialName},
+				Key:                  contract.credentialKey,
 			}},
 		},
+	}
+	return append(environment, protocolEnvironment()...)
+}
+
+func protocolEnvironment() []corev1.EnvVar {
+	return []corev1.EnvVar{
 		{Name: "RESTIC_EXIT_SUCCESS", Value: strconv.Itoa(int(ExitCodeSuccess))},
 		{Name: "RESTIC_EXIT_REPOSITORY_EXISTS_EMPTY", Value: strconv.Itoa(int(ExitCodeRepositoryExistsEmpty))},
 		{Name: "RESTIC_EXIT_REPOSITORY_EXISTS_NOT_EMPTY", Value: strconv.Itoa(int(ExitCodeRepositoryExistsNotEmpty))},
@@ -103,22 +258,11 @@ func CommonEnvironment(spec EnvironmentSpec) []corev1.EnvVar {
 	}
 }
 
-func NFSVolumeMount() corev1.VolumeMount {
-	return corev1.VolumeMount{Name: NFSVolumeName, MountPath: NFSMountPath}
-}
-
-func NFSVolume(claimName string) corev1.Volume {
-	return PVCVolume(NFSVolumeName, claimName, false)
-}
-
-func PVCVolume(name, claimName string, readOnly bool) corev1.Volume {
+func pvcVolume(name, claimName string, readOnly bool) corev1.Volume {
 	return corev1.Volume{
 		Name: name,
-		VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-				ClaimName: claimName,
-				ReadOnly:  readOnly,
-			},
-		},
+		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+			ClaimName: claimName, ReadOnly: readOnly,
+		}},
 	}
 }

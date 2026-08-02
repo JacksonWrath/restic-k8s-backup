@@ -7,29 +7,59 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
 
-func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
+func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 	t.Parallel()
 
-	tests := []pipeline.Stage{
-		pipeline.StageBackup,
-		pipeline.StageVerification,
-		pipeline.StageRestore,
-		pipeline.StageBootstrapProbe,
+	common := RunnerJob{
+		Name: "runner", Namespace: "apps", Image: "restic:test", TargetPVC: "data",
+	}
+	tests := []struct {
+		stage     pipeline.Stage
+		container string
+		mounts    map[string]struct {
+			path, claim string
+			readOnly    bool
+		}
+		build func(RunnerJob) (*batchv1.Job, error)
+	}{
+		{stage: pipeline.StageBackup, container: "restic", mounts: map[string]struct {
+			path, claim string
+			readOnly    bool
+		}{"clone-data": {path: "/data", claim: "clone", readOnly: true}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
+			return BuildBackupJob(BackupJob{RunnerJob: job, ClonePVCName: "clone", ResticHost: "cluster", KeepDaily: 7, KeepWeekly: 4})
+		}},
+		{stage: pipeline.StageVerification, container: "verify-restore", mounts: map[string]struct {
+			path, claim string
+			readOnly    bool
+		}{"clone-data": {path: "/snapshot", claim: "clone", readOnly: true}, "restore-data": {path: "/restore-target", claim: "verify"}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
+			return BuildVerificationJob(VerificationJob{RunnerJob: job, ClonePVCName: "clone", VerificationPVCName: "verify", ResticSnapshotID: "abc123"})
+		}},
+		{stage: pipeline.StageRestore, container: "restic", mounts: map[string]struct {
+			path, claim string
+			readOnly    bool
+		}{"target-data": {path: "/target", claim: "data"}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
+			return BuildRestoreJob(RestoreJob{RunnerJob: job, ResticSnapshotID: "abc123"})
+		}},
+		{stage: pipeline.StageBootstrapProbe, container: "restic-probe", mounts: map[string]struct {
+			path, claim string
+			readOnly    bool
+		}{"target-data": {path: "/data", claim: "data", readOnly: true}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
+			return BuildBootstrapProbeJob(BootstrapProbeJob{RunnerJob: job})
+		}},
 	}
 	for _, test := range tests {
 		test := test
-		t.Run(string(test), func(t *testing.T) {
+		t.Run(string(test.stage), func(t *testing.T) {
 			t.Parallel()
-			job, err := BuildRunnerJob(RunnerSpec{
-				Name: "runner", Namespace: "apps", Image: "restic:test", ContainerName: "restic",
-				Stage: test, Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test)}},
-				Script: Script(test),
-			})
+			runner := common
+			runner.Metadata = kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test.stage)}}
+			job, err := test.build(runner)
 			if err != nil {
-				t.Fatalf("BuildRunnerJob returned error: %v", err)
+				t.Fatalf("typed runner builder returned error: %v", err)
 			}
 			if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 {
 				t.Fatalf("backoff limit = %#v, want 0", job.Spec.BackoffLimit)
@@ -44,18 +74,34 @@ func TestBuildRunnerJobAppliesCommonPolicy(t *testing.T) {
 			if got := pod.Containers[0].Command; len(got) != 2 || got[0] != "/bin/sh" || got[1] != "-c" {
 				t.Fatalf("command = %#v, want /bin/sh -c", got)
 			}
+			container := pod.Containers[0]
+			if container.Name != test.container || len(container.Args) != 1 || container.Args[0] != Script(test.stage) {
+				t.Fatalf("container contract = name %q args %#v, want %q and embedded %q script", container.Name, container.Args, test.container, test.stage)
+			}
+			if len(container.VolumeMounts) != len(test.mounts) || len(pod.Volumes) != len(test.mounts) {
+				t.Fatalf("mount/volume counts = %d/%d, want %d", len(container.VolumeMounts), len(pod.Volumes), len(test.mounts))
+			}
+			for index, mount := range container.VolumeMounts {
+				want, found := test.mounts[mount.Name]
+				if !found {
+					t.Fatalf("unexpected mount %q", mount.Name)
+				}
+				volume := pod.Volumes[index].PersistentVolumeClaim
+				if mount.MountPath != want.path || mount.ReadOnly != want.readOnly || volume == nil || volume.ClaimName != want.claim || volume.ReadOnly != want.readOnly {
+					t.Errorf("mount/volume %q = path %q mountRO=%t volume=%#v, want path %q claim %q readOnly=%t", mount.Name, mount.MountPath, mount.ReadOnly, volume, want.path, want.claim, want.readOnly)
+				}
+			}
 		})
 	}
 }
 
-func TestBuildRunnerJobRejectsUnsupportedStage(t *testing.T) {
+func TestPrivateRendererRejectsUnsupportedStage(t *testing.T) {
 	t.Parallel()
 
-	_, err := BuildRunnerJob(RunnerSpec{
-		Name: "runner", Namespace: "apps", Image: "restic:test", ContainerName: "restic",
-		Stage: pipeline.StageClone, Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(pipeline.StageClone)}},
-		Script: "true",
-	})
+	_, err := renderRunnerJob(RunnerJob{
+		Name: "runner", Namespace: "apps", Image: "restic:test", TargetPVC: "data",
+		Metadata: kube.Metadata{Labels: map[string]string{kube.LabelStage: string(pipeline.StageClone)}},
+	}, pipeline.StageClone, nil, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "unsupported runner stage") {
 		t.Fatalf("BuildRunnerJob error = %v, want unsupported runner stage", err)
 	}
@@ -138,7 +184,8 @@ func TestRestoreScriptRestoresDataSubtreeWithoutMutatingSnapshot(t *testing.T) {
 func TestCommonEnvironmentUsesNamedProtocolExitCodes(t *testing.T) {
 	t.Parallel()
 
-	environment := CommonEnvironment(EnvironmentSpec{})
+	contract, _ := contractForStage(pipeline.StageBackup)
+	environment := commonEnvironment(RunnerJob{}, contract.environment)
 	foundPassword := false
 	for _, env := range environment {
 		if env.Name != "RESTIC_PASSWORD" {
