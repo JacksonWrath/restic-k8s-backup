@@ -11,6 +11,11 @@ not part of the ordered implementation work in
 implement a proposal from this document until its decision points, migration
 strategy, documentation changes, and verification requirements are approved.
 
+The separately approved repository-durable recovery direction is tracked in
+[REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md). It
+is not one of the open proposals below and does not describe current behavior
+until its contract and implementation phases are completed.
+
 | Proposal | Status |
 | --- | --- |
 | Use one authoritative versioned durable finalization record | Open |
