@@ -8,9 +8,11 @@ make complete-cluster recovery select an exact accepted Restic snapshot using
 state that survives with the NFS repositories, rather than relying on source
 PVC annotations or an unqualified Restic `latest` lookup.
 
-The direction was approved on 2026-08-02. Implementation has not started.
-Until the phases below update the behavioral contract and code, the current
-behavior in [DESIGN.md](DESIGN.md) remains authoritative.
+The direction was approved on 2026-08-02. Phases 0 and 1 are complete: the
+behavioral contract and schema-only recovery foundation have landed without
+switching runner reads or writes. [DESIGN.md](DESIGN.md) is the approved
+contract, while [IMPLEMENTATION.md](IMPLEMENTATION.md) identifies the current
+schema-only rollout boundary.
 
 This plan is separate from the completed behavior-preserving work in
 [CLEANUP_IMPLEMENTATION_PLAN.md](CLEANUP_IMPLEMENTATION_PLAN.md) and the
@@ -21,8 +23,8 @@ unapproved questions in
 
 | Phase | Description | Status |
 | --- | --- | --- |
-| 0 | Finalize the behavioral contract and decision gates | Not started |
-| 1 | Introduce collision-free repository identity and record schemas | Not started |
+| 0 | Finalize the behavioral contract and decision gates | Complete |
+| 1 | Introduce collision-free repository identity and record schemas | Complete |
 | 2 | Add structured repository-state runner support | Not started |
 | 3 | Separate candidate backup, verification, and repository commit | Not started |
 | 4 | Move retention after acceptance and protect the committed snapshot | Not started |
@@ -923,16 +925,16 @@ newer repository-state version or write to a migrated location incorrectly.
 
 ### Contract and schemas
 
-- [ ] Phase 0 decisions recorded in `DESIGN.md`.
-- [ ] Repository scope naming and validation finalized.
-- [ ] Version 1 identity, commit, HEAD, lock, and maintenance schemas finalized.
-- [ ] Typed tag vocabulary finalized.
-- [ ] Runner packaging and capacity accounting finalized.
+- [x] Phase 0 decisions recorded in `DESIGN.md`.
+- [x] Repository scope naming and validation finalized.
+- [x] Version 1 identity, commit, HEAD, lock, and maintenance schemas finalized.
+- [x] Typed tag vocabulary finalized.
+- [x] Runner packaging and capacity accounting finalized.
 
 ### Core implementation
 
-- [ ] Central v2/legacy repository locator implemented.
-- [ ] Strict record types and canonical serialization implemented.
+- [x] Central v2/legacy repository locator implemented.
+- [x] Strict record types and canonical serialization implemented.
 - [ ] Structured repository-state command and Job contracts implemented.
 - [ ] Candidate backup no longer runs retention.
 - [ ] Verification gates repository commit.
@@ -964,3 +966,5 @@ newer repository-state version or write to a migrated location incorrectly.
 | Date | Phase | Update | Evidence |
 | --- | --- | --- | --- |
 | 2026-08-02 | Planning | Repository-durable recovery direction approved; detailed plan created | This document |
+| 2026-08-02 | 0 | Finalized dual durability domains, exact public v1 schemas, typed identity/tags, publication/storage assumptions, runner/capacity policy, retention projection/retry, recovery selection, legacy CLI, threat boundary, and downgrade gate | `docs/DESIGN.md` |
+| 2026-08-02 | 1 | Added schema-only repository identity, locators, records, canonical hashing/parsing, typed tags, scope configuration/Jsonnet support, collision and symlink protection; runtime repository behavior remains unchanged | `internal/repository`, `internal/config`, `jsonnet/backup.libsonnet`; `go test ./...`; `go vet ./...`; `go test -race ./...`; `make e2e` |

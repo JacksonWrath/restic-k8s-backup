@@ -95,6 +95,10 @@ local defaults = {
   // The cluster/host identifier tagged on restic snapshots to distinguish backup origins.
   clusterName: 'kubernetes',
 
+  // Stable repository backup-domain identity. Empty defaults to clusterName in
+  // the Go configuration loader when clusterName is a valid DNS-1123 label.
+  repositoryScope: '',
+
   // Skip regular backups and only process restore triggers or auto-restores.
   restoreOnly: false,
 };
@@ -113,6 +117,9 @@ local defaults = {
     local orchestratorImage = requiredString('image', c.image),
     local resticImage = requiredString('resticImage', c.resticImage),
     local clusterName = requiredString('clusterName', c.clusterName),
+    local repositoryScope =
+      if trimString(c.repositoryScope) == '' then clusterName
+      else requiredString('repositoryScope', c.repositoryScope),
 
     local name = 'backup-orchestrator',
 
@@ -217,6 +224,7 @@ local defaults = {
                       '--restic-secret-key=' + resticSecretKey,
                       '--restic-image=' + resticImage,
                       '--cluster-name=' + clusterName,
+                      '--repository-scope=' + repositoryScope,
                       '--max-concurrent-jobs=' + std.toString(c.maxConcurrentJobs),
                     ] + optionalFlag('nfs-subpath', c.nfsSubpath) + optionalFlag('namespace', c.targetNamespace) + (
                       if c.restoreOnly then ['--restore-only'] else []

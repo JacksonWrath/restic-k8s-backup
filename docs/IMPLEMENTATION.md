@@ -12,6 +12,11 @@ that are not yet approved are kept separately in
 [DESIGN_CHANGE_PROPOSALS.md](DESIGN_CHANGE_PROPOSALS.md) and must not be treated
 as current behavior.
 
+The approved repository-durable recovery rollout is tracked in
+[REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
+Its phase table distinguishes the schema-only foundation described here from
+later runner and lifecycle changes.
+
 ---
 
 ## 1. Directory Structure
@@ -32,6 +37,11 @@ The project layout separates the Go implementation from the deployment configura
 * **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, one concrete state representation with a copied artifact view, validated resource-graph reconstruction, durable finalization records, cleanup-only state, and in-process advancement after successful API mutations.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
 * **[internal/restic](../internal/restic)**: Owns embedded runner scripts, one canonical immutable contract per runner stage, typed backup/verification/restore/bootstrap-probe Job builders and their shared renderer, discovery validation against those same contracts, and the stage-aware structured result protocol.
+* **[internal/repository](../internal/repository)**: Owns the schema-only
+  repository-recovery foundation: validated scope/source identity, centralized
+  v2 and registered-legacy locators, canonical version-1 records and commit
+  hashes, typed snapshot tags, legacy collision detection, and path/symlink
+  rejection. The current runner does not read or write these records yet.
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
 * **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 
@@ -59,6 +69,10 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--restic-secret-name` and `--restic-secret-key`: Secret name and key containing the repository password.
 - `--restic-image`: Version-pinned Docker image used for the restic runner jobs (default `restic/restic:0.18.1`).
 - `--cluster-name`: Host/cluster identifier tagged on snapshots.
+- `--repository-scope`: Stable lowercase DNS-1123 backup-domain identifier for
+  repository recovery. It defaults to `cluster-name` only when that value is a
+  valid scope. The current schema-only rollout validates and carries the value
+  but does not switch runner repository paths or recovery selection yet.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
 - `--max-concurrent-jobs`: Maximum active Restic backup, verification, restore, and bootstrap-probe Jobs. Jobs discovered before PVC filtering during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
@@ -68,6 +82,33 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
 Configuration is validated before Kubernetes clients are created. Global and per-PVC retention values must be non-negative, and the resolved daily/weekly policy cannot be all zero because the pinned Restic command requires at least one retention policy. `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode. Invalid PVC annotations are rejected before a new snapshot or other pipeline resource is created.
+
+Repository scope validation is unconditional because it is part of the public
+repository identity contract. Scope and namespace use lowercase DNS-1123
+labels (maximum 63 bytes), PVC uses a lowercase DNS-1123 subdomain (maximum
+253 bytes), and exact repository/snapshot identities use full 64-character
+lowercase Restic IDs. The Jsonnet `repositoryScope` field renders the matching
+CLI flag and follows the same cluster-name default.
+
+### Schema-only durable recovery rollout
+
+The first durable-recovery implementation slice deliberately does not change
+runner behavior. `internal/repository` can construct and strictly validate the
+approved `repository.json`, initialization intent, commit, `HEAD.json`, writer
+lock, and retention-maintenance records, but no Kubernetes Job writes them in
+this release slice. Canonical readers reject unknown versions and fields,
+duplicate or noncanonical JSON, unsupported enums, partial IDs, contradictory
+acceptance/verification modes, and mismatched HEAD/commit hashes.
+
+The centralized locator calculates new v2 paths as
+`restic-k8s-backup/v2/<scope>/<namespace>/<pvc>` and registered legacy paths as
+the calculated flat `<namespace>-<pvc>` repository plus v2 metadata. It never
+accepts a path from a record. Existing path components can be checked for
+symlinks before filesystem access, and scope-wide legacy inventory reports all
+logical identities sharing a flat physical path. Switching runners to these
+paths and records belongs to the structured repository-state phase; until that
+phase lands, the current flat repositories and current bootstrap behavior
+remain the implementation.
 
 ### Pipeline Vocabulary
 

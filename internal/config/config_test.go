@@ -25,6 +25,7 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 		"--nfs-path= /exports/restic ",
 		"--default-keep-daily=10",
 		"--max-concurrent-jobs=2",
+		"--repository-scope= homelab-primary ",
 		"--restore-only",
 	}, mapLookup(env))
 	if err != nil {
@@ -39,6 +40,9 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 	}
 	if cfg.DefaultKeepDaily != 10 || cfg.MaxConcurrentJobs != 2 || !cfg.RestoreOnly {
 		t.Fatalf("unexpected parsed flags: %+v", cfg)
+	}
+	if cfg.RepositoryScope != "homelab-primary" {
+		t.Fatalf("RepositoryScope = %q, want homelab-primary", cfg.RepositoryScope)
 	}
 	if cfg.CurrentJobName != "orchestrator-123" || cfg.Kubeconfig != "/tmp/kubeconfig" {
 		t.Fatalf("unexpected process environment: job=%q kubeconfig=%q", cfg.CurrentJobName, cfg.Kubeconfig)
@@ -108,6 +112,8 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 		{name: "invalid Pending timeout test duration", args: []string{"--dry-run"}, env: map[string]string{runnerPendingTimeoutTestEnv: "never"}, wantErr: runnerPendingTimeoutTestEnv},
 		{name: "non-positive Pending timeout test duration", args: []string{"--dry-run"}, env: map[string]string{runnerPendingTimeoutTestEnv: "0s"}, wantErr: runnerPendingTimeoutTestEnv},
 		{name: "positional argument", args: []string{"--dry-run", "extra"}, wantErr: "unexpected positional"},
+		{name: "invalid repository scope", args: []string{"--dry-run", "--repository-scope=Not/Path/Safe"}, wantErr: "repository-scope"},
+		{name: "invalid derived repository scope", args: []string{"--dry-run", "--cluster-name=Cluster Name"}, wantErr: "repository-scope"},
 	}
 
 	for _, test := range tests {
@@ -119,6 +125,18 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 				t.Fatalf("Load error = %v, want error containing %q", err, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadDefaultsRepositoryScopeToValidClusterName(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load([]string{"--dry-run", "--cluster-name=homelab-primary"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RepositoryScope != "homelab-primary" {
+		t.Fatalf("RepositoryScope = %q, want cluster-name default", cfg.RepositoryScope)
 	}
 }
 

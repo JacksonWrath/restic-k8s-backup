@@ -14,7 +14,8 @@ go vet ./...
 go test -race ./...
 ```
 
-The focused Go tests cover configuration and per-PVC retention validation,
+The focused Go tests cover configuration, repository recovery schemas and
+locators, per-PVC retention validation,
 typed state reconstruction, immutable runner contracts, UID-bound Job/Pod
 observation and deletion, scheduler capacity preservation, transactional
 finalization, and bounded explicit cleanup.
@@ -25,6 +26,10 @@ Test files follow their owning production concerns:
   finalization, and cleanup-only behavior.
 - `internal/restic/job_test.go` and `protocol_test.go` cover canonical runner
   rendering and structured outcomes.
+- `internal/repository/records_test.go`, `locator_test.go`, and `tags_test.go`
+  cover canonical version-1 record round trips and rejection, stable commit
+  hashes, HEAD cross-checking, collision-free v2 paths, legacy collision
+  detection, symlink rejection, and typed tag validation.
 - `internal/kube/jobs_test.go`, `discovery_test.go`, `volumes_test.go`,
   `credentials_test.go`, and `infrastructure_test.go` cover facade operations
   at their Kubernetes ownership boundary.
@@ -37,6 +42,7 @@ Use package-scoped commands while iterating, for example:
 
 ```bash
 go test ./internal/pipeline ./internal/restic
+go test ./internal/repository ./internal/config
 go test ./internal/kube
 go test ./internal/orchestrator
 ```

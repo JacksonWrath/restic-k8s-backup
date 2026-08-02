@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 )
 
 var resticSnapshotIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{1,64}$`)
@@ -45,6 +47,7 @@ type Config struct {
 	ResticSecretKey         string
 	ResticImage             string
 	ClusterName             string
+	RepositoryScope         string
 	DefaultKeepDaily        int
 	DefaultKeepWeekly       int
 	MaxConcurrentJobs       int
@@ -86,6 +89,9 @@ func Load(args []string, lookupEnv func(string) (string, bool)) (Config, error) 
 	}
 	if cfg.ResticSecretNamespace == "" {
 		cfg.ResticSecretNamespace = "default"
+	}
+	if cfg.RepositoryScope == "" {
+		cfg.RepositoryScope = cfg.ClusterName
 	}
 
 	if value := envValue(lookupEnv, restoreVerificationIntervalEnv); value != "" {
@@ -136,6 +142,9 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.CleanupTimeout <= 0 {
 		problems = append(problems, "--cleanup-timeout must be positive")
+	}
+	if _, err := repository.ParseScope(cfg.RepositoryScope); err != nil {
+		problems = append(problems, "--repository-scope: "+err.Error())
 	}
 	switch strings.ToLower(cfg.LogLevel) {
 	case "debug", "info", "warn", "error":
@@ -214,6 +223,7 @@ func newFlagSet(cfg *Config, output io.Writer) *flag.FlagSet {
 	flags.StringVar(&cfg.ResticSecretKey, "restic-secret-key", "password", "Key inside the precreated restic Secret that stores the password.")
 	flags.StringVar(&cfg.ResticImage, "restic-image", DefaultResticImage, "Pinned container image used for the restic runner Job.")
 	flags.StringVar(&cfg.ClusterName, "cluster-name", "kubernetes", "Value passed to restic --host for snapshots.")
+	flags.StringVar(&cfg.RepositoryScope, "repository-scope", "", "Stable repository backup-domain identity. Defaults to cluster-name when valid.")
 	flags.IntVar(&cfg.DefaultKeepDaily, "default-keep-daily", 7, "Default keep-daily retention value.")
 	flags.IntVar(&cfg.DefaultKeepWeekly, "default-keep-weekly", 4, "Default keep-weekly retention value.")
 	flags.IntVar(&cfg.MaxConcurrentJobs, "max-concurrent-jobs", 3, "Maximum number of active Restic backup, verification, and restore Jobs.")
@@ -237,6 +247,7 @@ func trimStrings(cfg *Config) {
 	cfg.ResticSecretKey = strings.TrimSpace(cfg.ResticSecretKey)
 	cfg.ResticImage = strings.TrimSpace(cfg.ResticImage)
 	cfg.ClusterName = strings.TrimSpace(cfg.ClusterName)
+	cfg.RepositoryScope = strings.TrimSpace(cfg.RepositoryScope)
 	cfg.LogLevel = strings.TrimSpace(cfg.LogLevel)
 }
 
