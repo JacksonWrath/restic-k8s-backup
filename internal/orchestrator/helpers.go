@@ -122,7 +122,7 @@ func (o *Orchestrator) newPipelineState(pvcName string, operation pipeline.Opera
 	}
 	identity, err := source.New(pvcName, operation)
 	if err != nil {
-		return nil, err
+		return pipeline.State{}, err
 	}
 	return pipeline.Ready(identity)
 }

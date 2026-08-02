@@ -69,8 +69,8 @@ func TestPreparePipelineWorkCountsRestoreOnlyFilteredActiveBackupOnce(t *testing
 	if len(problems) != 0 || reserved != 0 || len(work) != 1 {
 		t.Fatalf("work=%d reserved=%d problems=%v, want one attached runner counted once", len(work), reserved, problems)
 	}
-	if !work[0].state.ActiveRunner() || work[0].state.BackupJobName() != fixture.backupJob.Name {
-		t.Fatalf("attached state phase=%q job=%q", work[0].state.Phase(), work[0].state.BackupJobName())
+	if !work[0].state.ActiveRunner() || work[0].state.Artifacts().BackupJob != fixture.backupJob.Name {
+		t.Fatalf("attached state phase=%q job=%q", work[0].state.Phase(), work[0].state.Artifacts().BackupJob)
 	}
 }
 
@@ -155,24 +155,24 @@ func TestRunnerPrerequisiteNamespacesIncludesOnlyWorkThatMayCreateRunner(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupCompleted, _ := backupReady.WithSnapshot("snapshot")
-	backupCompleted, _ = backupCompleted.WithClone("clone")
-	backupCompleted, _ = backupCompleted.WithBackupJob("backup-job")
+	backupCompleted := backupReady.SnapshotCreated("snapshot")
+	backupCompleted = backupCompleted.CloneCreated("clone")
+	backupCompleted = backupCompleted.BackupJobCreated("backup-job")
 	backupActive := backupCompleted
-	backupCompleted, _ = backupCompleted.CompleteRunner(true)
+	backupCompleted = backupCompleted.RunnerCompleted(true)
 
-	verificationCompleted, _ := backupCompleted.WithVerificationPVC("verify-pvc", "snapshot-id")
-	verificationCompleted, _ = verificationCompleted.WithVerificationJob("verify-job")
+	verificationCompleted := backupCompleted.VerificationPVCCreated("verify-pvc", "snapshot-id")
+	verificationCompleted = verificationCompleted.VerificationJobCreated("verify-job")
 	verificationActive := verificationCompleted
-	verificationCompleted, _ = verificationCompleted.CompleteRunner(true)
+	verificationCompleted = verificationCompleted.RunnerCompleted(true)
 
 	restoreReady, _ := pipeline.Ready(pipeline.Identity{SourcePVC: "restore", PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore})
-	restoreCompleted, _ := restoreReady.WithRestoreJob("abc123", "restore-job")
-	restoreCompleted, _ = restoreCompleted.CompleteRunner(true)
+	restoreCompleted := restoreReady.RestoreJobCreated("abc123", "restore-job")
+	restoreCompleted = restoreCompleted.RunnerCompleted(true)
 
 	probeReady, _ := pipeline.Ready(pipeline.Identity{SourcePVC: "probe", PipelineID: "probe-pipeline", Operation: pipeline.OperationBootstrapProbe})
-	probeCompleted, _ := probeReady.WithBootstrapProbeJob("probe-job")
-	probeCompleted, _ = probeCompleted.CompleteRunner(true)
+	probeCompleted := probeReady.BootstrapProbeJobCreated("probe-job")
+	probeCompleted = probeCompleted.RunnerCompleted(true)
 
 	cleanupOnly := pipeline.ReconstructWithFinalization("cleanup", false, []pipeline.ObservedResource{{
 		Kind: pipeline.ResourceSnapshot, Name: "snapshot", SourcePVC: "cleanup", PipelineID: "cleanup-pipeline",

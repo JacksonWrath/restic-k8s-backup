@@ -29,7 +29,7 @@ The project layout separates the Go implementation from the deployment configura
   - Normal pipeline cleanup ([cleanup.go](../internal/orchestrator/cleanup.go))
   - Shared runner-capacity scheduling ([scheduler.go](../internal/orchestrator/scheduler.go))
 * **[internal/config](../internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
-* **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, validated resource-group reconstruction, durable finalization records, cleanup-only state, and legal in-process transitions.
+* **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, one concrete state representation with a copied artifact view, validated resource-graph reconstruction, durable finalization records, cleanup-only state, and in-process advancement after successful API mutations.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
 * **[internal/restic](../internal/restic)**: Owns embedded runner scripts, stage-aware Job construction, immutable runner-contract validation, and the structured result protocol.
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
@@ -72,6 +72,12 @@ The metadata and state packages use exact typed values:
 - Runner observations: `terminal-succeeded`, `terminal-failed`, `still-active`, and `observation-failed`.
 
 Verification stages belong to a `backup` operation. A matching durable finalization record closes remaining resources into `cleanup-only`; that state can delete validated evidence but cannot create another runner.
+
+Pipeline reconstruction validates the complete observed resource graph before
+constructing the concrete state directly. Orchestration advances its local
+state only after the corresponding Kubernetes mutation succeeds; a restart
+always reconstructs the authoritative phase from durable resources and source
+PVC metadata.
 
 ### Upgrade boundary for legacy pipeline resources
 

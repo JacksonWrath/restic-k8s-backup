@@ -20,7 +20,7 @@ func (o *Orchestrator) detectPipelineState(ctx context.Context, pvc *corev1.Pers
 
 	descriptions, err := o.kubeClient.DiscoverPipelineResources(ctx, pvc.Namespace, selector)
 	if err != nil {
-		return nil, err
+		return pipeline.State{}, err
 	}
 	resources := make([]pipeline.ObservedResource, 0, len(descriptions))
 	for _, description := range descriptions {

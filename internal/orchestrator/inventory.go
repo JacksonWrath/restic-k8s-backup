@@ -143,15 +143,16 @@ func activeRunnerProblem(runner activeRunnerInventory, issues []string) error {
 }
 
 func activeRunnerJobName(state pipeline.State) string {
+	artifacts := state.Artifacts()
 	switch state.Phase() {
 	case pipeline.PhaseBackupJobActive:
-		return state.BackupJobName()
+		return artifacts.BackupJob
 	case pipeline.PhaseVerificationJobActive:
-		return state.VerificationJobName()
+		return artifacts.VerificationJob
 	case pipeline.PhaseRestoreJobActive:
-		return state.RestoreJobName()
+		return artifacts.RestoreJob
 	case pipeline.PhaseBootstrapProbeActive:
-		return state.BootstrapProbeJobName()
+		return artifacts.BootstrapProbeJob
 	default:
 		return ""
 	}

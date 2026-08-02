@@ -73,8 +73,8 @@ func TestReconstructRestoreJob(t *testing.T) {
 	if state.Phase() != PhaseRestoreJobCompleted || state.Outcome() != OutcomeFailed {
 		t.Fatalf("Reconstruct() = phase %q outcome %q, want completed failed; reasons: %v", state.Phase(), state.Outcome(), state.Reasons())
 	}
-	if state.RestoreJobName() != job.Name || state.RestoreSelector() != job.SnapshotName {
-		t.Fatalf("restore relationships not preserved: job=%q selector=%q", state.RestoreJobName(), state.RestoreSelector())
+	if state.Artifacts().RestoreJob != job.Name || state.Artifacts().RestoreSelector != job.SnapshotName {
+		t.Fatalf("restore relationships not preserved: job=%q selector=%q", state.Artifacts().RestoreJob, state.Artifacts().RestoreSelector)
 	}
 }
 
@@ -88,8 +88,8 @@ func TestReconstructBootstrapProbeJob(t *testing.T) {
 	if active.Phase() != PhaseBootstrapProbeActive || !active.ActiveRunner() {
 		t.Fatalf("active probe = phase %q active %t, want active probe runner; reasons: %v", active.Phase(), active.ActiveRunner(), active.Reasons())
 	}
-	if active.BootstrapProbeJobName() != job.Name {
-		t.Fatalf("probe Job name = %q, want %q", active.BootstrapProbeJobName(), job.Name)
+	if active.Artifacts().BootstrapProbeJob != job.Name {
+		t.Fatalf("probe Job name = %q, want %q", active.Artifacts().BootstrapProbeJob, job.Name)
 	}
 
 	completedState := Reconstruct("data", false, []ObservedResource{completed(job, true)})
@@ -232,9 +232,6 @@ func TestReconstructFinalizedBackupIsCleanupOnlyAcrossPartialCleanup(t *testing.
 		if state.Phase() != PhaseCleanupOnly || state.FinalizationStatus() != FinalizationSucceeded {
 			t.Fatalf("remaining stages %v reconstructed as phase %q status %q, want cleanup-only success; reasons: %v", stages(remaining), state.Phase(), state.FinalizationStatus(), state.Reasons())
 		}
-		if _, err := state.WithBackupJob("new-runner"); err == nil {
-			t.Fatalf("cleanup-only state for remaining stages %v allowed a runner transition", stages(remaining))
-		}
 	}
 
 	state := ReconstructWithFinalization("data", false, nil, finalization)
@@ -330,8 +327,8 @@ func TestReconstructTerminatingResourceRequiresMatchingFinalization(t *testing.T
 		PipelineID: "pipeline-1", Operation: OperationBackup,
 		Status: FinalizationSucceeded, ResticSnapshotID: "restic-snapshot-id",
 	})
-	if state.Phase() != PhaseCleanupOnly || state.SnapshotName() != snapshot.Name {
-		t.Fatalf("finalized terminating resource = phase %q snapshot %q, want cleanup-only; reasons: %v", state.Phase(), state.SnapshotName(), state.Reasons())
+	if state.Phase() != PhaseCleanupOnly || state.Artifacts().Snapshot != snapshot.Name {
+		t.Fatalf("finalized terminating resource = phase %q snapshot %q, want cleanup-only; reasons: %v", state.Phase(), state.Artifacts().Snapshot, state.Reasons())
 	}
 }
 
@@ -345,8 +342,8 @@ func TestReconstructFinalizedRestoreAndProbeAreCleanupOnly(t *testing.T) {
 		PipelineID: "pipeline-1", Operation: OperationBootstrapRestore,
 		Status: FinalizationSucceeded, ResticSnapshotID: "resolved-id",
 	})
-	if state.Phase() != PhaseCleanupOnly || state.RestoreJobName() != restore.Name {
-		t.Fatalf("finalized restore = phase %q job %q, want cleanup-only %q; reasons: %v", state.Phase(), state.RestoreJobName(), restore.Name, state.Reasons())
+	if state.Phase() != PhaseCleanupOnly || state.Artifacts().RestoreJob != restore.Name {
+		t.Fatalf("finalized restore = phase %q job %q, want cleanup-only %q; reasons: %v", state.Phase(), state.Artifacts().RestoreJob, restore.Name, state.Reasons())
 	}
 
 	probe := completed(observed(ResourceJob, StageBootstrapProbe, "probe"), true)
@@ -356,20 +353,23 @@ func TestReconstructFinalizedRestoreAndProbeAreCleanupOnly(t *testing.T) {
 		PipelineID: "pipeline-1", Operation: OperationBootstrapProbe,
 		Status: FinalizationRepositoryMissing,
 	})
-	if state.Phase() != PhaseCleanupOnly || state.BootstrapProbeJobName() != probe.Name || state.Outcome() != OutcomeNoOp {
-		t.Fatalf("finalized probe = phase %q job %q outcome %q, want cleanup-only no-op; reasons: %v", state.Phase(), state.BootstrapProbeJobName(), state.Outcome(), state.Reasons())
+	if state.Phase() != PhaseCleanupOnly || state.Artifacts().BootstrapProbeJob != probe.Name || state.Outcome() != OutcomeNoOp {
+		t.Fatalf("finalized probe = phase %q job %q outcome %q, want cleanup-only no-op; reasons: %v", state.Phase(), state.Artifacts().BootstrapProbeJob, state.Outcome(), state.Reasons())
 	}
 }
 
-func TestStateRejectsInvalidTransition(t *testing.T) {
+func TestStateArtifactsReturnsCopy(t *testing.T) {
 	t.Parallel()
 
 	state, err := Ready(Identity{SourcePVC: "data", PipelineID: "pipeline-1", Operation: OperationBackup})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := state.WithVerificationPVC("verification", "restic-snapshot-id"); err == nil {
-		t.Fatal("WithVerificationPVC() accepted a verification PVC before a succeeded backup")
+	state = state.SnapshotCreated("snapshot")
+	artifacts := state.Artifacts()
+	artifacts.Snapshot = "changed"
+	if state.Artifacts().Snapshot != "snapshot" {
+		t.Fatal("mutating returned artifacts changed pipeline state")
 	}
 }
 

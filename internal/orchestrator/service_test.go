@@ -200,10 +200,10 @@ func TestReconcileCompletedBackupPreservesEvidenceWhenFinalizationFails(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, _ = state.WithSnapshot("snapshot")
-	state, _ = state.WithClone("clone")
-	state, _ = state.WithBackupJob("backup")
-	state, _ = state.CompleteRunner(true)
+	state = state.SnapshotCreated("snapshot")
+	state = state.CloneCreated("clone")
+	state = state.BackupJobCreated("backup")
+	state = state.RunnerCompleted(true)
 
 	err = o.reconcilePVC(context.Background(), pvc, state)
 	if err == nil || !strings.Contains(err.Error(), "persist backup success before cleanup") {
@@ -315,7 +315,7 @@ func TestFailedRestoreAndCleanupFailureReturnsBothErrors(t *testing.T) {
 	})
 
 	err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{})
-	if err == nil || !strings.Contains(err.Error(), "restore job "+state.RestoreJobName()+" failed") || !strings.Contains(err.Error(), "clean up failed restore Job") || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
+	if err == nil || !strings.Contains(err.Error(), "restore job "+state.Artifacts().RestoreJob+" failed") || !strings.Contains(err.Error(), "clean up failed restore Job") || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
 		t.Fatalf("reconcileRestore error = %v, want restore and cleanup failures", err)
 	}
 	updated, getErr := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
@@ -363,14 +363,8 @@ func completedRestoreReconcileFixture(t *testing.T, succeeded bool) (*Orchestrat
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err = state.WithRestoreJob("abc123", job.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err = state.CompleteRunner(succeeded)
-	if err != nil {
-		t.Fatal(err)
-	}
+	state = state.RestoreJobCreated("abc123", job.Name)
+	state = state.RunnerCompleted(succeeded)
 	return o, typed, pvc, state
 }
 
@@ -627,6 +621,49 @@ func TestReconcileBackupRejectsInvalidRetentionBeforeResourceCreation(t *testing
 	}
 }
 
+func TestReconcileBackupCreationFailureLeavesRestartAtDurablePhase(t *testing.T) {
+	t.Parallel()
+
+	fixture := newBackupDiscoveryFixture(t)
+	if err := unstructured.SetNestedField(fixture.snapshot.Object, true, "status", "readyToUse"); err != nil {
+		t.Fatal(err)
+	}
+	typed := fake.NewSimpleClientset(fixture.source)
+	typed.PrependReactor("create", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("injected clone creation failure")
+	})
+	dynamic := newSnapshotDynamicClient(fixture.snapshot)
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(typed, dynamic),
+		config: config.Config{
+			DefaultSnapshotClass: "snapshots",
+			DefaultKeepDaily:     7,
+			DefaultKeepWeekly:    4,
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	state, err := o.detectPipelineState(context.Background(), fixture.source)
+	if err != nil {
+		t.Fatalf("detect initial snapshot state: %v", err)
+	}
+	if state.Phase() != pipeline.PhaseSnapshotReady {
+		t.Fatalf("initial phase = %q, want snapshot-ready; reasons: %v", state.Phase(), state.Reasons())
+	}
+
+	err = o.reconcileBackup(context.Background(), fixture.source, state)
+	if err == nil || !strings.Contains(err.Error(), "injected clone creation failure") {
+		t.Fatalf("reconcileBackup error = %v, want clone creation failure", err)
+	}
+
+	reconstructed, err := o.detectPipelineState(context.Background(), fixture.source)
+	if err != nil {
+		t.Fatalf("detectPipelineState after creation failure: %v", err)
+	}
+	if reconstructed.Phase() != pipeline.PhaseSnapshotReady || reconstructed.Artifacts().Snapshot != fixture.snapshot.GetName() || reconstructed.Artifacts().ClonePVC != "" {
+		t.Fatalf("restart after creation failure = phase %q artifacts %+v, want original snapshot-only state", reconstructed.Phase(), reconstructed.Artifacts())
+	}
+}
+
 func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 	t.Parallel()
 
@@ -768,14 +805,8 @@ func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			state, err = state.WithBootstrapProbeJob(job.Name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			state, err = state.CompleteRunner(test.jobSucceeded)
-			if err != nil {
-				t.Fatal(err)
-			}
+			state = state.BootstrapProbeJobCreated(job.Name)
+			state = state.RunnerCompleted(test.jobSucceeded)
 
 			ctx := context.Background()
 			if test.wantRestoreJob {

@@ -79,67 +79,42 @@ type ObservedResource struct {
 	ValidationIssues []string
 }
 
-type resourceGroup struct {
-	identity          Identity
-	snapshot          string
-	clonePVC          string
-	backupJob         string
-	verificationPVC   string
-	verificationJob   string
-	restoreJob        string
-	bootstrapProbeJob string
-	selector          string
-	resticSnapshotID  string
+// Artifacts is a copy of the exact resource and result identities carried by a
+// pipeline state. Empty fields mean that the corresponding artifact has not
+// been observed or created.
+type Artifacts struct {
+	Snapshot          string
+	ClonePVC          string
+	BackupJob         string
+	VerificationPVC   string
+	VerificationJob   string
+	RestoreJob        string
+	BootstrapProbeJob string
+	RestoreSelector   string
+	ResticSnapshotID  string
 }
 
-// State is a closed, immutable pipeline state. Its implementation is private,
-// so callers can inspect it and request legal transitions but cannot assemble
-// inconsistent field sets or add unvalidated state variants.
-type State interface {
-	pipelineState()
-	Phase() Phase
-	Outcome() Outcome
-	Identity() Identity
-	SnapshotName() string
-	ClonePVCName() string
-	BackupJobName() string
-	VerificationPVCName() string
-	VerificationJobName() string
-	RestoreJobName() string
-	BootstrapProbeJobName() string
-	RestoreSelector() string
-	ResticSnapshotID() string
-	FinalizationStatus() FinalizationStatus
-	PreserveEvidence() bool
-	Reasons() []string
-	ActiveRunner() bool
-	WithSnapshot(string) (State, error)
-	WithClone(string) (State, error)
-	WithBackupJob(string) (State, error)
-	WithVerificationPVC(string, string) (State, error)
-	WithVerificationJob(string) (State, error)
-	WithRestoreJob(string, string) (State, error)
-	WithBootstrapProbeJob(string) (State, error)
-	CompleteRunner(bool) (State, error)
-}
-
-type state struct {
+// State is one concrete, immutable-by-convention view of a validated pipeline.
+// Its fields remain private so Kubernetes observations can become authoritative
+// only through the reconstruction constructors in this package.
+type State struct {
 	phase        Phase
 	outcome      Outcome
-	group        resourceGroup
+	identity     Identity
+	artifacts    Artifacts
 	finalization FinalizationStatus
 	reasons      []string
 }
 
 func Ready(identity Identity) (State, error) {
 	if err := validateIdentity(identity); err != nil {
-		return nil, err
+		return State{}, err
 	}
-	return &state{phase: PhaseReady, outcome: OutcomeUnknown, group: resourceGroup{identity: identity}}, nil
+	return State{phase: PhaseReady, outcome: OutcomeUnknown, identity: identity}, nil
 }
 
 func Skipped(sourcePVC string) State {
-	return &state{phase: PhaseSkipped, outcome: OutcomeNoOp, group: resourceGroup{identity: Identity{SourcePVC: sourcePVC}}}
+	return State{phase: PhaseSkipped, outcome: OutcomeNoOp, identity: Identity{SourcePVC: sourcePVC}}
 }
 
 func NeedsAttention(sourcePVC string, reasons ...string) State {
@@ -150,170 +125,94 @@ func NeedsAttention(sourcePVC string, reasons ...string) State {
 		}
 	}
 	sort.Strings(cleaned)
-	return &state{
+	return State{
 		phase: PhaseNeedsAttention, outcome: OutcomeNeedsAttention,
-		group: resourceGroup{identity: Identity{SourcePVC: sourcePVC}}, reasons: cleaned,
+		identity: Identity{SourcePVC: sourcePVC}, reasons: cleaned,
 	}
 }
 
-func (*state) pipelineState() {}
+func (s State) Phase() Phase { return s.phase }
 
-func (s *state) Phase() Phase { return s.phase }
+func (s State) Outcome() Outcome { return s.outcome }
 
-func (s *state) Outcome() Outcome { return s.outcome }
+func (s State) Identity() Identity { return s.identity }
 
-func (s *state) Identity() Identity { return s.group.identity }
+func (s State) Artifacts() Artifacts { return s.artifacts }
 
-func (s *state) SnapshotName() string { return s.group.snapshot }
+func (s State) FinalizationStatus() FinalizationStatus { return s.finalization }
 
-func (s *state) ClonePVCName() string { return s.group.clonePVC }
-
-func (s *state) BackupJobName() string { return s.group.backupJob }
-
-func (s *state) VerificationPVCName() string { return s.group.verificationPVC }
-
-func (s *state) VerificationJobName() string { return s.group.verificationJob }
-
-func (s *state) RestoreJobName() string { return s.group.restoreJob }
-
-func (s *state) BootstrapProbeJobName() string { return s.group.bootstrapProbeJob }
-
-func (s *state) RestoreSelector() string { return s.group.selector }
-
-func (s *state) ResticSnapshotID() string { return s.group.resticSnapshotID }
-
-func (s *state) FinalizationStatus() FinalizationStatus { return s.finalization }
-
-func (s *state) PreserveEvidence() bool {
+func (s State) PreserveEvidence() bool {
 	return s.phase == PhaseCleanupOnly && s.finalization == FinalizationVerificationFailed
 }
 
-func (s *state) Reasons() []string { return append([]string(nil), s.reasons...) }
+func (s State) Reasons() []string { return append([]string(nil), s.reasons...) }
 
-func (s *state) ActiveRunner() bool {
+func (s State) ActiveRunner() bool {
 	return s.phase == PhaseBackupJobActive || s.phase == PhaseVerificationJobActive || s.phase == PhaseRestoreJobActive || s.phase == PhaseBootstrapProbeActive
 }
 
-func (s *state) WithSnapshot(name string) (State, error) {
-	if s.phase != PhaseReady || s.group.identity.Operation != OperationBackup {
-		return nil, fmt.Errorf("cannot create snapshot from phase %q for operation %q", s.phase, s.group.identity.Operation)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("snapshot name is required")
-	}
-	next := s.copy()
-	next.phase = PhaseSnapshotReady
-	next.group.snapshot = name
-	return next, nil
+func (s State) SnapshotCreated(name string) State {
+	s.phase = PhaseSnapshotReady
+	s.artifacts.Snapshot = name
+	return s
 }
 
-func (s *state) WithClone(name string) (State, error) {
-	if s.phase != PhaseSnapshotReady {
-		return nil, fmt.Errorf("cannot create clone from phase %q", s.phase)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("clone PVC name is required")
-	}
-	next := s.copy()
-	next.phase = PhaseCloneReady
-	next.group.clonePVC = name
-	return next, nil
+func (s State) CloneCreated(name string) State {
+	s.phase = PhaseCloneReady
+	s.artifacts.ClonePVC = name
+	return s
 }
 
-func (s *state) WithBackupJob(name string) (State, error) {
-	if s.phase != PhaseCloneReady {
-		return nil, fmt.Errorf("cannot create backup Job from phase %q", s.phase)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("backup Job name is required")
-	}
-	next := s.copy()
-	next.phase = PhaseBackupJobActive
-	next.group.backupJob = name
-	return next, nil
+func (s State) BackupJobCreated(name string) State {
+	s.phase = PhaseBackupJobActive
+	s.artifacts.BackupJob = name
+	return s
 }
 
-func (s *state) WithVerificationPVC(name, resticSnapshotID string) (State, error) {
-	if s.phase != PhaseBackupJobCompleted || s.outcome != OutcomeSucceeded {
-		return nil, fmt.Errorf("cannot create verification PVC from phase %q with outcome %q", s.phase, s.outcome)
-	}
-	if name == "" || resticSnapshotID == "" {
-		return nil, fmt.Errorf("verification PVC name and Restic snapshot ID are required")
-	}
-	next := s.copy()
-	next.phase = PhaseVerificationVolumeReady
-	next.outcome = OutcomeUnknown
-	next.group.verificationPVC = name
-	next.group.resticSnapshotID = resticSnapshotID
-	return next, nil
+func (s State) VerificationPVCCreated(name, resticSnapshotID string) State {
+	s.phase = PhaseVerificationVolumeReady
+	s.outcome = OutcomeUnknown
+	s.artifacts.VerificationPVC = name
+	s.artifacts.ResticSnapshotID = resticSnapshotID
+	return s
 }
 
-func (s *state) WithVerificationJob(name string) (State, error) {
-	if s.phase != PhaseVerificationVolumeReady {
-		return nil, fmt.Errorf("cannot create verification Job from phase %q", s.phase)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("verification Job name is required")
-	}
-	next := s.copy()
-	next.phase = PhaseVerificationJobActive
-	next.group.verificationJob = name
-	return next, nil
+func (s State) VerificationJobCreated(name string) State {
+	s.phase = PhaseVerificationJobActive
+	s.artifacts.VerificationJob = name
+	return s
 }
 
-func (s *state) WithRestoreJob(selector, name string) (State, error) {
-	if s.phase != PhaseReady || !IsRestoreOperation(s.group.identity.Operation) {
-		return nil, fmt.Errorf("cannot create restore Job from phase %q for operation %q", s.phase, s.group.identity.Operation)
-	}
-	if selector == "" || name == "" {
-		return nil, fmt.Errorf("restore selector and Job name are required")
-	}
-	next := s.copy()
-	next.phase = PhaseRestoreJobActive
-	next.group.selector = selector
-	next.group.restoreJob = name
-	return next, nil
+func (s State) RestoreJobCreated(selector, name string) State {
+	s.phase = PhaseRestoreJobActive
+	s.artifacts.RestoreSelector = selector
+	s.artifacts.RestoreJob = name
+	return s
 }
 
-func (s *state) WithBootstrapProbeJob(name string) (State, error) {
-	if s.phase != PhaseReady || s.group.identity.Operation != OperationBootstrapProbe {
-		return nil, fmt.Errorf("cannot create bootstrap probe Job from phase %q for operation %q", s.phase, s.group.identity.Operation)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("bootstrap probe Job name is required")
-	}
-	next := s.copy()
-	next.phase = PhaseBootstrapProbeActive
-	next.group.bootstrapProbeJob = name
-	return next, nil
+func (s State) BootstrapProbeJobCreated(name string) State {
+	s.phase = PhaseBootstrapProbeActive
+	s.artifacts.BootstrapProbeJob = name
+	return s
 }
 
-func (s *state) CompleteRunner(succeeded bool) (State, error) {
-	next := s.copy()
+func (s State) RunnerCompleted(succeeded bool) State {
 	if succeeded {
-		next.outcome = OutcomeSucceeded
+		s.outcome = OutcomeSucceeded
 	} else {
-		next.outcome = OutcomeFailed
+		s.outcome = OutcomeFailed
 	}
 	switch s.phase {
 	case PhaseBackupJobActive:
-		next.phase = PhaseBackupJobCompleted
+		s.phase = PhaseBackupJobCompleted
 	case PhaseVerificationJobActive:
-		next.phase = PhaseVerificationJobCompleted
+		s.phase = PhaseVerificationJobCompleted
 	case PhaseRestoreJobActive:
-		next.phase = PhaseRestoreJobCompleted
+		s.phase = PhaseRestoreJobCompleted
 	case PhaseBootstrapProbeActive:
-		next.phase = PhaseBootstrapProbeCompleted
-	default:
-		return nil, fmt.Errorf("cannot complete runner from phase %q", s.phase)
+		s.phase = PhaseBootstrapProbeCompleted
 	}
-	return next, nil
-}
-
-func (s *state) copy() *state {
-	copy := *s
-	copy.reasons = append([]string(nil), s.reasons...)
-	return &copy
+	return s
 }
 
 func validateIdentity(identity Identity) error {
@@ -343,7 +242,7 @@ func ReconstructWithFinalization(sourcePVC string, skip bool, resources []Observ
 		if skip {
 			return Skipped(sourcePVC)
 		}
-		return &state{phase: PhaseReady, outcome: OutcomeUnknown, group: resourceGroup{identity: Identity{SourcePVC: sourcePVC}}}
+		return State{phase: PhaseReady, outcome: OutcomeUnknown, identity: Identity{SourcePVC: sourcePVC}}
 	}
 
 	reasons := make([]string, 0)
@@ -425,13 +324,13 @@ func reconstructFinalizedGroup(sourcePVC, pipelineID string, resources []Observe
 		return NeedsAttention(sourcePVC, reasons...)
 	}
 
-	group := groupFromObserved(identity, byStage)
-	if group.resticSnapshotID == "" {
-		group.resticSnapshotID = finalization.ResticSnapshotID
+	artifacts := artifactsFromObserved(byStage)
+	if artifacts.ResticSnapshotID == "" {
+		artifacts.ResticSnapshotID = finalization.ResticSnapshotID
 	}
-	return &state{
+	return State{
 		phase: PhaseCleanupOnly, outcome: finalizationOutcome(finalization.Status),
-		group: group, finalization: finalization.Status,
+		identity: identity, artifacts: artifacts, finalization: finalization.Status,
 	}
 }
 
@@ -604,35 +503,35 @@ func validateSubsetRelationships(byStage map[Stage]ObservedResource) []string {
 	return reasons
 }
 
-func groupFromObserved(identity Identity, byStage map[Stage]ObservedResource) resourceGroup {
-	group := resourceGroup{identity: identity}
+func artifactsFromObserved(byStage map[Stage]ObservedResource) Artifacts {
+	artifacts := Artifacts{}
 	if resource, found := byStage[StageSnapshot]; found {
-		group.snapshot = resource.Name
+		artifacts.Snapshot = resource.Name
 	}
 	if resource, found := byStage[StageClone]; found {
-		group.clonePVC = resource.Name
+		artifacts.ClonePVC = resource.Name
 	}
 	if resource, found := byStage[StageBackup]; found {
-		group.backupJob = resource.Name
+		artifacts.BackupJob = resource.Name
 	}
 	if resource, found := byStage[StageVerificationVolume]; found {
-		group.verificationPVC = resource.Name
+		artifacts.VerificationPVC = resource.Name
 	}
 	if resource, found := byStage[StageVerification]; found {
-		group.verificationJob = resource.Name
+		artifacts.VerificationJob = resource.Name
 	}
 	if resource, found := byStage[StageRestore]; found {
-		group.restoreJob, group.selector = resource.Name, resource.SnapshotName
+		artifacts.RestoreJob, artifacts.RestoreSelector = resource.Name, resource.SnapshotName
 	}
 	if resource, found := byStage[StageBootstrapProbe]; found {
-		group.bootstrapProbeJob = resource.Name
+		artifacts.BootstrapProbeJob = resource.Name
 	}
 	for _, resource := range byStage {
-		if group.resticSnapshotID == "" && resource.ResticSnapshotID != "" {
-			group.resticSnapshotID = resource.ResticSnapshotID
+		if artifacts.ResticSnapshotID == "" && resource.ResticSnapshotID != "" {
+			artifacts.ResticSnapshotID = resource.ResticSnapshotID
 		}
 	}
-	return group
+	return artifacts
 }
 
 func validFinalizationStatus(operation Operation, status FinalizationStatus) bool {
@@ -686,12 +585,15 @@ func reconstructBootstrapProbe(identity Identity, byStage map[Stage]ObservedReso
 	if len(reasons) > 0 {
 		return NeedsAttention(identity.SourcePVC, reasons...)
 	}
-	state, _ := Ready(identity)
-	state, _ = state.WithBootstrapProbeJob(job.Name)
+	phase, outcome := PhaseBootstrapProbeActive, OutcomeUnknown
 	if job.JobComplete {
-		state, _ = state.CompleteRunner(job.JobSucceeded)
+		phase = PhaseBootstrapProbeCompleted
+		outcome = runnerOutcome(job.JobSucceeded)
 	}
-	return state
+	return State{
+		phase: phase, outcome: outcome, identity: identity,
+		artifacts: Artifacts{BootstrapProbeJob: job.Name},
+	}
 }
 
 func reconstructRestore(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
@@ -708,12 +610,15 @@ func reconstructRestore(identity Identity, byStage map[Stage]ObservedResource, r
 	if len(reasons) > 0 {
 		return NeedsAttention(identity.SourcePVC, reasons...)
 	}
-	state, _ := Ready(identity)
-	state, _ = state.WithRestoreJob(job.SnapshotName, job.Name)
+	phase, outcome := PhaseRestoreJobActive, OutcomeUnknown
 	if job.JobComplete {
-		state, _ = state.CompleteRunner(job.JobSucceeded)
+		phase = PhaseRestoreJobCompleted
+		outcome = runnerOutcome(job.JobSucceeded)
 	}
-	return state
+	return State{
+		phase: phase, outcome: outcome, identity: identity,
+		artifacts: Artifacts{RestoreJob: job.Name, RestoreSelector: job.SnapshotName, ResticSnapshotID: job.ResticSnapshotID},
+	}
 }
 
 func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
@@ -781,31 +686,39 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 		return NeedsAttention(identity.SourcePVC, reasons...)
 	}
 
-	state, _ := Ready(identity)
-	state, _ = state.WithSnapshot(snapshot.Name)
+	phase, outcome := PhaseSnapshotReady, OutcomeUnknown
 	if !hasClone {
-		return state
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
 	}
-	state, _ = state.WithClone(clone.Name)
+	phase = PhaseCloneReady
 	if !hasBackupJob {
-		return state
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
 	}
-	state, _ = state.WithBackupJob(backupJob.Name)
+	phase = PhaseBackupJobActive
 	if backupJob.JobComplete {
-		state, _ = state.CompleteRunner(backupJob.JobSucceeded)
+		phase = PhaseBackupJobCompleted
+		outcome = runnerOutcome(backupJob.JobSucceeded)
 	}
 	if !hasVerificationPVC {
-		return state
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
 	}
-	state, _ = state.WithVerificationPVC(verificationPVC.Name, verificationPVC.ResticSnapshotID)
+	phase, outcome = PhaseVerificationVolumeReady, OutcomeUnknown
 	if !hasVerificationJob {
-		return state
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
 	}
-	state, _ = state.WithVerificationJob(verificationJob.Name)
+	phase = PhaseVerificationJobActive
 	if verificationJob.JobComplete {
-		state, _ = state.CompleteRunner(verificationJob.JobSucceeded)
+		phase = PhaseVerificationJobCompleted
+		outcome = runnerOutcome(verificationJob.JobSucceeded)
 	}
-	return state
+	return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
+}
+
+func runnerOutcome(succeeded bool) Outcome {
+	if succeeded {
+		return OutcomeSucceeded
+	}
+	return OutcomeFailed
 }
 
 func validateRelationships(reasons *[]string, resource ObservedResource, snapshot, clone, restore string) {

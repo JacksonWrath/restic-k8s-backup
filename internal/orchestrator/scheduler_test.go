@@ -273,18 +273,9 @@ func activeBackupState(t *testing.T, sourcePVC string) pipeline.State {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err = state.WithSnapshot("snapshot-" + sourcePVC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err = state.WithClone("clone-" + sourcePVC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	state, err = state.WithBackupJob("job-" + sourcePVC)
-	if err != nil {
-		t.Fatal(err)
-	}
+	state = state.SnapshotCreated("snapshot-" + sourcePVC)
+	state = state.CloneCreated("clone-" + sourcePVC)
+	state = state.BackupJobCreated("job-" + sourcePVC)
 	return state
 }
 
@@ -294,10 +285,7 @@ func activeBootstrapProbeState(t *testing.T, sourcePVC string) pipeline.State {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err = state.WithBootstrapProbeJob("probe-" + sourcePVC)
-	if err != nil {
-		t.Fatal(err)
-	}
+	state = state.BootstrapProbeJobCreated("probe-" + sourcePVC)
 	return state
 }
 

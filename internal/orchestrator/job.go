@@ -319,40 +319,33 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 		if err := o.runRestoreJob(ctx, pvc, state.Identity(), snapshotID, restoreJobName); err != nil {
 			return err
 		}
-		nextState, err := state.WithRestoreJob(snapshotID, restoreJobName)
-		if err != nil {
-			return err
-		}
-		state = nextState
+		state = state.RestoreJobCreated(snapshotID, restoreJobName)
 	}
 
 	if state.Phase() == pipeline.PhaseRestoreJobActive {
-		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.RestoreJobName())
+		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.Artifacts().RestoreJob)
 		if err != nil {
 			return err
 		}
-		state, err = state.CompleteRunner(jobSucceeded)
-		if err != nil {
-			return err
-		}
+		state = state.RunnerCompleted(jobSucceeded)
 	}
 
 	if state.Phase() == pipeline.PhaseRestoreJobCompleted {
-		result, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.RestoreJobName(), "restic", pipeline.StageRestore)
+		result, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().RestoreJob, "restic", pipeline.StageRestore)
 		if resultErr != nil {
 			return resultErr
 		}
 		if state.Outcome() != pipeline.OutcomeSucceeded {
-			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.RestoreJobName())
-			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.RestoreJobName(), "detail", failureDetail)
+			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.Artifacts().RestoreJob)
+			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.Artifacts().RestoreJob, "detail", failureDetail)
 
 			if err := o.persistRestoreAttempt(ctx, pvc, state, result, false); err != nil {
 				return fmt.Errorf("persist restore failure before cleanup: %w", err)
 			}
 
-			restoreErr := fmt.Errorf("restore job %s failed for PVC %s: %s", state.RestoreJobName(), pvc.Name, failureDetail)
-			if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.RestoreJobName()); err != nil {
-				return errors.Join(restoreErr, fmt.Errorf("clean up failed restore Job %s: %w", state.RestoreJobName(), err))
+			restoreErr := fmt.Errorf("restore job %s failed for PVC %s: %s", state.Artifacts().RestoreJob, pvc.Name, failureDetail)
+			if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.Artifacts().RestoreJob); err != nil {
+				return errors.Join(restoreErr, fmt.Errorf("clean up failed restore Job %s: %w", state.Artifacts().RestoreJob, err))
 			}
 			return restoreErr
 		}
@@ -361,9 +354,9 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 			return fmt.Errorf("failed to stamp restore success annotations: %w", err)
 		}
 
-		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.RestoreJobName())
-		if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.RestoreJobName()); err != nil {
-			return fmt.Errorf("clean up completed restore Job %s: %w", state.RestoreJobName(), err)
+		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.Artifacts().RestoreJob)
+		if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.Artifacts().RestoreJob); err != nil {
+			return fmt.Errorf("clean up completed restore Job %s: %w", state.Artifacts().RestoreJob, err)
 		}
 	}
 

@@ -20,14 +20,15 @@ func boundedCleanupContext(ctx context.Context) (context.Context, context.Cancel
 }
 
 func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace string, state pipeline.State, opts cleanupOptions) error {
+	artifacts := state.Artifacts()
 	o.logger.Info(
 		"cleaning up completed pipeline resources",
 		"namespace", namespace,
-		"backupJob", state.BackupJobName(),
-		"verificationJob", state.VerificationJobName(),
-		"clonePVC", state.ClonePVCName(),
-		"verificationRestorePVC", state.VerificationPVCName(),
-		"snapshot", state.SnapshotName(),
+		"backupJob", artifacts.BackupJob,
+		"verificationJob", artifacts.VerificationJob,
+		"clonePVC", artifacts.ClonePVC,
+		"verificationRestorePVC", artifacts.VerificationPVC,
+		"snapshot", artifacts.Snapshot,
 		"preserveVerificationArtifacts", opts.PreserveVerificationArtifacts,
 	)
 	if o.config.DryRun {
@@ -42,52 +43,52 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 	verificationPVCOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageVerificationVolume)
 	snapshotOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageSnapshot)
 
-	if state.VerificationJobName() != "" {
+	if artifacts.VerificationJob != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving failed verification Job for inspection", "namespace", namespace, "job", state.VerificationJobName())
+			o.logger.Warn("preserving failed verification Job for inspection", "namespace", namespace, "job", artifacts.VerificationJob)
 		} else {
-			if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, state.VerificationJobName(), verificationOwnership); err != nil {
-				return fmt.Errorf("delete verification Job %s: %w", state.VerificationJobName(), err)
+			if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, artifacts.VerificationJob, verificationOwnership); err != nil {
+				return fmt.Errorf("delete verification Job %s: %w", artifacts.VerificationJob, err)
 			}
 		}
 	}
 
-	if state.BackupJobName() != "" {
+	if artifacts.BackupJob != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving backup Job supporting failed verification", "namespace", namespace, "job", state.BackupJobName())
+			o.logger.Warn("preserving backup Job supporting failed verification", "namespace", namespace, "job", artifacts.BackupJob)
 		} else {
-			if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, state.BackupJobName(), backupOwnership); err != nil {
-				return fmt.Errorf("delete backup Job %s: %w", state.BackupJobName(), err)
+			if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, artifacts.BackupJob, backupOwnership); err != nil {
+				return fmt.Errorf("delete backup Job %s: %w", artifacts.BackupJob, err)
 			}
 		}
 	}
 
-	if state.VerificationPVCName() != "" {
+	if artifacts.VerificationPVC != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving failed verification restore PVC for inspection", "namespace", namespace, "pvc", state.VerificationPVCName())
+			o.logger.Warn("preserving failed verification restore PVC for inspection", "namespace", namespace, "pvc", artifacts.VerificationPVC)
 		} else {
-			if err := o.kubeClient.DeletePVC(cleanupCtx, namespace, state.VerificationPVCName(), verificationPVCOwnership, true); err != nil {
-				return fmt.Errorf("delete verification restore PVC %s: %w", state.VerificationPVCName(), err)
+			if err := o.kubeClient.DeletePVC(cleanupCtx, namespace, artifacts.VerificationPVC, verificationPVCOwnership, true); err != nil {
+				return fmt.Errorf("delete verification restore PVC %s: %w", artifacts.VerificationPVC, err)
 			}
 		}
 	}
 
-	if state.ClonePVCName() != "" {
+	if artifacts.ClonePVC != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving failed verification clone PVC for inspection", "namespace", namespace, "pvc", state.ClonePVCName())
+			o.logger.Warn("preserving failed verification clone PVC for inspection", "namespace", namespace, "pvc", artifacts.ClonePVC)
 		} else {
-			if err := o.kubeClient.DeletePVC(cleanupCtx, namespace, state.ClonePVCName(), cloneOwnership, true); err != nil {
-				return fmt.Errorf("delete clone PVC %s: %w", state.ClonePVCName(), err)
+			if err := o.kubeClient.DeletePVC(cleanupCtx, namespace, artifacts.ClonePVC, cloneOwnership, true); err != nil {
+				return fmt.Errorf("delete clone PVC %s: %w", artifacts.ClonePVC, err)
 			}
 		}
 	}
 
-	if state.SnapshotName() != "" {
+	if artifacts.Snapshot != "" {
 		if opts.PreserveVerificationArtifacts {
-			o.logger.Warn("preserving failed verification VolumeSnapshot for inspection", "namespace", namespace, "snapshot", state.SnapshotName())
+			o.logger.Warn("preserving failed verification VolumeSnapshot for inspection", "namespace", namespace, "snapshot", artifacts.Snapshot)
 		} else {
-			if err := o.kubeClient.DeleteSnapshot(cleanupCtx, namespace, state.SnapshotName(), snapshotOwnership, true); err != nil {
-				return fmt.Errorf("delete VolumeSnapshot %s: %w", state.SnapshotName(), err)
+			if err := o.kubeClient.DeleteSnapshot(cleanupCtx, namespace, artifacts.Snapshot, snapshotOwnership, true); err != nil {
+				return fmt.Errorf("delete VolumeSnapshot %s: %w", artifacts.Snapshot, err)
 			}
 		}
 	}
