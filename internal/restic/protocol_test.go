@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 )
 
 func TestResultFromExitCode(t *testing.T) {
@@ -103,5 +104,82 @@ func TestResultFromTerminationRejectsConflictingBootstrapProbeResult(t *testing.
 	message := `{"version":1,"stage":"bootstrap-probe","outcome":"succeeded","probeStatus":"safety-lock-rejected"}`
 	if _, err := ResultFromTermination(pipeline.StageBootstrapProbe, ExitCodeSuccess, message); err == nil || !strings.Contains(err.Error(), "conflicts") {
 		t.Fatalf("conflicting bootstrap probe result error = %v, want conflict", err)
+	}
+}
+
+func TestResultFromTerminationValidatesRepositoryStateResults(t *testing.T) {
+	t.Parallel()
+
+	repositoryID := strings.Repeat("a", 64)
+	snapshotID := strings.Repeat("b", 64)
+	commitID := "20260802t120000.000000000z-0123456789abcdef"
+	hash := strings.Repeat("c", 64)
+	tests := []struct {
+		name, message string
+		stage         pipeline.Stage
+		code          ExitCode
+		status        repositorystate.Status
+	}{
+		{
+			name: "missing", stage: pipeline.StageRepositoryInspect, code: ExitCodeSuccess, status: repositorystate.StatusRepositoryMissing,
+			message: `{"version":1,"stage":"repository-inspect","outcome":"no-op","repositoryStatus":"repository-missing"}`,
+		},
+		{
+			name: "initialized", stage: pipeline.StageRepositoryInit, code: ExitCodeSuccess, status: repositorystate.StatusInitialized,
+			message: `{"version":1,"stage":"repository-initialize","outcome":"succeeded","repositoryStatus":"initialized","repositoryId":"` + repositoryID + `"}`,
+		},
+		{
+			name: "committed", stage: pipeline.StageRepositoryCommit, code: ExitCodeSuccess, status: repositorystate.StatusCommitted,
+			message: `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"}`,
+		},
+		{
+			name: "retention planned", stage: pipeline.StageRetention, code: ExitCodeSuccess, status: repositorystate.StatusRetentionPlanned,
+			message: `{"version":1,"stage":"retention","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-planned","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `","maintenanceStatus":"planned"}`,
+		},
+		{
+			name: "legacy registration required", stage: pipeline.StageRepositoryInspect, code: ExitCodeFailure, status: repositorystate.StatusLegacyRegistrationRequired,
+			message: `{"version":1,"stage":"repository-inspect","outcome":"needs-attention","repositoryStatus":"legacy-registration-required"}`,
+		},
+		{
+			name: "contradictory", stage: pipeline.StageRepositoryCommit, code: ExitCodeFailure, status: repositorystate.StatusContradictory,
+			message: `{"version":1,"stage":"repository-commit","outcome":"needs-attention","repositoryStatus":"contradictory","detail":"HEAD does not match"}`,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			result, err := ResultFromTermination(test.stage, test.code, test.message)
+			if err != nil {
+				t.Fatalf("ResultFromTermination(): %v", err)
+			}
+			if result.RepositoryStatus != test.status || result.ExitCode != test.code {
+				t.Fatalf("result = %#v, want status %q code %d", result, test.status, test.code)
+			}
+		})
+	}
+}
+
+func TestResultFromTerminationRejectsMalformedRepositoryStateProof(t *testing.T) {
+	t.Parallel()
+
+	repositoryID := strings.Repeat("a", 64)
+	snapshotID := strings.Repeat("b", 64)
+	commitID := "20260802t120000.000000000z-0123456789abcdef"
+	base := `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":1,"commitSha256":"%s"%s}`
+	for name, message := range map[string]string{
+		"non-hex hash":      strings.Replace(base, "%s", strings.Repeat("z", 64), 1),
+		"unexpected detail": strings.Replace(strings.Replace(base, "%s", strings.Repeat("c", 64), 1), "%s", `,"detail":"not allowed"`, 1),
+		"unknown field":     strings.Replace(strings.Replace(base, "%s", strings.Repeat("c", 64), 1), "%s", `,"repositoryPath":"/tmp/other"`, 1),
+		"duplicate field":   strings.Replace(strings.Replace(base, "%s", strings.Repeat("c", 64), 1), "%s", `,"outcome":"succeeded"`, 1),
+	} {
+		message = strings.Replace(message, "%s", "", 1)
+		t.Run(name, func(t *testing.T) {
+			if _, err := ResultFromTermination(pipeline.StageRepositoryCommit, ExitCodeSuccess, message); err == nil {
+				t.Fatalf("ResultFromTermination accepted malformed proof: %s", message)
+			}
+		})
+	}
+	if _, err := ResultFromTermination(pipeline.StageRepositoryCommit, ExitCodeFailure, ""); err == nil {
+		t.Fatal("repository-state failure without structured result was accepted")
 	}
 }

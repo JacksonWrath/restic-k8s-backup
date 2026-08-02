@@ -31,6 +31,10 @@ const (
 	StageVerification       Stage = "verify"
 	StageRestore            Stage = "restore"
 	StageBootstrapProbe     Stage = "bootstrap-probe"
+	StageRepositoryInspect  Stage = "repository-inspect"
+	StageRepositoryInit     Stage = "repository-initialize"
+	StageRepositoryCommit   Stage = "repository-commit"
+	StageRetention          Stage = "retention"
 	StageNFS                Stage = "nfs"
 	StageCredentials        Stage = "credentials"
 )

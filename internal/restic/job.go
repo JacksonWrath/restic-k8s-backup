@@ -2,10 +2,13 @@ package restic
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,13 +39,14 @@ type pvcContract struct {
 type runnerStageContract struct {
 	stage                  pipeline.Stage
 	containerName          string
-	script                 string
 	command                []string
+	args                   []string
 	restartPolicy          corev1.RestartPolicy
 	backoffLimit           int32
 	pvcs                   []pvcContract
 	requiresSelector       bool
 	requiresSnapshotResult bool
+	repositoryState        bool
 	environment            environmentContract
 }
 
@@ -55,7 +59,7 @@ type environmentContract struct {
 func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 	nfs := pvcContract{role: roleNFS, volumeName: NFSVolumeName, mountPath: NFSMountPath}
 	common := runnerStageContract{
-		stage: stage, script: Script(stage), command: []string{"/bin/sh", "-c"},
+		stage: stage, command: []string{"/bin/sh", "-c"},
 		restartPolicy: corev1.RestartPolicyNever, backoffLimit: 0,
 		environment: environmentContract{
 			repositoryMountPath: NFSMountPath,
@@ -65,6 +69,7 @@ func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 	}
 	switch stage {
 	case pipeline.StageBackup:
+		common.args = []string{Script(stage)}
 		common.containerName = "restic"
 		common.pvcs = []pvcContract{
 			{role: roleClone, volumeName: "clone-data", mountPath: "/data", volumeReadOnly: true, mountReadOnly: true},
@@ -72,6 +77,7 @@ func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 		}
 		common.requiresSnapshotResult = true
 	case pipeline.StageVerification:
+		common.args = []string{Script(stage)}
 		common.containerName = "verify-restore"
 		common.pvcs = []pvcContract{
 			{role: roleClone, volumeName: "clone-data", mountPath: "/snapshot", volumeReadOnly: true, mountReadOnly: true},
@@ -81,6 +87,7 @@ func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 		common.requiresSelector = true
 		common.requiresSnapshotResult = true
 	case pipeline.StageRestore:
+		common.args = []string{Script(stage)}
 		common.containerName = "restic"
 		common.pvcs = []pvcContract{
 			{role: roleRestoreTarget, volumeName: "target-data", mountPath: "/target"},
@@ -89,11 +96,23 @@ func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 		common.requiresSelector = true
 		common.requiresSnapshotResult = true
 	case pipeline.StageBootstrapProbe:
+		common.args = []string{Script(stage)}
 		common.containerName = "restic-probe"
 		common.pvcs = []pvcContract{
 			{role: roleRestoreTarget, volumeName: "target-data", mountPath: "/data", volumeReadOnly: true, mountReadOnly: true},
 			nfs,
 		}
+	case pipeline.StageRepositoryInspect, pipeline.StageRepositoryInit, pipeline.StageRepositoryCommit, pipeline.StageRetention:
+		common.repositoryState = true
+		common.containerName = "repository-state"
+		common.command = []string{"/usr/local/bin/backup-orchestrator"}
+		common.args = []string{"repository-state"}
+		metadataMount := nfs
+		if stage == pipeline.StageRepositoryInspect {
+			metadataMount.volumeReadOnly = true
+			metadataMount.mountReadOnly = true
+		}
+		common.pvcs = []pvcContract{metadataMount}
 	default:
 		return runnerStageContract{}, false
 	}
@@ -136,6 +155,11 @@ type RestoreJob struct {
 
 type BootstrapProbeJob struct {
 	RunnerJob
+}
+
+type RepositoryStateJob struct {
+	RunnerJob
+	Request repositorystate.Request
 }
 
 func BuildBackupJob(spec BackupJob) (*batchv1.Job, error) {
@@ -181,6 +205,85 @@ func BuildBootstrapProbeJob(spec BootstrapProbeJob) (*batchv1.Job, error) {
 	}, false)
 }
 
+func BuildRepositoryStateJob(spec RepositoryStateJob) (*batchv1.Job, error) {
+	stage := spec.Request.Operation.Stage()
+	if stage == "" {
+		return nil, fmt.Errorf("repository-state request has unsupported operation %q", spec.Request.Operation)
+	}
+	if err := validateRepositoryStateImage(spec.Image); err != nil {
+		return nil, err
+	}
+	requestData, err := repositorystate.MarshalRequest(spec.Request)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Namespace != spec.Request.Namespace || spec.TargetPVC != spec.Request.PVC {
+		return nil, fmt.Errorf("repository-state runner namespace and target PVC must match its structured request")
+	}
+	if spec.Metadata.Labels[kube.LabelPipelineID] != kube.SafeLabelValue(spec.Request.PipelineID) || spec.Metadata.Annotations[kube.AnnotationSourcePVC] != spec.Request.PVC {
+		return nil, fmt.Errorf("repository-state runner metadata does not match its structured request identity")
+	}
+	metadata := kube.Metadata{Labels: cloneStrings(spec.Metadata.Labels), Annotations: cloneStrings(spec.Metadata.Annotations)}
+	if metadata.Annotations == nil {
+		metadata.Annotations = make(map[string]string)
+	}
+	metadata.Annotations[kube.AnnotationRepositoryStateInput] = string(requestData)
+	metadata.Annotations[kube.AnnotationRepositoryStateImage] = spec.Image
+	spec.Metadata = metadata
+	environment := []corev1.EnvVar{
+		{Name: repositorystate.InputEnvironment, Value: string(requestData)},
+		{Name: repositorystate.MountRootEnvironment, Value: NFSMountPath},
+		{Name: repositorystate.JobNameEnvironment, Value: spec.Name},
+		{
+			Name: repositorystate.JobUIDEnvironment,
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
+				FieldPath: "metadata.labels['batch.kubernetes.io/controller-uid']",
+			}},
+		},
+		{
+			Name: "RESTIC_PASSWORD",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: kube.RunnerCredentialSecretName},
+				Key:                  kube.RunnerCredentialSecretKey,
+			}},
+		},
+	}
+	return renderRunnerJob(spec.RunnerJob, stage, environment, map[role]string{roleNFS: kube.NFSClaimName}, false)
+}
+
+func cloneStrings(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+var semanticImageTag = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$`)
+
+func validateRepositoryStateImage(image string) error {
+	if strings.Contains(image, "@sha256:") {
+		parts := strings.Split(image, "@sha256:")
+		if len(parts) == 2 && parts[0] != "" && lowerHex64(parts[1]) {
+			return nil
+		}
+		return fmt.Errorf("repository-state image digest is malformed")
+	}
+	lastSlash := strings.LastIndex(image, "/")
+	lastColon := strings.LastIndex(image, ":")
+	if lastColon <= lastSlash || lastColon == len(image)-1 {
+		return fmt.Errorf("repository-state image must use an immutable semantic-version tag or digest")
+	}
+	tag := image[lastColon+1:]
+	if tag != "local" && !semanticImageTag.MatchString(tag) {
+		return fmt.Errorf("repository-state image tag %q is not an immutable semantic version", tag)
+	}
+	return nil
+}
+
 func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.EnvVar, claims map[role]string, mutateSnapshot bool) (*batchv1.Job, error) {
 	contract, supported := contractForStage(stage)
 	if !supported {
@@ -195,7 +298,9 @@ func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.
 	if metadataStage := spec.Metadata.Labels[kube.LabelStage]; metadataStage != string(stage) {
 		return nil, fmt.Errorf("runner stage %q does not match metadata stage %q", stage, metadataStage)
 	}
-	environment = append(commonEnvironment(spec, contract.environment), environment...)
+	if !contract.repositoryState {
+		environment = append(commonEnvironment(spec, contract.environment), environment...)
+	}
 
 	mounts := make([]corev1.VolumeMount, 0, len(contract.pvcs))
 	volumes := make([]corev1.Volume, 0, len(contract.pvcs))
@@ -217,12 +322,12 @@ func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &contract.backoffLimit,
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: spec.Metadata.Labels},
+				ObjectMeta: metav1.ObjectMeta{Labels: spec.Metadata.Labels, Annotations: repositoryStateAnnotations(spec.Metadata.Annotations, contract.repositoryState)},
 				Spec: corev1.PodSpec{
 					RestartPolicy: contract.restartPolicy,
 					Containers: []corev1.Container{{
 						Name: contract.containerName, Image: spec.Image, ImagePullPolicy: corev1.PullIfNotPresent,
-						Command: append([]string(nil), contract.command...), Args: []string{contract.script},
+						Command: append([]string(nil), contract.command...), Args: append([]string(nil), contract.args...),
 						Env: environment, VolumeMounts: mounts,
 					}},
 					Volumes: volumes,
@@ -230,6 +335,16 @@ func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.
 			},
 		},
 	}, nil
+}
+
+func repositoryStateAnnotations(annotations map[string]string, enabled bool) map[string]string {
+	if !enabled {
+		return nil
+	}
+	return map[string]string{
+		kube.AnnotationRepositoryStateInput: annotations[kube.AnnotationRepositoryStateInput],
+		kube.AnnotationRepositoryStateImage: annotations[kube.AnnotationRepositoryStateImage],
+	}
 }
 
 func commonEnvironment(spec RunnerJob, contract environmentContract) []corev1.EnvVar {

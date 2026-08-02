@@ -98,6 +98,45 @@ func TestReconstructBootstrapProbeJob(t *testing.T) {
 	}
 }
 
+func TestReconstructRepositoryStateJobsAsCapacityConsumingEvidence(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		stage     Stage
+		active    Phase
+		completed Phase
+	}{
+		{StageRepositoryInspect, PhaseRepositoryInspectActive, PhaseRepositoryInspectCompleted},
+		{StageRepositoryInit, PhaseRepositoryInitActive, PhaseRepositoryInitCompleted},
+		{StageRepositoryCommit, PhaseRepositoryCommitActive, PhaseRepositoryCommitCompleted},
+		{StageRetention, PhaseRetentionActive, PhaseRetentionCompleted},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(string(test.stage), func(t *testing.T) {
+			t.Parallel()
+			job := observed(ResourceJob, test.stage, "repository-state-job")
+			active := Reconstruct("data", false, []ObservedResource{job})
+			if active.Phase() != test.active || !active.ActiveRunner() || active.RepositoryStage() != test.stage || active.Artifacts().RepositoryJob != job.Name {
+				t.Fatalf("active helper = phase %q active=%t stage=%q artifacts=%#v reasons=%v", active.Phase(), active.ActiveRunner(), active.RepositoryStage(), active.Artifacts(), active.Reasons())
+			}
+			terminal := Reconstruct("data", false, []ObservedResource{completed(job, true)})
+			if terminal.Phase() != test.completed || terminal.ActiveRunner() || terminal.RepositoryStage() != test.stage || terminal.Outcome() != OutcomeSucceeded {
+				t.Fatalf("completed helper = phase %q active=%t stage=%q outcome=%q reasons=%v", terminal.Phase(), terminal.ActiveRunner(), terminal.RepositoryStage(), terminal.Outcome(), terminal.Reasons())
+			}
+		})
+	}
+}
+
+func TestReconstructRejectsMixedRepositoryAndDataPathStagesBeforeSequencing(t *testing.T) {
+	job := observed(ResourceJob, StageRepositoryInspect, "repository-state-job")
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	state := Reconstruct("data", false, []ObservedResource{job, snapshot})
+	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "mixes repository-state") {
+		t.Fatalf("mixed pre-sequencing state = phase %q reasons %v", state.Phase(), state.Reasons())
+	}
+}
+
 func TestReconstructBootstrapProbeRejectsDifferentTargetPVC(t *testing.T) {
 	t.Parallel()
 

@@ -151,6 +151,8 @@ func observedResource(description kube.PipelineResourceDescription, namespace st
 			Stage: metadata.Stage, Namespace: namespace, SourcePVCName: metadata.SourcePVC,
 			ClonePVCName: metadata.ClonePVCName, VerificationPVCName: metadata.RestorePVCName,
 			ResticSnapshotID: runnerSnapshotSelector(metadata),
+			Image:            metadata.RepositoryImage, RepositoryRequest: metadata.RepositoryRequest,
+			JobName: description.Name, PipelineID: metadata.PipelineID,
 		})...)
 		if metadata.Stage == pipeline.StageRestore {
 			if err := config.ValidateRestoreSelector(metadata.SnapshotName); err != nil {

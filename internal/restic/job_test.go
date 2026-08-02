@@ -4,12 +4,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
+
+const repositoryJobPipelineID = "20260802t120000.000000000z-0123456789abcdef"
 
 func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 	t.Parallel()
@@ -105,6 +110,153 @@ func TestPrivateRendererRejectsUnsupportedStage(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unsupported runner stage") {
 		t.Fatalf("BuildRunnerJob error = %v, want unsupported runner stage", err)
 	}
+}
+
+func TestRepositoryStateBuildersApplyCanonicalImmutableContract(t *testing.T) {
+	t.Parallel()
+
+	for _, request := range repositoryStateRequests(t) {
+		request := request
+		stage := request.Operation.Stage()
+		t.Run(string(stage), func(t *testing.T) {
+			t.Parallel()
+			metadata := kube.MetadataBuilder{Now: func() time.Time { return time.Unix(0, 0) }}.Build(
+				pipeline.Identity{SourcePVC: request.PVC, PipelineID: request.PipelineID, Operation: pipeline.OperationBackup}, stage, kube.Relationships{},
+			)
+			job, err := BuildRepositoryStateJob(RepositoryStateJob{RunnerJob: RunnerJob{
+				Name: "repository-state-job", Namespace: request.Namespace, Image: "example.test/runner:v1.2.3",
+				Metadata: metadata, TargetPVC: request.PVC,
+			}, Request: request})
+			if err != nil {
+				t.Fatalf("BuildRepositoryStateJob(): %v", err)
+			}
+			container := job.Spec.Template.Spec.Containers[0]
+			if container.Name != "repository-state" || len(container.Command) != 1 || container.Command[0] != "/usr/local/bin/backup-orchestrator" || len(container.Args) != 1 || container.Args[0] != "repository-state" {
+				t.Fatalf("repository-state command contract = name %q command %#v args %#v", container.Name, container.Command, container.Args)
+			}
+			if len(container.VolumeMounts) != 1 || len(job.Spec.Template.Spec.Volumes) != 1 {
+				t.Fatalf("repository-state mount counts = %d/%d, want 1/1", len(container.VolumeMounts), len(job.Spec.Template.Spec.Volumes))
+			}
+			wantReadOnly := stage == pipeline.StageRepositoryInspect
+			mount := container.VolumeMounts[0]
+			volume := job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim
+			if mount.Name != NFSVolumeName || mount.MountPath != NFSMountPath || mount.ReadOnly != wantReadOnly || volume == nil || volume.ClaimName != kube.NFSClaimName || volume.ReadOnly != wantReadOnly {
+				t.Fatalf("repository-state NFS contract = mount %#v volume %#v, want readOnly=%t", mount, volume, wantReadOnly)
+			}
+			input := job.Annotations[kube.AnnotationRepositoryStateInput]
+			if input == "" || input != job.Spec.Template.Annotations[kube.AnnotationRepositoryStateInput] {
+				t.Fatal("canonical repository-state input is not carried identically by Job and Pod template")
+			}
+			if _, err := repositorystate.ParseRequest([]byte(input)); err != nil {
+				t.Fatalf("rendered repository-state input is not canonical: %v", err)
+			}
+			runner := describeRunnerForContract(job)
+			issues := ValidateDiscoveredRunner(runner, DiscoveredRunnerContract{
+				Stage: stage, Namespace: request.Namespace, SourcePVCName: request.PVC,
+				Image: job.Annotations[kube.AnnotationRepositoryStateImage], RepositoryRequest: input,
+				JobName: job.Name, PipelineID: request.PipelineID,
+			})
+			if len(issues) != 0 {
+				t.Fatalf("rendered repository-state Job failed discovery contract: %v", issues)
+			}
+			runner.Image = "example.test/runner:latest"
+			issues = ValidateDiscoveredRunner(runner, DiscoveredRunnerContract{
+				Stage: stage, Namespace: request.Namespace, SourcePVCName: request.PVC,
+				Image: runner.Image, RepositoryRequest: input, JobName: job.Name, PipelineID: request.PipelineID,
+			})
+			if !containsIssue(issues, "image is not immutable") {
+				t.Fatalf("discovery accepted floating repository-state image: %v", issues)
+			}
+		})
+	}
+}
+
+func TestRepositoryStateBuilderRejectsFloatingImage(t *testing.T) {
+	request := repositoryStateRequests(t)[0]
+	metadata := kube.MetadataBuilder{}.Build(
+		pipeline.Identity{SourcePVC: request.PVC, PipelineID: request.PipelineID, Operation: pipeline.OperationBackup},
+		request.Operation.Stage(), kube.Relationships{},
+	)
+	_, err := BuildRepositoryStateJob(RepositoryStateJob{RunnerJob: RunnerJob{
+		Name: "repository-state-job", Namespace: request.Namespace, Image: "example.test/runner:latest",
+		Metadata: metadata, TargetPVC: request.PVC,
+	}, Request: request})
+	if err == nil || !strings.Contains(err.Error(), "immutable semantic version") {
+		t.Fatalf("BuildRepositoryStateJob() error = %v, want floating-image rejection", err)
+	}
+}
+
+func repositoryStateRequests(t *testing.T) []repositorystate.Request {
+	t.Helper()
+	createdAt := repository.Timestamp("2026-08-02T12:00:00Z")
+	completedAt := repository.Timestamp("2026-08-02T12:05:00Z")
+	acceptedAt := repository.Timestamp("2026-08-02T12:06:00Z")
+	snapshotID := strings.Repeat("b", 64)
+	commit := repository.Commit{
+		Version: repository.RecordVersion, RepositoryScope: "homelab-primary", Namespace: "apps", PVC: "data",
+		CommitID: repositoryJobPipelineID, BackupPipelineID: stringPointer(repositoryJobPipelineID),
+		AcceptanceMode: repository.AcceptancePipelinePolicy, SnapshotIdentityVersion: repository.SnapshotIdentityTypedV1,
+		SnapshotID: snapshotID, BackupCompletedAt: completedAt, AcceptedAt: acceptedAt,
+		Verification: repository.CommitVerification{Status: repository.VerificationNotRequired},
+	}
+	base := repositorystate.Request{
+		Version: repositorystate.RequestVersion, RepositoryScope: "homelab-primary", Namespace: "apps", PVC: "data",
+		Layout: repository.LayoutV2, PipelineID: repositoryJobPipelineID,
+	}
+	inspect := base
+	inspect.Operation = repositorystate.OperationInspect
+	initialize := base
+	initialize.Operation, initialize.CreatedAt = repositorystate.OperationInitialize, &createdAt
+	commitRequest := base
+	commitRequest.Operation, commitRequest.Commit, commitRequest.ExpectedHEAD = repositorystate.OperationCommit, &commit, &repositorystate.ExpectedHEAD{Generation: 0}
+	retention := base
+	retention.Operation = repositorystate.OperationRetention
+	retention.Retention = &repositorystate.RetentionInput{CommitID: repositoryJobPipelineID, Attempt: 1, StartedAt: acceptedAt}
+	return []repositorystate.Request{inspect, initialize, commitRequest, retention}
+}
+
+func describeRunnerForContract(job *batchv1.Job) *kube.RunnerDescription {
+	container := job.Spec.Template.Spec.Containers[0]
+	description := &kube.RunnerDescription{
+		BackoffLimit: job.Spec.BackoffLimit, RestartPolicy: job.Spec.Template.Spec.RestartPolicy,
+		ContainerCount: 1, Name: container.Name, Image: container.Image,
+		Command: append([]string(nil), container.Command...), Args: append([]string(nil), container.Args...),
+	}
+	for _, variable := range container.Env {
+		environment := kube.EnvironmentDescription{Name: variable.Name, Value: variable.Value}
+		if variable.ValueFrom != nil && variable.ValueFrom.SecretKeyRef != nil {
+			environment.FromSecretKey = true
+			environment.SecretKeyRefName = variable.ValueFrom.SecretKeyRef.Name
+			environment.SecretKeyRefKey = variable.ValueFrom.SecretKeyRef.Key
+		}
+		if variable.ValueFrom != nil && variable.ValueFrom.FieldRef != nil {
+			environment.FieldRef = true
+			environment.FieldPath = variable.ValueFrom.FieldRef.FieldPath
+		}
+		description.Environment = append(description.Environment, environment)
+	}
+	for _, mount := range container.VolumeMounts {
+		description.VolumeMounts = append(description.VolumeMounts, kube.VolumeMountDescription{Name: mount.Name, MountPath: mount.MountPath, ReadOnly: mount.ReadOnly})
+	}
+	for _, volume := range job.Spec.Template.Spec.Volumes {
+		if volume.PersistentVolumeClaim != nil {
+			description.PVCVolumes = append(description.PVCVolumes, kube.PVCVolumeDescription{
+				Name: volume.Name, ClaimName: volume.PersistentVolumeClaim.ClaimName, ReadOnly: volume.PersistentVolumeClaim.ReadOnly,
+			})
+		}
+	}
+	return description
+}
+
+func stringPointer(value string) *string { return &value }
+
+func containsIssue(issues []string, fragment string) bool {
+	for _, issue := range issues {
+		if strings.Contains(issue, fragment) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {

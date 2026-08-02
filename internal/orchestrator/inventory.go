@@ -153,6 +153,11 @@ func activeRunnerJobName(state pipeline.State) string {
 		return artifacts.RestoreJob
 	case pipeline.PhaseBootstrapProbeActive:
 		return artifacts.BootstrapProbeJob
+	case pipeline.PhaseRepositoryInspectActive,
+		pipeline.PhaseRepositoryInitActive,
+		pipeline.PhaseRepositoryCommitActive,
+		pipeline.PhaseRetentionActive:
+		return artifacts.RepositoryJob
 	default:
 		return ""
 	}
@@ -185,6 +190,10 @@ func pipelineWorkMayCreateRunner(work pipelineWork) bool {
 	case pipeline.PhaseSkipped,
 		pipeline.PhaseVerificationJobCompleted,
 		pipeline.PhaseRestoreJobCompleted,
+		pipeline.PhaseRepositoryInspectCompleted,
+		pipeline.PhaseRepositoryInitCompleted,
+		pipeline.PhaseRepositoryCommitCompleted,
+		pipeline.PhaseRetentionCompleted,
 		pipeline.PhaseCleanupOnly,
 		pipeline.PhaseNeedsAttention:
 		return false

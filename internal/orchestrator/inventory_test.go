@@ -7,16 +7,125 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
+	"github.com/daleajackson/restic-k8s-backup/internal/restic"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestPreparePipelineWorkReattachesRepositoryHelperAndConsumesCapacity(t *testing.T) {
+	t.Parallel()
+
+	source, job, secret := newRepositoryHelperFixture(t)
+	typed := fake.NewSimpleClientset(source, job, secret)
+	orchestrator := &Orchestrator{
+		kubeClient: kube.NewClient(typed, newSnapshotDynamicClient()),
+		config:     config.Config{RestoreOnly: true},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	inventory, err := orchestrator.inventoryActiveRunners(context.Background(), []string{source.Namespace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, reserved, problems, err := orchestrator.preparePipelineWork(context.Background(), nil, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reserved != 0 || len(problems) != 0 || len(work) != 1 {
+		t.Fatalf("work=%d reserved=%d problems=%v, want one attached helper", len(work), reserved, problems)
+	}
+	if !work[0].state.ActiveRunner() || work[0].state.RepositoryStage() != pipeline.StageRepositoryInspect || activeRunnerJobName(work[0].state) != job.Name {
+		t.Fatalf("attached helper state = phase %q stage %q job %q", work[0].state.Phase(), work[0].state.RepositoryStage(), activeRunnerJobName(work[0].state))
+	}
+
+	queued, err := pipeline.Ready(pipeline.Identity{SourcePVC: "queued", PipelineID: "queued-pipeline", Operation: pipeline.OperationBackup})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedRan := false
+	results := pipelineScheduler{maxActive: 1, reconcile: func(_ context.Context, _ *corev1.PersistentVolumeClaim, state pipeline.State) error {
+		if state.RepositoryStage() != "" {
+			return &runnerObservationIncompleteError{namespace: source.Namespace, jobName: job.Name, observation: kube.JobObservation{State: kube.JobObservationStillActive}}
+		}
+		queuedRan = true
+		return nil
+	}}.Run(context.Background(), []pipelineWork{
+		work[0],
+		{pvc: corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "queued", Namespace: source.Namespace}}, state: queued},
+	})
+	if queuedRan || results[1].err == nil || !strings.Contains(results[1].err.Error(), "capacity remains reserved") {
+		t.Fatalf("queuedRan=%t queuedErr=%v, helper should retain the only capacity slot", queuedRan, results[1].err)
+	}
+}
+
+func TestRepositoryHelperObservationRejectsPodFromDifferentJobUID(t *testing.T) {
+	t.Parallel()
+
+	source, job, secret := newRepositoryHelperFixture(t)
+	controller := true
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "repository-state-pod", Namespace: source.Namespace, UID: types.UID("pod-uid"),
+		Labels:          map[string]string{"job-name": job.Name},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: types.UID("ffffffff-ffff-ffff-ffff-ffffffffffff"), Controller: &controller}},
+	}}
+	typed := fake.NewSimpleClientset(source, job, pod, secret)
+	orchestrator := &Orchestrator{
+		kubeClient: kube.NewClient(typed, newSnapshotDynamicClient()),
+		config:     config.Config{TestHooks: config.TestHooks{RunnerPendingTimeout: 10 * time.Millisecond}},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	state := pipeline.Reconstruct(source.Name, false, []pipeline.ObservedResource{{
+		Kind: pipeline.ResourceJob, Name: job.Name, SourcePVC: source.Name,
+		PipelineID: repositoryHelperPipelineID, Operation: pipeline.OperationBackup,
+		Stage: pipeline.StageRepositoryInspect,
+	}})
+	err := orchestrator.reconcileRepositoryHelper(context.Background(), source, state)
+	if err == nil || !strings.Contains(err.Error(), "expected Job") {
+		t.Fatalf("reconcileRepositoryHelper error = %v, want exact Job UID ownership rejection", err)
+	}
+	for _, action := range typed.Actions() {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("helper evidence was deleted after UID mismatch: %#v", action)
+		}
+	}
+}
+
+const repositoryHelperPipelineID = "20260802t120000.000000000z-0123456789abcdef"
+
+func newRepositoryHelperFixture(t *testing.T) (*corev1.PersistentVolumeClaim, *batchv1.Job, *corev1.Secret) {
+	t.Helper()
+	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	request := repositorystate.Request{
+		Version: repositorystate.RequestVersion, Operation: repositorystate.OperationInspect,
+		RepositoryScope: repository.Scope("homelab-primary"), Namespace: source.Namespace, PVC: source.Name,
+		Layout: repository.LayoutV2, PipelineID: repositoryHelperPipelineID,
+	}
+	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: repositoryHelperPipelineID, Operation: pipeline.OperationBackup}
+	job, err := restic.BuildRepositoryStateJob(restic.RepositoryStateJob{RunnerJob: restic.RunnerJob{
+		Name: "repository-state-job", Namespace: source.Namespace, Image: "example.test/runner:v1.2.3",
+		Metadata: kube.MetadataBuilder{}.Build(identity, pipeline.StageRepositoryInspect, kube.Relationships{}), TargetPVC: source.Name,
+	}, Request: request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.UID = types.UID("01234567-89ab-cdef-0123-456789abcdef")
+	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return source, job, secret
+}
 
 func TestPreparePipelineWorkReattachesActiveRunnerForDisabledPVC(t *testing.T) {
 	t.Parallel()

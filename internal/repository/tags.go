@@ -56,6 +56,27 @@ func ValidateSnapshotTags(tags []string, source Source, pipelineID string) error
 	return nil
 }
 
+func ValidateLegacySnapshotTags(tags []string, source Source) error {
+	if err := source.Validate(); err != nil {
+		return err
+	}
+	counts := make(map[string]int, 2)
+	for _, tag := range tags {
+		if len(tag) > MaxSnapshotTagLength {
+			return fmt.Errorf("snapshot tag exceeds %d bytes", MaxSnapshotTagLength)
+		}
+		if tag == source.Namespace || tag == source.PVC {
+			counts[tag]++
+		}
+	}
+	for _, expected := range []string{source.Namespace, source.PVC} {
+		if counts[expected] != 1 {
+			return fmt.Errorf("expected exactly one legacy snapshot tag %q, found %d", expected, counts[expected])
+		}
+	}
+	return nil
+}
+
 func isMachineTag(tag string) bool {
 	if tag == SnapshotIdentityTag || strings.HasPrefix(tag, "restic-k8s-backup:") {
 		return true

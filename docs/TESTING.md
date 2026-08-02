@@ -15,7 +15,7 @@ go test -race ./...
 ```
 
 The focused Go tests cover configuration, repository recovery schemas and
-locators, per-PVC retention validation,
+locators, repository-state crash boundaries, per-PVC retention validation,
 typed state reconstruction, immutable runner contracts, UID-bound Job/Pod
 observation and deletion, scheduler capacity preservation, transactional
 finalization, and bounded explicit cleanup.
@@ -30,6 +30,11 @@ Test files follow their owning production concerns:
   cover canonical version-1 record round trips and rejection, stable commit
   hashes, HEAD cross-checking, collision-free v2 paths, legacy collision
   detection, symlink rejection, and typed tag validation.
+- `internal/repositorystate/engine_test.go` and `request_test.go` cover strict
+  canonical inputs, fixed-path enforcement, initialization interruption and
+  resumption, all commit/HEAD publication crash points, fail-closed locks,
+  exact Restic identity/tag validation, idempotency, contradictions, and
+  retention-plan publication.
 - `internal/kube/jobs_test.go`, `discovery_test.go`, `volumes_test.go`,
   `credentials_test.go`, and `infrastructure_test.go` cover facade operations
   at their Kubernetes ownership boundary.
@@ -63,9 +68,9 @@ TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show jsonnet/environments/minikube \
 ```
 
 Inspect the output for `CronJob.spec.concurrencyPolicy: Forbid`, the expected
-RBAC verbs, `restic/restic:0.18.1`, and the configured flags and environment
-variables. Runner Jobs are created dynamically by Go and are covered by the
-builder and integrated tests.
+RBAC verbs, the local combined orchestrator/Restic image, and the configured
+flags and environment variables. Runner Jobs are created dynamically by Go and
+are covered by the builder and integrated tests.
 
 ## 2. Automated E2E Run
 
@@ -157,6 +162,11 @@ current implementation:
 - `backup-job-completed`, `verification-job-completed`,
   `restore-job-completed`, and `bootstrap-probe-completed` mean the Job is
   terminal and its structured termination result is ready for finalization.
+- `repository-inspect-active`, `repository-initialize-active`,
+  `repository-commit-active`, and `retention-active` consume the same capacity
+  and resume through the exact Job/controlled-Pod UID relationship. Their
+  corresponding `-completed` phases retain terminal evidence for later durable
+  lifecycle sequencing.
 - `cleanup-only` means the source PVC already contains a matching durable
   finalization record; reconciliation may delete remaining validated evidence
   but must not create a runner.

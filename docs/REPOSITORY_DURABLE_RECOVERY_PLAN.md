@@ -8,11 +8,11 @@ make complete-cluster recovery select an exact accepted Restic snapshot using
 state that survives with the NFS repositories, rather than relying on source
 PVC annotations or an unqualified Restic `latest` lookup.
 
-The direction was approved on 2026-08-02. Phases 0 and 1 are complete: the
-behavioral contract and schema-only recovery foundation have landed without
-switching runner reads or writes. [DESIGN.md](DESIGN.md) is the approved
-contract, while [IMPLEMENTATION.md](IMPLEMENTATION.md) identifies the current
-schema-only rollout boundary.
+The direction was approved on 2026-08-02. Phases 0 through 2 are complete: the
+structured helper and durable publication protocol are implemented without
+switching the normal data-path lifecycle yet.
+[DESIGN.md](DESIGN.md) is the approved contract, while
+[IMPLEMENTATION.md](IMPLEMENTATION.md) identifies the current rollout boundary.
 
 This plan is separate from the completed behavior-preserving work in
 [CLEANUP_IMPLEMENTATION_PLAN.md](CLEANUP_IMPLEMENTATION_PLAN.md) and the
@@ -25,7 +25,7 @@ unapproved questions in
 | --- | --- | --- |
 | 0 | Finalize the behavioral contract and decision gates | Complete |
 | 1 | Introduce collision-free repository identity and record schemas | Complete |
-| 2 | Add structured repository-state runner support | Not started |
+| 2 | Add structured repository-state runner support | Complete |
 | 3 | Separate candidate backup, verification, and repository commit | Not started |
 | 4 | Move retention after acceptance and protect the committed snapshot | Not started |
 | 5 | Register legacy repositories and provide a safe migration path | Not started |
@@ -671,7 +671,8 @@ Every phase must preserve these properties:
 - Durable records are never parsed or constructed with shell text tools.
 - Repository-state Jobs have the same ownership, observation, and retention of
   terminal evidence as existing Restic Jobs.
-- Runner image contents and versions are reproducible and pinned.
+- Runner image components use explicit version tags and avoid floating tags;
+  base-image digest pinning is not required.
 
 ## Phase 3: Candidate, verification, and commit sequencing
 
@@ -935,10 +936,10 @@ newer repository-state version or write to a migrated location incorrectly.
 
 - [x] Central v2/legacy repository locator implemented.
 - [x] Strict record types and canonical serialization implemented.
-- [ ] Structured repository-state command and Job contracts implemented.
+- [x] Structured repository-state command and Job contracts implemented.
 - [ ] Candidate backup no longer runs retention.
 - [ ] Verification gates repository commit.
-- [ ] Atomic commit/HEAD protocol implemented and fault-tested.
+- [x] Atomic commit/HEAD protocol implemented and fault-tested.
 - [ ] PVC finalization cross-checks repository commit.
 - [ ] Retention is post-acceptance and HEAD-safe.
 - [ ] Bootstrap and declarative latest restore exact HEAD.
@@ -953,12 +954,12 @@ newer repository-state version or write to a migrated location incorrectly.
 
 ### Verification and closeout
 
-- [ ] Focused unit and reconstruction tests pass.
-- [ ] `go test ./...` passes.
-- [ ] `go vet ./...` passes.
-- [ ] `go test -race ./...` passes.
+- [x] Focused unit and reconstruction tests pass.
+- [x] `go test ./...` passes.
+- [x] `go vet ./...` passes.
+- [x] `go test -race ./...` passes.
 - [ ] Expanded minikube recovery and migration suite passes.
-- [ ] Public documentation reflects implemented behavior.
+- [x] Public documentation reflects implemented behavior.
 - [ ] Production-like recovery drill completed.
 
 ## Progress log
@@ -968,3 +969,4 @@ newer repository-state version or write to a migrated location incorrectly.
 | 2026-08-02 | Planning | Repository-durable recovery direction approved; detailed plan created | This document |
 | 2026-08-02 | 0 | Finalized dual durability domains, exact public v1 schemas, typed identity/tags, publication/storage assumptions, runner/capacity policy, retention projection/retry, recovery selection, legacy CLI, threat boundary, and downgrade gate | `docs/DESIGN.md` |
 | 2026-08-02 | 1 | Added schema-only repository identity, locators, records, canonical hashing/parsing, typed tags, scope configuration/Jsonnet support, collision and symlink protection; runtime repository behavior remains unchanged | `internal/repository`, `internal/config`, `jsonnet/backup.libsonnet`; `go test ./...`; `go vet ./...`; `go test -race ./...`; `make e2e` |
+| 2026-08-02 | 2 | Implemented the structured repository-state command, exact Job/discovery contracts, version-tagged combined helper/Restic image, atomic initialization/commit/HEAD publication, strict results, helper reconstruction, shared capacity accounting, and crash-boundary tests; normal backup/restore sequencing remains unchanged pending Phases 3 and 4 | `internal/repositorystate`, `internal/restic`, `internal/pipeline`, `internal/kube`, `internal/orchestrator`, `Dockerfile`; `go test ./...`; `go vet ./...`; `go test -race ./...`; image build and Restic 0.18.1 runtime check; `make e2e` |

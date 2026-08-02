@@ -10,21 +10,29 @@ import (
 type Phase string
 
 const (
-	PhaseSkipped                  Phase = "skipped"
-	PhaseReady                    Phase = "ready"
-	PhaseSnapshotReady            Phase = "snapshot-ready"
-	PhaseCloneReady               Phase = "clone-ready"
-	PhaseBackupJobActive          Phase = "backup-job-active"
-	PhaseBackupJobCompleted       Phase = "backup-job-completed"
-	PhaseVerificationVolumeReady  Phase = "verification-volume-ready"
-	PhaseVerificationJobActive    Phase = "verification-job-active"
-	PhaseVerificationJobCompleted Phase = "verification-job-completed"
-	PhaseRestoreJobActive         Phase = "restore-job-active"
-	PhaseRestoreJobCompleted      Phase = "restore-job-completed"
-	PhaseBootstrapProbeActive     Phase = "bootstrap-probe-active"
-	PhaseBootstrapProbeCompleted  Phase = "bootstrap-probe-completed"
-	PhaseCleanupOnly              Phase = "cleanup-only"
-	PhaseNeedsAttention           Phase = "needs-attention"
+	PhaseSkipped                    Phase = "skipped"
+	PhaseReady                      Phase = "ready"
+	PhaseSnapshotReady              Phase = "snapshot-ready"
+	PhaseCloneReady                 Phase = "clone-ready"
+	PhaseBackupJobActive            Phase = "backup-job-active"
+	PhaseBackupJobCompleted         Phase = "backup-job-completed"
+	PhaseVerificationVolumeReady    Phase = "verification-volume-ready"
+	PhaseVerificationJobActive      Phase = "verification-job-active"
+	PhaseVerificationJobCompleted   Phase = "verification-job-completed"
+	PhaseRestoreJobActive           Phase = "restore-job-active"
+	PhaseRestoreJobCompleted        Phase = "restore-job-completed"
+	PhaseBootstrapProbeActive       Phase = "bootstrap-probe-active"
+	PhaseBootstrapProbeCompleted    Phase = "bootstrap-probe-completed"
+	PhaseRepositoryInspectActive    Phase = "repository-inspect-active"
+	PhaseRepositoryInspectCompleted Phase = "repository-inspect-completed"
+	PhaseRepositoryInitActive       Phase = "repository-initialize-active"
+	PhaseRepositoryInitCompleted    Phase = "repository-initialize-completed"
+	PhaseRepositoryCommitActive     Phase = "repository-commit-active"
+	PhaseRepositoryCommitCompleted  Phase = "repository-commit-completed"
+	PhaseRetentionActive            Phase = "retention-active"
+	PhaseRetentionCompleted         Phase = "retention-completed"
+	PhaseCleanupOnly                Phase = "cleanup-only"
+	PhaseNeedsAttention             Phase = "needs-attention"
 )
 
 // FinalizationStatus is the durable result recorded on the source PVC before
@@ -90,6 +98,7 @@ type Artifacts struct {
 	VerificationJob   string
 	RestoreJob        string
 	BootstrapProbeJob string
+	RepositoryJob     string
 	RestoreSelector   string
 	ResticSnapshotID  string
 }
@@ -148,7 +157,23 @@ func (s State) PreserveEvidence() bool {
 func (s State) Reasons() []string { return append([]string(nil), s.reasons...) }
 
 func (s State) ActiveRunner() bool {
-	return s.phase == PhaseBackupJobActive || s.phase == PhaseVerificationJobActive || s.phase == PhaseRestoreJobActive || s.phase == PhaseBootstrapProbeActive
+	return s.phase == PhaseBackupJobActive || s.phase == PhaseVerificationJobActive || s.phase == PhaseRestoreJobActive || s.phase == PhaseBootstrapProbeActive ||
+		s.phase == PhaseRepositoryInspectActive || s.phase == PhaseRepositoryInitActive || s.phase == PhaseRepositoryCommitActive || s.phase == PhaseRetentionActive
+}
+
+func (s State) RepositoryStage() Stage {
+	switch s.phase {
+	case PhaseRepositoryInspectActive, PhaseRepositoryInspectCompleted:
+		return StageRepositoryInspect
+	case PhaseRepositoryInitActive, PhaseRepositoryInitCompleted:
+		return StageRepositoryInit
+	case PhaseRepositoryCommitActive, PhaseRepositoryCommitCompleted:
+		return StageRepositoryCommit
+	case PhaseRetentionActive, PhaseRetentionCompleted:
+		return StageRetention
+	default:
+		return ""
+	}
 }
 
 func (s State) SnapshotCreated(name string) State {
@@ -211,6 +236,14 @@ func (s State) RunnerCompleted(succeeded bool) State {
 		s.phase = PhaseRestoreJobCompleted
 	case PhaseBootstrapProbeActive:
 		s.phase = PhaseBootstrapProbeCompleted
+	case PhaseRepositoryInspectActive:
+		s.phase = PhaseRepositoryInspectCompleted
+	case PhaseRepositoryInitActive:
+		s.phase = PhaseRepositoryInitCompleted
+	case PhaseRepositoryCommitActive:
+		s.phase = PhaseRepositoryCommitCompleted
+	case PhaseRetentionActive:
+		s.phase = PhaseRetentionCompleted
 	}
 	return s
 }
@@ -366,6 +399,18 @@ func describeGroup(sourcePVC, pipelineID string, resources []ObservedResource) (
 
 func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource) State {
 	identity, byStage, reasons := describeGroup(sourcePVC, pipelineID, resources)
+	repositoryStages := 0
+	for stage := range byStage {
+		if isRepositoryStage(stage) {
+			repositoryStages++
+		}
+	}
+	if repositoryStages > 0 {
+		if repositoryStages != len(byStage) {
+			return NeedsAttention(sourcePVC, append(reasons, "pipeline mixes repository-state and data-path resources before sequencing is enabled")...)
+		}
+		return reconstructRepositoryHelper(identity, byStage, reasons)
+	}
 	operation := identity.Operation
 	if IsRestoreOperation(operation) {
 		return reconstructRestore(identity, byStage, reasons)
@@ -526,6 +571,11 @@ func artifactsFromObserved(byStage map[Stage]ObservedResource) Artifacts {
 	if resource, found := byStage[StageBootstrapProbe]; found {
 		artifacts.BootstrapProbeJob = resource.Name
 	}
+	for _, stage := range []Stage{StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRetention} {
+		if resource, found := byStage[stage]; found {
+			artifacts.RepositoryJob = resource.Name
+		}
+	}
 	for _, resource := range byStage {
 		if artifacts.ResticSnapshotID == "" && resource.ResticSnapshotID != "" {
 			artifacts.ResticSnapshotID = resource.ResticSnapshotID
@@ -594,6 +644,53 @@ func reconstructBootstrapProbe(identity Identity, byStage map[Stage]ObservedReso
 		phase: phase, outcome: outcome, identity: identity,
 		artifacts: Artifacts{BootstrapProbeJob: job.Name},
 	}
+}
+
+func reconstructRepositoryHelper(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
+	if len(byStage) != 1 {
+		reasons = append(reasons, "repository-state pipeline must contain exactly one helper Job before sequencing is enabled")
+	}
+	var stage Stage
+	var job ObservedResource
+	for observedStage, resource := range byStage {
+		stage, job = observedStage, resource
+	}
+	active, completed := repositoryPhases(stage)
+	if active == "" {
+		reasons = append(reasons, fmt.Sprintf("unsupported repository-state stage %q", stage))
+	}
+	if len(reasons) > 0 {
+		return NeedsAttention(identity.SourcePVC, reasons...)
+	}
+	phase, outcome := active, OutcomeUnknown
+	if job.JobComplete {
+		phase = completed
+		outcome = runnerOutcome(job.JobSucceeded)
+	}
+	return State{
+		phase: phase, outcome: outcome, identity: identity,
+		artifacts: Artifacts{RepositoryJob: job.Name},
+	}
+}
+
+func repositoryPhases(stage Stage) (Phase, Phase) {
+	switch stage {
+	case StageRepositoryInspect:
+		return PhaseRepositoryInspectActive, PhaseRepositoryInspectCompleted
+	case StageRepositoryInit:
+		return PhaseRepositoryInitActive, PhaseRepositoryInitCompleted
+	case StageRepositoryCommit:
+		return PhaseRepositoryCommitActive, PhaseRepositoryCommitCompleted
+	case StageRetention:
+		return PhaseRetentionActive, PhaseRetentionCompleted
+	default:
+		return "", ""
+	}
+}
+
+func isRepositoryStage(stage Stage) bool {
+	active, _ := repositoryPhases(stage)
+	return active != ""
 }
 
 func reconstructRestore(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
@@ -743,7 +840,7 @@ func kindForStage(stage Stage) ResourceKind {
 		return ResourceSnapshot
 	case StageClone, StageVerificationVolume:
 		return ResourcePVC
-	case StageBackup, StageVerification, StageRestore, StageBootstrapProbe:
+	case StageBackup, StageVerification, StageRestore, StageBootstrapProbe, StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRetention:
 		return ResourceJob
 	default:
 		return ""

@@ -16,11 +16,17 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/orchestrator"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "repository-state" {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		os.Exit(repositorystate.RunFromEnvironment(ctx, os.LookupEnv, ""))
+	}
 	cfg, err := config.Load(os.Args[1:], os.LookupEnv)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {

@@ -29,14 +29,16 @@ type PipelineResourceDescription struct {
 }
 
 type PipelineMetadataDescription struct {
-	SourcePVC        string
-	PipelineID       string
-	Operation        pipeline.Operation
-	Stage            pipeline.Stage
-	SnapshotName     string
-	ClonePVCName     string
-	RestorePVCName   string
-	ResticSnapshotID string
+	SourcePVC         string
+	PipelineID        string
+	Operation         pipeline.Operation
+	Stage             pipeline.Stage
+	SnapshotName      string
+	ClonePVCName      string
+	RestorePVCName    string
+	ResticSnapshotID  string
+	RepositoryRequest string
+	RepositoryImage   string
 }
 
 type ObjectReferenceDescription struct {
@@ -56,6 +58,7 @@ type RunnerDescription struct {
 	InitContainers        int
 	ContainerCount        int
 	Name                  string
+	Image                 string
 	Command               []string
 	Args                  []string
 	Environment           []EnvironmentDescription
@@ -71,6 +74,8 @@ type EnvironmentDescription struct {
 	SecretKeyRefKey  string
 	FromSecretKey    bool
 	OtherValueSource bool
+	FieldRef         bool
+	FieldPath        string
 }
 
 type PVCVolumeDescription struct {
@@ -177,6 +182,13 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 			issues = append(issues, fmt.Sprintf("Pod template label %s=%q, expected Job label value %q", key, actual, expected))
 		}
 	}
+	if isRepositoryStateStage(metadata.Stage) {
+		for _, key := range []string{AnnotationRepositoryStateInput, AnnotationRepositoryStateImage} {
+			if actual, expected := job.Spec.Template.Annotations[key], job.Annotations[key]; actual != expected {
+				issues = append(issues, fmt.Sprintf("Pod template annotation %s=%q, expected Job annotation value %q", key, actual, expected))
+			}
+		}
+	}
 
 	complete, succeeded := JobCompletion(job.Status)
 	runner := &RunnerDescription{
@@ -203,6 +215,7 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 	if len(job.Spec.Template.Spec.Containers) == 1 {
 		container := job.Spec.Template.Spec.Containers[0]
 		runner.Name = container.Name
+		runner.Image = container.Image
 		runner.Command = append([]string(nil), container.Command...)
 		runner.Args = append([]string(nil), container.Args...)
 		runner.PVCVolumes = append([]PVCVolumeDescription(nil), volumes...)
@@ -215,7 +228,12 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 				described.SecretKeyRefKey = environment.ValueFrom.SecretKeyRef.Key
 			}
 			if environment.ValueFrom != nil && environment.ValueFrom.SecretKeyRef == nil {
-				described.OtherValueSource = true
+				if environment.ValueFrom.FieldRef != nil {
+					described.FieldRef = true
+					described.FieldPath = environment.ValueFrom.FieldRef.FieldPath
+				} else {
+					described.OtherValueSource = true
+				}
 			}
 			runner.Environment = append(runner.Environment, described)
 		}
@@ -289,7 +307,18 @@ func describePipelineMetadata(object metav1.Object) (PipelineMetadataDescription
 		Operation: pipeline.Operation(labels[LabelOperation]), Stage: pipeline.Stage(labels[LabelStage]),
 		SnapshotName: snapshotName, ClonePVCName: clonePVCName,
 		RestorePVCName: restorePVCName, ResticSnapshotID: resticSnapshotID,
+		RepositoryRequest: annotations[AnnotationRepositoryStateInput],
+		RepositoryImage:   annotations[AnnotationRepositoryStateImage],
 	}, issues
+}
+
+func isRepositoryStateStage(stage pipeline.Stage) bool {
+	switch stage {
+	case pipeline.StageRepositoryInspect, pipeline.StageRepositoryInit, pipeline.StageRepositoryCommit, pipeline.StageRetention:
+		return true
+	default:
+		return false
+	}
 }
 
 func describeRelationship(labels, annotations map[string]string, labelKey, annotationKey string) (string, []string) {

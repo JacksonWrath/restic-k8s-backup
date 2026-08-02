@@ -14,8 +14,8 @@ as current behavior.
 
 The approved repository-durable recovery rollout is tracked in
 [REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
-Its phase table distinguishes the schema-only foundation described here from
-later runner and lifecycle changes.
+Its phase table distinguishes the implemented schema/helper foundation from
+later data-path lifecycle changes.
 
 ---
 
@@ -37,11 +37,8 @@ The project layout separates the Go implementation from the deployment configura
 * **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, one concrete state representation with a copied artifact view, validated resource-graph reconstruction, durable finalization records, cleanup-only state, and in-process advancement after successful API mutations.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
 * **[internal/restic](../internal/restic)**: Owns embedded runner scripts, one canonical immutable contract per runner stage, typed backup/verification/restore/bootstrap-probe Job builders and their shared renderer, discovery validation against those same contracts, and the stage-aware structured result protocol.
-* **[internal/repository](../internal/repository)**: Owns the schema-only
-  repository-recovery foundation: validated scope/source identity, centralized
-  v2 and registered-legacy locators, canonical version-1 records and commit
-  hashes, typed snapshot tags, legacy collision detection, and path/symlink
-  rejection. The current runner does not read or write these records yet.
+* **[internal/repository](../internal/repository)**: Owns validated scope/source identity, centralized v2 and registered-legacy locators, canonical version-1 records and commit hashes, typed snapshot tags, legacy collision detection, and path/symlink rejection.
+* **[internal/repositorystate](../internal/repositorystate)**: Owns the structured repository helper command: canonical requests and results, typed Restic JSON parsing, exact identity checks, create-only immutable publication, atomic `HEAD.json` replacement and readback, initialization intents, writer locks, and retention-plan records.
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
 * **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 
@@ -71,10 +68,11 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--cluster-name`: Host/cluster identifier tagged on snapshots.
 - `--repository-scope`: Stable lowercase DNS-1123 backup-domain identifier for
   repository recovery. It defaults to `cluster-name` only when that value is a
-  valid scope. The current schema-only rollout validates and carries the value
-  but does not switch runner repository paths or recovery selection yet.
+  valid scope. Repository-state helpers use the value in their canonical
+  identity, while normal data-path runners have not switched repository paths
+  or recovery selection yet.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
-- `--max-concurrent-jobs`: Maximum active Restic backup, verification, restore, and bootstrap-probe Jobs. Jobs discovered before PVC filtering during restart count toward the same capacity.
+- `--max-concurrent-jobs`: Maximum active backup, verification, restore, bootstrap-probe, repository inspection, initialization, commit, and retention Jobs. Jobs discovered before PVC filtering during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
 - `--restore-only`: Skips regular backups, processes explicit restore triggers, and runs non-backup bootstrap eligibility probes for untriggered state-less PVCs.
 - `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It inventories and preflights the full scope, then deletes owned runners/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and target-namespace runner credential Secrets in dependency order. Stable managed NFS infrastructure is last and is removed only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched. The operator-owned source password Secret is never removed.
@@ -90,32 +88,42 @@ labels (maximum 63 bytes), PVC uses a lowercase DNS-1123 subdomain (maximum
 lowercase Restic IDs. The Jsonnet `repositoryScope` field renders the matching
 CLI flag and follows the same cluster-name default.
 
-### Schema-only durable recovery rollout
+### Structured repository-state rollout boundary
 
-The first durable-recovery implementation slice deliberately does not change
-runner behavior. `internal/repository` can construct and strictly validate the
-approved `repository.json`, initialization intent, commit, `HEAD.json`, writer
-lock, and retention-maintenance records, but no Kubernetes Job writes them in
-this release slice. Canonical readers reject unknown versions and fields,
-duplicate or noncanonical JSON, unsupported enums, partial IDs, contradictory
-acceptance/verification modes, and mismatched HEAD/commit hashes.
+The repository-state helper and its Kubernetes Job contracts are implemented,
+but the normal backup/restore lifecycle has not switched to them yet. The
+`repository-state` subcommand accepts one canonical JSON request from a fixed
+environment variable, resolves the repository only through
+`internal/repository`, invokes Restic directly from Go, and writes a strict
+structured termination result. Supported operations are inspection, v2
+initialization, accepted-snapshot commit, and retention planning. Existing
+normal backup Jobs still use the legacy flat repository path and their prior
+initialization/retention behavior until Phases 3 and 4 sequence the new stages.
+
+Mutating helper operations use an atomic create-only writer-lock directory.
+Immutable intent, identity, commit, and maintenance records are published with
+same-directory temporary files, flushes, and create-only links. `HEAD.json` is
+replaced by same-directory atomic rename, flushed, and read back with the exact
+identity, canonical commit hash, full Restic repository ID, full snapshot ID,
+and typed tags. An unresolved or unreadable lock fails closed and is never
+broken by age. A restart can observe old or new HEAD; orphan commits remain
+audit evidence and are never selected by filename or time.
 
 The centralized locator calculates new v2 paths as
 `restic-k8s-backup/v2/<scope>/<namespace>/<pvc>` and registered legacy paths as
 the calculated flat `<namespace>-<pvc>` repository plus v2 metadata. It never
 accepts a path from a record. Existing path components can be checked for
 symlinks before filesystem access, and scope-wide legacy inventory reports all
-logical identities sharing a flat physical path. Switching runners to these
-paths and records belongs to the structured repository-state phase; until that
-phase lands, the current flat repositories and current bootstrap behavior
-remain the implementation.
+logical identities sharing a flat physical path. Switching the data-path
+lifecycle to these records belongs to later sequencing phases; current
+bootstrap recovery behavior is unchanged.
 
 ### Pipeline Vocabulary
 
 The metadata and state packages use exact typed values:
 
 - Operations: `backup`, `restore`, `bootstrap-restore`, and `bootstrap-probe`.
-- Stages: `snapshot`, `clone`, `backup`, `verify-restore`, `verify`, `restore`, `bootstrap-probe`, `nfs`, and `credentials`.
+- Stages: `snapshot`, `clone`, `backup`, `verify-restore`, `verify`, `restore`, `bootstrap-probe`, `repository-inspect`, `repository-initialize`, `repository-commit`, `retention`, `nfs`, and `credentials`.
 - Runner observations: `terminal-succeeded`, `terminal-failed`, `still-active`, and `observation-failed`.
 
 Verification stages belong to a `backup` operation. A matching durable finalization record closes remaining resources into `cleanup-only`; that state can delete validated evidence but cannot create another runner.
@@ -140,9 +148,11 @@ For each supported stage, that contract defines the container and script,
 command, restart and retry policy, PVC roles and mounts, read-only settings,
 credential reference, and selector/result requirements. Typed Job builders
 render from it, while discovery validates an existing Job against the same
-contract before reattachment. Mutable deployment choices that do not change
-workflow identity, such as the current image default or retention values, are
-deliberately excluded from resumption compatibility.
+contract before reattachment. Repository-state discovery additionally
+requires the exact immutable image, canonical request annotation/environment,
+fixed command and mount, Job-name input, Job-controller UID downward-API
+field, and credential reference. Data-path image defaults and retention values
+remain mutable compatibility choices for pre-Phase-3 resumption.
 
 ### Upgrade boundary for legacy pipeline resources
 
@@ -178,7 +188,7 @@ Manifest creation is handled declaratively using Jsonnet. The library in [jsonne
 - The **ServiceAccount** and associated **ClusterRole** / **ClusterRoleBinding** detailing least-privilege API permissions required (PVCs, Secrets, Pod logs, Jobs, VolumeSnapshots).
 - The **CronJob** resource that executes the orchestrator container on the specified schedule, feeding in the customized flags and tracking execution runs via the Downward API `JOB_NAME` environment variable.
 
-The CronJob keeps `spec.concurrencyPolicy: Forbid` so scheduled orchestrator runs do not overlap. Within a run, active-runner inventory precedes PVC selection and restore-only filtering. The scheduler counts every active backup, verification, restore, and bootstrap-probe Job, including work for a disabled or missing source PVC. Existing Jobs are observed rather than terminated if they already exceed a reduced limit, and no new runner starts until capacity is available. A Pending timeout or failed API observation is non-terminal: capacity remains reserved and queued dispatch stops for that run.
+The CronJob keeps `spec.concurrencyPolicy: Forbid` so scheduled orchestrator runs do not overlap. Within a run, active-runner inventory precedes PVC selection and restore-only filtering. The scheduler counts every active data-path and repository-state Job, including work for a disabled or missing source PVC. Existing Jobs are observed rather than terminated if they already exceed a reduced limit, and no new runner starts until capacity is available. A Pending timeout or failed API observation is non-terminal: capacity remains reserved and queued dispatch stops for that run.
 
 ### Stable NFS Infrastructure
 
@@ -214,6 +224,14 @@ new version in the environment's `resticImage` field, render and review the
 manifests, and run the Go checks plus the minikube smoke scenario. Change the
 library and CLI defaults only after that version is accepted for all new
 deployments; floating tags such as `latest` are not supported defaults.
+
+The project image now also bundles Restic 0.18.1 for repository-state Jobs and
+for the minikube data runners. Its Restic source image, Go builder image, and
+Alpine runtime image use explicit version tags in `Dockerfile`; maintaining
+base-image digests is intentionally not required. Repository-state Job builders
+accept only an image digest or immutable semantic-version tag (`local` is
+reserved for the minikube harness), and discovery requires the exact image
+recorded with the canonical request.
 
 ### Automatic Initialization
 When a backup Job is created, it checks whether a restic repository already exists under the corresponding subfolder on the NFS target. If missing, it initializes the repository (`restic init`) before backing up data.

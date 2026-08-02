@@ -11,6 +11,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'cmd/**/*.go'
+      - 'internal/**'
   workflow_dispatch:
 
 env:

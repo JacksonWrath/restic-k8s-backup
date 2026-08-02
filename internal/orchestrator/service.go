@@ -144,6 +144,9 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	if state.Phase() == pipeline.PhaseCleanupOnly {
 		return o.reconcileFinalizedCleanup(ctx, pvc, state)
 	}
+	if state.RepositoryStage() != "" {
+		return o.reconcileRepositoryHelper(ctx, pvc, state)
+	}
 	if pipeline.IsRestoreOperation(state.Identity().Operation) {
 		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
 			operation: state.Identity().Operation,
@@ -166,6 +169,41 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 		return o.reconcileBootstrapProbe(ctx, pvc, state)
 	}
 	return o.reconcileBackup(ctx, pvc, state)
+}
+
+func (o *Orchestrator) reconcileRepositoryHelper(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
+	stage := state.RepositoryStage()
+	jobName := state.Artifacts().RepositoryJob
+	if state.ActiveRunner() {
+		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, jobName)
+		if err != nil {
+			return err
+		}
+		state = state.RunnerCompleted(jobSucceeded)
+	}
+
+	result, err := o.readRunnerResult(ctx, pvc.Namespace, jobName, "repository-state", stage)
+	if err != nil {
+		return err
+	}
+	if state.Outcome() != pipeline.OutcomeSucceeded || result.Outcome == pipeline.OutcomeNeedsAttention || result.Outcome == pipeline.OutcomeFailed {
+		detail := strings.TrimSpace(result.Detail)
+		if detail == "" {
+			detail = fmt.Sprintf("repository-state runner returned outcome %q", result.Outcome)
+		}
+		return fmt.Errorf("repository-state Job %s for PVC %s needs attention: %s", jobName, pvc.Name, detail)
+	}
+
+	o.logger.Info(
+		"repository-state Job completed; preserving terminal evidence for the next durable lifecycle phase",
+		"namespace", pvc.Namespace,
+		"pvc", pvc.Name,
+		"pipelineID", state.Identity().PipelineID,
+		"stage", stage,
+		"job", jobName,
+		"repositoryStatus", result.RepositoryStatus,
+	)
+	return nil
 }
 
 func (o *Orchestrator) reconcileFinalizedCleanup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {

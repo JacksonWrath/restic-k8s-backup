@@ -7,12 +7,14 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	corev1 "k8s.io/api/core/v1"
 )
 
 // DiscoveredRunnerContract identifies the immutable workflow relationships a
 // previously created runner must prove before the orchestrator reattaches to
-// it. It deliberately excludes mutable defaults such as image and retention.
+// it. Data-runner image and retention defaults remain mutable compatibility
+// choices; repository-state image and structured input are exact contracts.
 type DiscoveredRunnerContract struct {
 	Stage               pipeline.Stage
 	Namespace           string
@@ -20,6 +22,10 @@ type DiscoveredRunnerContract struct {
 	ClonePVCName        string
 	VerificationPVCName string
 	ResticSnapshotID    string
+	Image               string
+	RepositoryRequest   string
+	JobName             string
+	PipelineID          string
 }
 
 // ValidateDiscoveredRunner checks the stage behavior and immutable PVC,
@@ -55,8 +61,12 @@ func ValidateDiscoveredRunner(runner *kube.RunnerDescription, contract Discovere
 	if !slices.Equal(runner.Command, stageContract.command) {
 		issues = append(issues, fmt.Sprintf("runner command is %q, expected %s", runner.Command, strings.Join(stageContract.command, " ")))
 	}
-	if len(runner.Args) != 1 || runner.Args[0] != stageContract.script {
-		issues = append(issues, fmt.Sprintf("runner script does not match the known %q stage contract", contract.Stage))
+	if !slices.Equal(runner.Args, stageContract.args) {
+		if stageContract.repositoryState {
+			issues = append(issues, fmt.Sprintf("runner args do not match the known %q stage contract", contract.Stage))
+		} else {
+			issues = append(issues, fmt.Sprintf("runner script does not match the known %q stage contract", contract.Stage))
+		}
 	}
 
 	environment := make(map[string]kube.EnvironmentDescription, len(runner.Environment))
@@ -66,6 +76,12 @@ func ValidateDiscoveredRunner(runner *kube.RunnerDescription, contract Discovere
 			continue
 		}
 		environment[variable.Name] = variable
+	}
+	if stageContract.repositoryState {
+		issues = append(issues, validateRepositoryStateEnvironment(runner, environment, contract, stageContract)...)
+		claims := map[role]string{roleNFS: kube.NFSClaimName}
+		issues = append(issues, validatePVCMounts(runner, stageContract.pvcs, claims)...)
+		return issues
 	}
 	issues = append(issues, validateLiteralEnvironment(environment, "TARGET_NS", contract.Namespace)...)
 	issues = append(issues, validateLiteralEnvironment(environment, "TARGET_PVC", contract.SourcePVCName)...)
@@ -93,12 +109,54 @@ func ValidateDiscoveredRunner(runner *kube.RunnerDescription, contract Discovere
 	return issues
 }
 
+func validateRepositoryStateEnvironment(runner *kube.RunnerDescription, environment map[string]kube.EnvironmentDescription, contract DiscoveredRunnerContract, stageContract runnerStageContract) []string {
+	issues := make([]string, 0)
+	if err := validateRepositoryStateImage(contract.Image); err != nil {
+		issues = append(issues, fmt.Sprintf("repository-state image is not immutable: %v", err))
+	}
+	request, err := repositorystate.ParseRequest([]byte(contract.RepositoryRequest))
+	if err != nil {
+		issues = append(issues, fmt.Sprintf("repository-state annotation is not a canonical request: %v", err))
+	} else if request.Operation.Stage() != contract.Stage || request.Namespace != contract.Namespace || request.PVC != contract.SourcePVCName || request.PipelineID != contract.PipelineID {
+		issues = append(issues, "repository-state request disagrees with Job workflow metadata")
+	}
+	if runner.Image != contract.Image {
+		issues = append(issues, fmt.Sprintf("repository-state image is %q, expected immutable image %q", runner.Image, contract.Image))
+	}
+	issues = append(issues, validateLiteralEnvironment(environment, repositorystate.InputEnvironment, contract.RepositoryRequest)...)
+	issues = append(issues, validateLiteralEnvironment(environment, repositorystate.MountRootEnvironment, stageContract.environment.repositoryMountPath)...)
+	issues = append(issues, validateLiteralEnvironment(environment, repositorystate.JobNameEnvironment, contract.JobName)...)
+	uid, found := environment[repositorystate.JobUIDEnvironment]
+	if !found {
+		issues = append(issues, "runner environment is missing "+repositorystate.JobUIDEnvironment)
+	} else if uid.Value != "" || !uid.FieldRef || uid.FieldPath != "metadata.labels['batch.kubernetes.io/controller-uid']" || uid.FromSecretKey || uid.OtherValueSource {
+		issues = append(issues, repositorystate.JobUIDEnvironment+" must use the Job controller UID downward-API label")
+	}
+	password, found := environment["RESTIC_PASSWORD"]
+	if !found {
+		issues = append(issues, "runner environment is missing RESTIC_PASSWORD")
+	} else if password.Value != "" || !password.FromSecretKey || password.OtherValueSource || password.FieldRef || password.SecretKeyRefName != stageContract.environment.credentialName || password.SecretKeyRefKey != stageContract.environment.credentialKey {
+		issues = append(issues, fmt.Sprintf("RESTIC_PASSWORD must use SecretKeyRef %s/%s", stageContract.environment.credentialName, stageContract.environment.credentialKey))
+	}
+	expectedNames := map[string]bool{
+		repositorystate.InputEnvironment: true, repositorystate.MountRootEnvironment: true,
+		repositorystate.JobNameEnvironment: true, repositorystate.JobUIDEnvironment: true,
+		"RESTIC_PASSWORD": true,
+	}
+	for name := range environment {
+		if !expectedNames[name] {
+			issues = append(issues, fmt.Sprintf("repository-state runner has unexpected environment variable %s", name))
+		}
+	}
+	return issues
+}
+
 func validateLiteralEnvironment(environment map[string]kube.EnvironmentDescription, name, expected string) []string {
 	variable, found := environment[name]
 	if !found {
 		return []string{fmt.Sprintf("runner environment is missing %s", name)}
 	}
-	if variable.FromSecretKey || variable.OtherValueSource || variable.Value != expected {
+	if variable.FromSecretKey || variable.OtherValueSource || variable.FieldRef || variable.Value != expected {
 		return []string{fmt.Sprintf("runner environment has %s=%q, expected literal %q", name, variable.Value, expected)}
 	}
 	return nil
