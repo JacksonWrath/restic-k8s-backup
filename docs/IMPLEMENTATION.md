@@ -18,6 +18,9 @@ Its phase table distinguishes the implemented schema, helper, and candidate
 acceptance lifecycle from later destructive retention and recovery changes.
 The retention-specific Phase 0-2 remediation is tracked in
 [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md).
+The completed review of the still-unimplemented retention, exact-recovery, and
+integrated-verification contract is recorded in
+[DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md](DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md).
 
 ---
 
@@ -109,7 +112,10 @@ forget, or prune. Retention authorization runs Restic's structured dry-run with
 one conjunctive typed source filter, normalizes and validates the complete
 keep/remove sets, and create-only publishes an immutable per-attempt intent.
 Destructive forget/prune, PVC projection, retry dispatch, and terminal Job
-cleanup remain disabled until Phase 4.
+cleanup remain disabled until Phase 4. Phase 4 will use the accepted commit ID
+as the automatic maintenance ID, execute one policy-free exact-ID forget
+invocation followed by a separate prune, and select no maintenance action by
+time or directory order.
 
 Mutating helper operations use an atomic create-only writer-lock directory.
 Immutable initialization/retention intents, identity, commit, and retention
@@ -132,7 +138,13 @@ attempt, and checks existing path components for symlinks before filesystem
 access. Old flat and obsolete pre-release repositories are unsupported and
 fail closed; there is no registration or migration path. Candidate backup and
 verification use the v2 locator. Bootstrap and declarative restore selection
-have not yet switched to repository HEAD; Phase 5 owns that recovery cutover.
+have not yet switched to repository HEAD or the durable restore-request
+contract; Phase 5 owns that recovery cutover.
+
+Phase 5 adds distinct read-only `repository-restore-resolve` and
+`repository-restore-validate` stages around the Restore Job. They do not exist
+in the current pipeline vocabulary yet; both will use strict structured helper
+requests/results, exact UID-bound reconstruction, and shared runner capacity.
 
 ### Retention remediation boundary
 
@@ -319,13 +331,22 @@ authorize a v2 candidate:
    `last-backup-*` fields and repository-inspection evidence, and creates no
    data-path or commit resource.
 3. In `--restore-only` mode, an untriggered state-less PVC still runs the
-   pre-Phase-6 `bootstrap-probe` Job against the live target. This probe consumes
+   pre-Phase-5 `bootstrap-probe` Job against the live target. This probe consumes
    capacity but never initializes or backs up a repository:
    - Missing repository: record `RepositoryMissing`, clean the probe, and skip without backup success.
    - Existing repository and empty PVC: record bootstrap eligibility, clean the probe, and start a new `bootstrap-restore` pipeline.
    - Existing repository and non-empty PVC: record `SafetyLockRejected`, clean the probe, and start no Restore Job.
    - Probe failure: durably record failure and do not restore.
 4. A validated explicit restore trigger is intentional and starts a `restore` operation directly in either normal or restore-only mode.
+
+The current pre-Phase-5 restore runner still resolves `latest` or a hexadecimal
+prefix inside its shell process, and the current failure path finalizes and
+cleans a failed Restore Job. Those behaviors are an explicit rollout gap, not
+the finished contract. Phase 5 replaces them with a source-PVC canonical
+restore request containing an exact full snapshot and repository/HEAD proof,
+exclusive target-Pod validation, exact post-restore revalidation, a durable
+post-restore source baseline, and preservation of failed or possibly partial
+restore evidence until a fresh operator request authorizes another attempt.
 
 ---
 
@@ -353,10 +374,18 @@ Restoration can be handled automatically, declaratively via annotations, or manu
 ### Manual CLI Restore (Fallback)
 1. **Create a Restore PVC**: Define and apply a target `PersistentVolumeClaim` (e.g., `app-restore-pvc`) with equivalent size to mount the restored data.
 2. **Deploy the Restore Job**: Run a one-off Kubernetes Job mounting the target Restore PVC and the managed NFS PVC in that namespace. Specify:
-   - `RESTIC_REPOSITORY` pointing to the exact target path (e.g., `/mnt/restic-nfs/<namespace>-<pvc-name>`).
+   - `RESTIC_REPOSITORY` pointing to the exact v2 Restic repository path (for example, `/mnt/restic-nfs/restic-k8s-backup/v2/<repository-scope>/<namespace>/<pvc>/repository`).
    - `RESTIC_PASSWORD` sourced from the namespace-local `backup-restic-credentials` Secret (or another explicitly provisioned Secret for a fully manual workflow).
-   - A shell command that runs `restic restore latest:/data --target /target` to restore the backed-up `/data` subtree directly onto the PVC root.
+   - A full 64-character snapshot ID obtained by validating
+     `metadata/repository.json`, `metadata/HEAD.json`, its named canonical
+     commit and hash, the Restic repository ID, and the snapshot's typed source
+     tags. Do not substitute raw Restic `latest`.
+   - A shell command that runs `restic restore <full-snapshot-id>:/data --target /target` to restore the backed-up `/data` subtree directly onto the PVC root.
 3. **Verify and Update Apps**:
    - Check the Job logs to verify restic completed successfully.
    - Delete the temporary Restore Job.
    - Configure application workloads to mount the newly restored PVC.
+
+This fallback bypasses orchestrator finalization and must not be treated as a
+durable source baseline. The declarative Phase 5 path is required before a
+subsequent automatic backup can rely on restore proof.

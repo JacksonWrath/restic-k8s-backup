@@ -141,6 +141,26 @@ repository and exact HEAD-based recovery remains assigned to Phase 5. Phase 5
 must update those scenarios to resolve and restore the exact committed HEAD
 before re-enabling them by default.
 
+The remaining-phase design audit adds mandatory change detectors before those
+phases can close:
+
+- Phase 4 covers deterministic automatic maintenance ID, explicit action
+  collision and selection, zero-removal success, one exact-ID forget followed
+  by separate prune, attempt-2 replanning under unchanged HEAD, disabled PVC
+  behavior, multiple actionable ledgers, projection conflicts, and every
+  destructive/publication crash boundary.
+- Phase 5 covers absent versus initialized versus incomplete versus committed
+  repositories for empty and non-empty targets in both modes; exact HEAD and
+  unique typed-prefix selection; resolve/validate helper proof and discovery;
+  exact success/failure status mapping; canonical restore-request publication;
+  partial request-matrix and replay rejection; active/terminating target Pod rejection;
+  bootstrap emptiness recheck; post-restore HEAD revalidation; failed partial
+  evidence preservation; and the first normal backup authorized by an exact
+  successful restore baseline.
+- Phase 6 runs these as default minikube scenarios, inspects canonical durable
+  bytes and full IDs, and exercises the recovery runbook without relying on log
+  text as the result oracle.
+
 The entrypoint is intentionally small. Files under
 [`jsonnet/environments/minikube/e2e`](../jsonnet/environments/minikube/e2e)
 separate configuration, reusable Kubernetes/wait/debug helpers, cluster

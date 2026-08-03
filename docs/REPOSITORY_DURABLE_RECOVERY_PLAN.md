@@ -20,7 +20,9 @@ through 2 were reopened and corrected by
 [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md).
 That remediation and its repository-wide checks are complete. Phase 4 is
 unblocked but has not started. [IMPLEMENTATION.md](IMPLEMENTATION.md)
-identifies the current code boundary.
+identifies the current code boundary. The remaining Phase 4-6 decision audit
+is complete in
+[DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md](DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md).
 
 ## Overall status
 
@@ -141,11 +143,13 @@ Phase 4 must execute one attempt in this order:
    identity, unexpected groups, unaccounted snapshots, or HEAD removal.
 5. Acquire the writer lock, revalidate unchanged exact HEAD, and create-only
    publish the immutable intent with canonical readback.
-6. Forget only full IDs in the intent removal set. Never rerun the policy as
-   the destructive command.
+6. Pass the sorted full IDs to one `restic forget` invocation without policy
+   flags or combined prune. Skip this invocation when the set is empty. Never
+   rerun the policy as the destructive command.
 7. Treat an already absent removal ID as reconciled; validate the typed source
    identity of every still-present removal ID before deleting it.
-8. Prune only after the exact forget set is reconciled.
+8. Run one separate prune after the exact forget set is reconciled, including
+   when the set was initially empty.
 9. Re-read identity, HEAD, commit, repository ID, and exact HEAD snapshot.
 10. Create-only publish and read back one terminal result, release the writer
     lock, project it to the source PVC, and only then delete the terminal Job.
@@ -153,18 +157,29 @@ Phase 4 must execute one attempt in this order:
 An intent without a result resumes the same maintenance ID and attempt. It
 never expands its removal set. A result closes that attempt permanently.
 Attempt 2 requires the canonical SHA-256 of a failed attempt-1 result and must
-retain the same source, accepted HEAD, policy, and filter. Success,
-incompleteness, or a missing result cannot authorize attempt 2.
+retain the same source, accepted HEAD, policy, and filter. It performs a new
+complete dry-run and publishes its own exact sets, which may differ after
+partial attempt-1 reconciliation. Success, incompleteness, a changed HEAD, or
+a missing result cannot authorize attempt 2.
 
 The source PVC projects maintenance ID, commit ID, attempt, start/completion,
 status, intent hash, and bounded failure text separately from `last-backup-*`.
-A failed attempt 1 makes the run fail and is retried before another scheduled
-backup for that PVC. A failed attempt 2 ends retries for that maintenance ID.
-Later schedules may accept new backups and create a new automatic maintenance
-action for the new commit. `--run-retention-maintenance=namespace/pvc` is the
-future explicit maintenance-only entry point: it creates no backup, resumes
-existing incomplete work first, and otherwise creates a new maintenance ID at
-attempt 1.
+It also leaves `last-attempt-*` unchanged. The automatic maintenance ID is the
+accepted commit/pipeline ID. A failed automatic attempt 1 makes the run fail
+and is retried before another scheduled backup for that enabled PVC. A failed
+attempt 2 ends retries for that maintenance ID. Later schedules may accept new
+backups and use the new commit as the new automatic maintenance ID.
+`--run-retention-maintenance=namespace/pvc` is the Phase 4 explicit
+maintenance-only entry point: it creates no backup, may target a disabled but
+existing PVC, resumes exactly one current-HEAD actionable action first, and
+otherwise creates a fresh non-colliding maintenance ID at attempt 1. Multiple
+actionable ledgers or any identity/projection contradiction fail closed; no
+path chooses a latest directory.
+
+An exact ledger can drive a replacement Job or terminal projection after
+source/HEAD validation, but it never authorizes adoption or deletion of an
+existing Kubernetes resource. Disabled PVCs observe existing Jobs and project
+terminal results but create no automatic maintenance Job.
 
 ## Cross-cutting invariants
 
@@ -278,11 +293,16 @@ attempt 1.
 
 - Sequence automatic retention after successful PVC finalization and pipeline
   cleanup.
-- Execute only the exact intent removal IDs and then prune.
+- Use the accepted commit as the deterministic automatic maintenance ID.
+- Execute the sorted exact intent removal IDs in one policy-free forget
+  invocation, then run prune separately even for a reconciled empty set.
 - Publish success/failure results and project them separately to the PVC.
 - Resume incomplete attempts; schedule attempt 2 only after a projected failed
   attempt 1.
-- Implement retry exhaustion, later scheduled-backup availability, and the
+- Replan attempt 2 under the unchanged action proof without changing attempt
+  1, and reject changed HEAD.
+- Implement retry exhaustion, disabled-source behavior, later
+  scheduled-backup availability, deterministic action selection, and the
   explicit maintenance-only CLI contract.
 
 ### Focused tests
@@ -292,6 +312,8 @@ attempt 1.
   boundary remain deterministic.
 - Failure never revokes backup acceptance or reruns that accepted backup.
 - Attempt 2 and explicit new action ordering are enforced.
+- Empty removal, multiple actionable ledger, disabled PVC, changed HEAD, and
+  terminal projection-conflict cases fail or complete exactly as specified.
 - Terminal Job cleanup requires exact PVC projection.
 
 ### Acceptance criteria
@@ -306,9 +328,32 @@ attempt 1.
 
 - Replace raw-latest bootstrap and declarative selection with structured
   identity, HEAD, commit, repository-ID, snapshot, and tag validation.
+- Implement the complete absent/initialized/committed/incomplete repository
+  state matrix for empty and non-empty targets in normal and restore-only mode.
 - Resolve declarative `latest` to exact HEAD before Restore Job creation.
-- Pass only a resolved full snapshot ID to restore runners.
-- Preserve empty-target safety and intentional exact-ID operator restore.
+- Resolve a hexadecimal selector by listing the exact typed source set and
+  requiring one full matching ID; allow typed non-HEAD selection only as an
+  explicit operator override.
+- Add concrete read-only `repository-restore-resolve` and
+  `repository-restore-validate` helper stages with strict source/repository/
+  HEAD-snapshot/selected-snapshot proofs and shared-capacity reconstruction.
+- Implement the exact resolve/validate success and fail-closed repository
+  statuses; no error status may select a fallback snapshot.
+- Atomically persist the canonical versioned restore request, request ID,
+  repository/HEAD proof, selection kind, and full snapshot ID before Job
+  creation; discovery must match the same bytes.
+- Enforce the trigger/request-ID/pending-request matrix and reject partial,
+  changed, replayed, or cross-operation requests.
+- Reject any other non-terminal Pod mounting the target. Recheck target
+  emptiness inside bootstrap restore immediately before mutation.
+- Pass only a resolved full snapshot ID to restore runners and revalidate the
+  original repository/HEAD/selected-snapshot proof in the validation stage
+  before terminal success projection.
+- Project an exact successful restore baseline separately from backup
+  acceptance so the next backup can proceed only while that proof still
+  matches current repository state.
+- Preserve failed/possibly partial restore Jobs, requests, and triggers; require
+  a fresh request ID for an operator-authorized retry.
 - Fail old flat, missing, malformed, contradictory, or incomplete repository
   state without initialization or fallback selection.
 
@@ -318,6 +363,9 @@ attempt 1.
 - Cluster-loss recovery succeeds without source-PVC history when v2 records
   and external prerequisites are valid.
 - Every ambiguity produces a specific no-mutation result.
+- A successful bootstrap restore does not claim a new backup but supplies the
+  exact source baseline required for the first post-recovery backup.
+- Neither an old trigger nor failed partial restore can replay automatically.
 
 ## Phase 6: Integrated verification and documentation
 
@@ -325,8 +373,10 @@ Run the local Go test, vet, race, and diff gates. Extend minikube coverage for
 fresh initialization, candidate-before-commit cluster loss, post-HEAD
 pre-finalization restart, verification failure, retention interruption and
 failure, separated formerly colliding sources, separated scopes, corrupt
-records, unsupported old repositories, and exact-ID recovery. Inspect
-canonical files and exact Restic IDs rather than log text.
+records, unsupported old repositories, the complete repository/target
+selection matrix, restore-request crash and replay boundaries, active-target
+mount rejection, post-bootstrap backup authorization, and exact-ID recovery.
+Inspect canonical files and exact Restic IDs rather than log text.
 
 Update `DESIGN.md`, `IMPLEMENTATION.md`, `TESTING.md`, the AI-authored README
 portion, and a recovery runbook without editing human-comment sections.
@@ -368,3 +418,4 @@ portion, and a recovery runbook without editing human-comment sections.
 | 2026-08-02 | 3 | Typed candidate, verification gate, atomic commit/HEAD, exact PVC finalization, and reconstruction completed | Phase 3 remediation plan and full Go/minikube evidence |
 | 2026-08-02 | Design remediation | Reopened retention decisions, blocked Phase 4, selected immutable per-attempt intent/result ledger, and removed unreleased compatibility work | [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md) |
 | 2026-08-02 | 0-2 | Retention remediation completed; exact immutable planning and recovery contracts are implemented and Phase 4 is unblocked | Full Go, vet, race, diff, and minikube smoke evidence recorded in [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md) |
+| 2026-08-02 | 4-6 design audit | Closed deterministic maintenance identity/selection, exact destructive command, recovery-state matrix, durable restore request/replay, target-use safety, and post-bootstrap source-baseline decisions | [DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md](DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md) |

@@ -132,7 +132,7 @@ ever replaced.
 - `maintenanceId` identifies one automatic or operator-requested maintenance
   action and uses the existing pipeline-ID lexical format while remaining a
   distinct type.
-- `attempt` is 1 or 2 within one automatic maintenance action.
+- `attempt` is 1 or 2 within one maintenance action.
 - An incomplete attempt resumes with the same maintenance ID and attempt.
 - A caught first-attempt failure may create attempt 2 on the next scheduled
   run only after the first result is projected to the PVC.
@@ -235,8 +235,8 @@ plan or a new removal set.
 ## PVC projection and retry decisions Phase 4 must implement
 
 The source PVC projects the latest attempted maintenance action separately from
-accepted backup fields. Final names may be adjusted during the contract edit,
-but the projection must include:
+accepted backup fields through the finalized `last-retention-*` names in
+`DESIGN.md`, including:
 
 - last retention maintenance ID;
 - last retention commit ID;
@@ -255,14 +255,15 @@ Rules:
 - A second terminal failure stops automatic retries for that maintenance ID,
   remains visibly failed, and does not revoke the accepted backup.
 - Scheduled backup availability after a second failure and the operator entry
-  point for a later explicit maintenance action must be decided explicitly in
-  `DESIGN.md`; Phase 4 may not infer either behavior while coding.
+  point for a later explicit maintenance action are finalized explicitly in
+  `DESIGN.md`; Phase 4 may not infer different behavior while coding.
 - A terminal Job is deleted only after its exact result is projected.
 - A PVC/repository/job contradiction becomes `NeedsAttention` and performs no
   retention mutation.
 
-The scheduled-backup and explicit-action decision is intentionally a remaining
-Phase 0 remediation gate. It must be closed before Workstream 1 completes.
+At plan creation, the scheduled-backup and explicit-action decision was a
+remaining Phase 0 remediation gate. The completed Workstream 1 contract in
+`DESIGN.md` closes it.
 
 ## Workstream tracking
 
@@ -471,7 +472,7 @@ After Workstream 1 identifies the exact removal set:
    unimplemented migration path.
 3. Remove collision inventory, registration CLI plans, downgrade gates, and
    compatibility-only tests when they have no remaining non-legacy caller.
-4. Remove gated legacy raw-`latest` recovery fixtures when Phase 6 replaces
+4. Remove gated legacy raw-`latest` recovery fixtures when Phase 5 replaces
    recovery selection; do not enable them in the interim.
 5. Keep fail-closed diagnostics for unexpected repository state concise and
    actionable.
