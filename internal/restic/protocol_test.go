@@ -182,12 +182,20 @@ func TestResultFromTerminationValidatesRepositoryStateResults(t *testing.T) {
 			message: `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `}`,
 		},
 		{
-			name: "retention planned", stage: pipeline.StageRetention, code: ExitCodeSuccess, status: repositorystate.StatusRetentionPlanned,
-			message: `{"version":1,"stage":"retention","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-planned","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `,"maintenanceStatus":"planned"}`,
+			name: "retention incomplete", stage: pipeline.StageRetention, code: ExitCodeSuccess, status: repositorystate.StatusRetentionIncomplete,
+			message: `{"version":1,"stage":"retention","outcome":"no-op","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-incomplete","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `,"maintenanceId":"` + commitID + `","maintenanceAttempt":1,"intentSha256":"` + hash + `"}`,
 		},
 		{
-			name: "legacy registration required", stage: pipeline.StageRepositoryInspect, code: ExitCodeFailure, status: repositorystate.StatusLegacyRegistrationRequired,
-			message: `{"version":1,"stage":"repository-inspect","outcome":"needs-attention","repositoryStatus":"legacy-registration-required"}`,
+			name: "retention succeeded", stage: pipeline.StageRetention, code: ExitCodeSuccess, status: repositorystate.StatusRetentionSucceeded,
+			message: `{"version":1,"stage":"retention","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-succeeded","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `,"maintenanceId":"` + commitID + `","maintenanceAttempt":1,"intentSha256":"` + hash + `","retentionStatus":"succeeded","retentionCompletedAt":"2026-08-02T12:10:00Z","postHeadGeneration":2,"postCommitSha256":"` + hash + `","postSnapshotId":"` + snapshotID + `","headSnapshotRediscovered":true}`,
+		},
+		{
+			name: "retention failed", stage: pipeline.StageRetention, code: ExitCodeFailure, status: repositorystate.StatusRetentionFailed,
+			message: `{"version":1,"stage":"retention","outcome":"failed","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-failed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `,"maintenanceId":"` + commitID + `","maintenanceAttempt":1,"intentSha256":"` + hash + `","retentionStatus":"failed","retentionCompletedAt":"2026-08-02T12:10:00Z","retentionError":"forget failed"}`,
+		},
+		{
+			name: "repository state missing", stage: pipeline.StageRepositoryInspect, code: ExitCodeFailure, status: repositorystate.StatusRepositoryStateMissing,
+			message: `{"version":1,"stage":"repository-inspect","outcome":"needs-attention","repositoryStatus":"repository-state-missing"}`,
 		},
 		{
 			name: "contradictory", stage: pipeline.StageRepositoryCommit, code: ExitCodeFailure, status: repositorystate.StatusContradictory,

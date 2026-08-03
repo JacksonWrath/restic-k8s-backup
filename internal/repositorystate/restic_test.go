@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 )
 
 func TestExecResticReadOperationsDoNotAcquireRepositoryLocks(t *testing.T) {
@@ -55,6 +57,46 @@ esac
 	for index := range want {
 		if lines[index] != want[index] {
 			t.Fatalf("captured arguments[%d] = %q, want %q", index, lines[index], want[index])
+		}
+	}
+}
+
+func TestExecResticRetentionPlanUsesOneConjunctiveFilterAndDryRun(t *testing.T) {
+	directory := t.TempDir()
+	binary := filepath.Join(directory, "restic-test")
+	argumentsPath := filepath.Join(directory, "arguments")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" > "$RESTIC_TEST_ARGUMENTS"
+printf '[{"tags":null,"host":"","paths":null,"keep":[{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","tags":["restic-k8s-backup:v1","scope:homelab-primary","namespace:apps","pvc:data","pipeline:20260802t120000.000000000z-0123456789abcdef"]}],"remove":[]}]\n'
+`
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RESTIC_TEST_ARGUMENTS", argumentsPath)
+	source := repository.Source{Scope: "homelab-primary", Namespace: "apps", PVC: "data"}
+	tags, err := repository.SnapshotSourceTags(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := (ExecRestic{Binary: binary}).RetentionPlan(context.Background(), "/repository", repository.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4}, tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || len(groups[0].Keep) != 1 {
+		t.Fatalf("parsed retention groups = %#v", groups)
+	}
+	arguments, err := os.ReadFile(argumentsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(arguments)
+	for _, want := range []string{
+		"forget --dry-run --json --group-by  --tag restic-k8s-backup:v1,scope:homelab-primary,namespace:apps,pvc:data",
+		"--keep-daily 7", "--keep-weekly 4",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("retention arguments %q do not contain %q", got, want)
 		}
 	}
 }

@@ -15,6 +15,7 @@ import (
 )
 
 const repositoryJobPipelineID = "20260802t120000.000000000z-0123456789abcdef"
+const testPipelineIDThree = "20260802t130000.000000000z-fedcba9876543210"
 
 func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 	t.Parallel()
@@ -202,6 +203,60 @@ func TestRepositoryStateBuilderRejectsUnsupportedImagePins(t *testing.T) {
 	}
 }
 
+func TestRetentionDiscoveryRejectsChangedCanonicalAuthorization(t *testing.T) {
+	request := repositoryStateRequests(t)[3]
+	metadata := kube.MetadataBuilder{}.Build(
+		pipeline.Identity{SourcePVC: request.PVC, PipelineID: request.PipelineID, Operation: pipeline.OperationBackup},
+		pipeline.StageRetention, kube.Relationships{},
+	)
+	job, err := BuildRepositoryStateJob(RepositoryStateJob{RunnerJob: RunnerJob{
+		Name: "repository-state-job", Namespace: request.Namespace, Image: "example.test/runner:v1.2.3",
+		Metadata: metadata, TargetPVC: request.PVC,
+	}, Request: request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInput := job.Annotations[kube.AnnotationRepositoryStateInput]
+	mutations := map[string]func(*repositorystate.RetentionInput){
+		"policy":        func(input *repositorystate.RetentionInput) { input.Policy.KeepDaily++ },
+		"HEAD proof":    func(input *repositorystate.RetentionInput) { input.HEADGeneration++ },
+		"repository ID": func(input *repositorystate.RetentionInput) { input.RepositoryID = strings.Repeat("d", 64) },
+		"snapshot ID":   func(input *repositorystate.RetentionInput) { input.SnapshotID = strings.Repeat("e", 64) },
+		"maintenance ID": func(input *repositorystate.RetentionInput) {
+			input.MaintenanceID = repository.MaintenanceID(testPipelineIDThree)
+		},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			changed := request
+			input := *request.Retention
+			changed.Retention = &input
+			mutate(changed.Retention)
+			if name == "maintenance ID" {
+				changed.PipelineID = string(changed.Retention.MaintenanceID)
+			}
+			changedBytes, err := repositorystate.MarshalRequest(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutatedJob := job.DeepCopy()
+			for index := range mutatedJob.Spec.Template.Spec.Containers[0].Env {
+				if mutatedJob.Spec.Template.Spec.Containers[0].Env[index].Name == repositorystate.InputEnvironment {
+					mutatedJob.Spec.Template.Spec.Containers[0].Env[index].Value = string(changedBytes)
+				}
+			}
+			issues := ValidateDiscoveredRunner(describeRunnerForContract(mutatedJob), DiscoveredRunnerContract{
+				Stage: pipeline.StageRetention, Namespace: request.Namespace, SourcePVCName: request.PVC,
+				Image: job.Annotations[kube.AnnotationRepositoryStateImage], RepositoryRequest: wantInput,
+				JobName: job.Name, PipelineID: request.PipelineID,
+			})
+			if !containsIssue(issues, repositorystate.InputEnvironment) {
+				t.Fatalf("discovery accepted changed %s: %v", name, issues)
+			}
+		})
+	}
+}
+
 func repositoryStateRequests(t *testing.T) []repositorystate.Request {
 	t.Helper()
 	createdAt := repository.Timestamp("2026-08-02T12:00:00Z")
@@ -227,7 +282,12 @@ func repositoryStateRequests(t *testing.T) []repositorystate.Request {
 	commitRequest.Operation, commitRequest.Commit, commitRequest.ExpectedHEAD = repositorystate.OperationCommit, &commit, &repositorystate.ExpectedHEAD{Generation: 0}
 	retention := base
 	retention.Operation = repositorystate.OperationRetention
-	retention.Retention = &repositorystate.RetentionInput{CommitID: repositoryJobPipelineID, Attempt: 1, StartedAt: acceptedAt}
+	retention.Retention = &repositorystate.RetentionInput{
+		MaintenanceID: repository.MaintenanceID(repositoryJobPipelineID), Attempt: 1, StartedAt: acceptedAt,
+		RepositoryID: strings.Repeat("a", 64), HEADGeneration: 1, CommitID: repositoryJobPipelineID,
+		CommitSHA256: strings.Repeat("c", 64), SnapshotID: snapshotID,
+		Policy: repository.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4},
+	}
 	return []repositorystate.Request{inspect, initialize, commitRequest, retention}
 }
 
@@ -287,6 +347,11 @@ func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {
 	for _, forbidden := range []string{"restic forget", "restic prune", "restic init"} {
 		if strings.Contains(backup, forbidden) {
 			t.Errorf("candidate backup script contains pre-acceptance mutation %q", forbidden)
+		}
+	}
+	for _, removedCompatibilityTag := range []string{`--tag "$TARGET_NS"`, `--tag "$TARGET_PVC"`} {
+		if strings.Contains(backup, removedCompatibilityTag) {
+			t.Errorf("candidate backup script still writes raw compatibility tag %q", removedCompatibilityTag)
 		}
 	}
 	if strings.Contains(backup, "RESTORE_ONLY") {

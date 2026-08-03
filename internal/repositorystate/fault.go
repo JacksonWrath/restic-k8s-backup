@@ -12,6 +12,12 @@ const (
 	FaultAfterHEADRename      FaultPoint = "after-head-rename"
 	FaultDuringReadback       FaultPoint = "during-readback"
 	FaultDuringLockCleanup    FaultPoint = "during-lock-cleanup"
+	FaultBeforeIntentPublish  FaultPoint = "before-retention-intent-publish"
+	FaultAfterIntentPublish   FaultPoint = "after-retention-intent-publish"
+	FaultDuringIntentReadback FaultPoint = "during-retention-intent-readback"
+	FaultBeforeResultPublish  FaultPoint = "before-retention-result-publish"
+	FaultAfterResultPublish   FaultPoint = "after-retention-result-publish"
+	FaultDuringResultReadback FaultPoint = "during-retention-result-readback"
 )
 
 type FaultInjector func(FaultPoint) error

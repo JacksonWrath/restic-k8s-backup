@@ -12,13 +12,16 @@ const ResultVersion = 1
 type Status string
 
 const (
-	StatusRepositoryMissing          Status = "repository-missing"
-	StatusInitialized                Status = "initialized"
-	StatusCommitted                  Status = "committed"
-	StatusLegacyRegistrationRequired Status = "legacy-registration-required"
-	StatusRepositoryStateMissing     Status = "repository-state-missing"
-	StatusContradictory              Status = "contradictory"
-	StatusRetentionPlanned           Status = "retention-planned"
+	StatusRepositoryMissing      Status = "repository-missing"
+	StatusInitialized            Status = "initialized"
+	StatusCommitted              Status = "committed"
+	StatusRepositoryStateMissing Status = "repository-state-missing"
+	StatusContradictory          Status = "contradictory"
+	StatusRetentionPlanRejected  Status = "retention-plan-rejected"
+	StatusRetentionIncomplete    Status = "retention-incomplete"
+	StatusRetentionSucceeded     Status = "retention-succeeded"
+	StatusRetentionFailed        Status = "retention-failed"
+	StatusRetentionContradictory Status = "retention-contradictory"
 )
 
 type Result struct {
@@ -41,7 +44,16 @@ type Result struct {
 	VerificationCompletedAt                 string                             `json:"verificationCompletedAt,omitempty"`
 	LatestSuccessfulVerificationCommitID    string                             `json:"latestSuccessfulVerificationCommitId,omitempty"`
 	LatestSuccessfulVerificationCompletedAt string                             `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
-	MaintenanceStatus                       string                             `json:"maintenanceStatus,omitempty"`
+	MaintenanceID                           repository.MaintenanceID           `json:"maintenanceId,omitempty"`
+	MaintenanceAttempt                      int                                `json:"maintenanceAttempt,omitempty"`
+	IntentSHA256                            string                             `json:"intentSha256,omitempty"`
+	RetentionStatus                         repository.RetentionResultStatus   `json:"retentionStatus,omitempty"`
+	RetentionCompletedAt                    string                             `json:"retentionCompletedAt,omitempty"`
+	RetentionError                          string                             `json:"retentionError,omitempty"`
+	PostHEADGeneration                      uint64                             `json:"postHeadGeneration,omitempty"`
+	PostCommitSHA256                        string                             `json:"postCommitSha256,omitempty"`
+	PostSnapshotID                          string                             `json:"postSnapshotId,omitempty"`
+	HEADSnapshotRediscovered                *bool                              `json:"headSnapshotRediscovered,omitempty"`
 	Detail                                  string                             `json:"detail,omitempty"`
 }
 

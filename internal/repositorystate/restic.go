@@ -18,10 +18,67 @@ type Snapshot struct {
 	Tags     []string
 }
 
+type RetentionGroup struct {
+	Tags   []string
+	Host   string
+	Paths  []string
+	Keep   []Snapshot
+	Remove []Snapshot
+}
+
 type Restic interface {
 	Initialize(ctx context.Context, repositoryPath string) error
 	RepositoryID(ctx context.Context, repositoryPath string) (string, error)
 	Snapshots(ctx context.Context, repositoryPath string, snapshotID string) ([]Snapshot, error)
+	RetentionPlan(ctx context.Context, repositoryPath string, policy repository.RetentionPolicy, tags []string) ([]RetentionGroup, error)
+}
+
+func (r ExecRestic) RetentionPlan(ctx context.Context, repositoryPath string, policy repository.RetentionPolicy, tags []string) ([]RetentionGroup, error) {
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	if len(tags) == 0 {
+		return nil, fmt.Errorf("retention planning requires a non-empty conjunctive tag filter")
+	}
+	arguments := []string{"forget", "--dry-run", "--json", "--group-by", "", "--tag", strings.Join(tags, ",")}
+	if policy.KeepDaily > 0 {
+		arguments = append(arguments, "--keep-daily", fmt.Sprintf("%d", policy.KeepDaily))
+	}
+	if policy.KeepWeekly > 0 {
+		arguments = append(arguments, "--keep-weekly", fmt.Sprintf("%d", policy.KeepWeekly))
+	}
+	output, err := r.run(ctx, repositoryPath, arguments...)
+	if err != nil {
+		return nil, err
+	}
+	var raw []struct {
+		Tags  []string `json:"tags"`
+		Host  string   `json:"host"`
+		Paths []string `json:"paths"`
+		Keep  []struct {
+			ID   string   `json:"id"`
+			Tags []string `json:"tags"`
+		} `json:"keep"`
+		Remove []struct {
+			ID   string   `json:"id"`
+			Tags []string `json:"tags"`
+		} `json:"remove"`
+	}
+	if err := json.Unmarshal(output, &raw); err != nil {
+		return nil, fmt.Errorf("decode structured Restic retention plan: %w", err)
+	}
+	groups := make([]RetentionGroup, 0, len(raw))
+	for _, group := range raw {
+		converted := RetentionGroup{Tags: append([]string(nil), group.Tags...), Host: group.Host, Paths: append([]string(nil), group.Paths...)}
+		for _, snapshot := range group.Keep {
+			converted.Keep = append(converted.Keep, Snapshot{ID: snapshot.ID, Tags: append([]string(nil), snapshot.Tags...)})
+		}
+		for _, snapshot := range group.Remove {
+			converted.Remove = append(converted.Remove, Snapshot{ID: snapshot.ID, Tags: append([]string(nil), snapshot.Tags...)})
+		}
+		groups = append(groups, converted)
+	}
+	return groups, nil
 }
 
 type ExecRestic struct {

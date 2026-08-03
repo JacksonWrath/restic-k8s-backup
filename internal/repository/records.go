@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 )
 
@@ -72,42 +71,25 @@ func (r InitializationIntent) Validate() error {
 type AcceptanceMode string
 
 const (
-	AcceptancePipelinePolicy        AcceptanceMode = "pipeline-policy"
-	AcceptanceLegacyPVCFinalization AcceptanceMode = "legacy-pvc-finalization"
-	AcceptanceLegacyOperator        AcceptanceMode = "legacy-operator-selection"
+	AcceptancePipelinePolicy AcceptanceMode = "pipeline-policy"
 )
 
 type SnapshotIdentityVersion string
 
 const (
-	SnapshotIdentityTypedV1  SnapshotIdentityVersion = "typed-v1"
-	SnapshotIdentityLegacyV1 SnapshotIdentityVersion = "legacy-v1"
+	SnapshotIdentityTypedV1 SnapshotIdentityVersion = "typed-v1"
 )
 
 type VerificationStatus string
 
 const (
-	VerificationSucceeded         VerificationStatus = "succeeded"
-	VerificationNotRequired       VerificationStatus = "not-required"
-	VerificationNotRecordedLegacy VerificationStatus = "not-recorded-legacy"
+	VerificationSucceeded   VerificationStatus = "succeeded"
+	VerificationNotRequired VerificationStatus = "not-required"
 )
 
 type CommitVerification struct {
 	Status      VerificationStatus `json:"status"`
 	CompletedAt *Timestamp         `json:"completedAt"`
-}
-
-type RegistrationSource string
-
-const (
-	RegistrationSourcePVC      RegistrationSource = "source-pvc-finalization"
-	RegistrationSourceOperator RegistrationSource = "operator-selection"
-)
-
-type LegacyRegistration struct {
-	Source RegistrationSource `json:"source"`
-	Actor  *string            `json:"actor"`
-	Reason *string            `json:"reason"`
 }
 
 type Commit struct {
@@ -123,7 +105,7 @@ type Commit struct {
 	BackupCompletedAt       Timestamp               `json:"backupCompletedAt"`
 	AcceptedAt              Timestamp               `json:"acceptedAt"`
 	Verification            CommitVerification      `json:"verification"`
-	LegacyRegistration      *LegacyRegistration     `json:"legacyRegistration"`
+	LegacyRegistration      *struct{}               `json:"legacyRegistration"`
 }
 
 func (r Commit) source() Source {
@@ -170,7 +152,7 @@ func (r Commit) Validate() error {
 		if verificationTime.Before(backupTime) || verificationTime.After(acceptedTime) {
 			return fmt.Errorf("verification completedAt must be between backup completion and acceptance")
 		}
-	case VerificationNotRequired, VerificationNotRecordedLegacy:
+	case VerificationNotRequired:
 		if r.Verification.CompletedAt != nil {
 			return fmt.Errorf("verification status %q requires null completedAt", r.Verification.Status)
 		}
@@ -178,66 +160,19 @@ func (r Commit) Validate() error {
 		return fmt.Errorf("unsupported verification status %q", r.Verification.Status)
 	}
 
-	switch r.AcceptanceMode {
-	case AcceptancePipelinePolicy:
-		if r.SnapshotIdentityVersion != SnapshotIdentityTypedV1 {
-			return fmt.Errorf("pipeline commit requires snapshot identity %q", SnapshotIdentityTypedV1)
-		}
-		if r.BackupPipelineID == nil || *r.BackupPipelineID != r.CommitID {
-			return fmt.Errorf("pipeline commit IDs must equal the backup pipeline ID")
-		}
-		if r.Verification.Status == VerificationNotRecordedLegacy || r.LegacyRegistration != nil {
-			return fmt.Errorf("pipeline commit cannot contain legacy registration state")
-		}
-	case AcceptanceLegacyPVCFinalization:
-		if !strings.HasPrefix(r.CommitID, "registration-") {
-			return fmt.Errorf("legacy registration commit ID must use the registration- prefix")
-		}
-		if err := r.validateLegacyRegistration(RegistrationSourcePVC); err != nil {
-			return err
-		}
-		if r.BackupPipelineID == nil {
-			return fmt.Errorf("PVC-finalization registration requires backupPipelineId")
-		}
-	case AcceptanceLegacyOperator:
-		if !strings.HasPrefix(r.CommitID, "registration-") {
-			return fmt.Errorf("legacy registration commit ID must use the registration- prefix")
-		}
-		if err := r.validateLegacyRegistration(RegistrationSourceOperator); err != nil {
-			return err
-		}
-		if r.BackupPipelineID != nil {
-			return fmt.Errorf("operator registration requires null backupPipelineId")
-		}
-	default:
+	if r.AcceptanceMode != AcceptancePipelinePolicy {
 		return fmt.Errorf("unsupported acceptance mode %q", r.AcceptanceMode)
 	}
+	if r.SnapshotIdentityVersion != SnapshotIdentityTypedV1 {
+		return fmt.Errorf("pipeline commit requires snapshot identity %q", SnapshotIdentityTypedV1)
+	}
+	if r.BackupPipelineID == nil || *r.BackupPipelineID != r.CommitID {
+		return fmt.Errorf("pipeline commit IDs must equal the backup pipeline ID")
+	}
+	if r.LegacyRegistration != nil {
+		return fmt.Errorf("pipeline commit cannot contain legacy registration state")
+	}
 	return nil
-}
-
-func (r Commit) validateLegacyRegistration(expected RegistrationSource) error {
-	if r.SnapshotIdentityVersion != SnapshotIdentityLegacyV1 {
-		return fmt.Errorf("legacy registration requires snapshot identity %q", SnapshotIdentityLegacyV1)
-	}
-	if r.Verification.Status != VerificationNotRecordedLegacy {
-		return fmt.Errorf("legacy registration requires verification status %q", VerificationNotRecordedLegacy)
-	}
-	if r.LegacyRegistration == nil || r.LegacyRegistration.Source != expected {
-		return fmt.Errorf("legacy registration source must be %q", expected)
-	}
-	if expected == RegistrationSourcePVC {
-		if r.LegacyRegistration.Actor != nil || r.LegacyRegistration.Reason != nil {
-			return fmt.Errorf("PVC-finalization registration requires null actor and reason")
-		}
-		return nil
-	}
-	if r.LegacyRegistration.Actor == nil || r.LegacyRegistration.Reason == nil {
-		return fmt.Errorf("operator registration requires actor and reason")
-	}
-	if err := validatePrintable("registration actor", *r.LegacyRegistration.Actor, 1, MaxRegistrationActor); err != nil {
-		return err
-	}
-	return validatePrintable("registration reason", *r.LegacyRegistration.Reason, 1, MaxRegistrationReason)
 }
 
 type SuccessfulVerification struct {
@@ -387,7 +322,6 @@ const (
 	LockInitialize LockOperation = "initialize"
 	LockCommit     LockOperation = "commit"
 	LockRetention  LockOperation = "retention"
-	LockRegister   LockOperation = "register"
 )
 
 type WriterLock struct {
@@ -415,7 +349,6 @@ func (r WriterLock) Validate() error {
 		if r.PipelineID == nil {
 			return fmt.Errorf("lock operation %q requires pipelineId", r.Operation)
 		}
-	case LockRegister:
 	default:
 		return fmt.Errorf("unsupported lock operation %q", r.Operation)
 	}
@@ -432,75 +365,6 @@ func (r WriterLock) Validate() error {
 		return err
 	}
 	return r.AcquiredAt.Validate()
-}
-
-type MaintenanceStatus string
-
-const (
-	MaintenancePlanned   MaintenanceStatus = "planned"
-	MaintenanceSucceeded MaintenanceStatus = "succeeded"
-	MaintenanceFailed    MaintenanceStatus = "failed"
-)
-
-type RetentionMaintenance struct {
-	Version         int               `json:"version"`
-	RepositoryScope Scope             `json:"repositoryScope"`
-	Namespace       string            `json:"namespace"`
-	PVC             string            `json:"pvc"`
-	CommitID        string            `json:"commitId"`
-	Attempt         int               `json:"attempt"`
-	Status          MaintenanceStatus `json:"status"`
-	StartedAt       Timestamp         `json:"startedAt"`
-	CompletedAt     *Timestamp        `json:"completedAt"`
-	Error           *string           `json:"error"`
-}
-
-func (r RetentionMaintenance) Validate() error {
-	if err := validateVersion(r.Version); err != nil {
-		return err
-	}
-	if err := (Source{Scope: r.RepositoryScope, Namespace: r.Namespace, PVC: r.PVC}).Validate(); err != nil {
-		return err
-	}
-	if err := ValidateCommitID(r.CommitID); err != nil {
-		return err
-	}
-	if r.Attempt != 1 && r.Attempt != 2 {
-		return fmt.Errorf("retention attempt must be 1 or 2")
-	}
-	if err := r.StartedAt.Validate(); err != nil {
-		return err
-	}
-	switch r.Status {
-	case MaintenancePlanned:
-		if r.CompletedAt != nil || r.Error != nil {
-			return fmt.Errorf("planned maintenance requires null completedAt and error")
-		}
-	case MaintenanceSucceeded:
-		if r.CompletedAt == nil || r.Error != nil {
-			return fmt.Errorf("succeeded maintenance requires completedAt and null error")
-		}
-	case MaintenanceFailed:
-		if r.CompletedAt == nil || r.Error == nil {
-			return fmt.Errorf("failed maintenance requires completedAt and error")
-		}
-		if err := validatePrintable("maintenance error", *r.Error, 1, MaxMaintenanceError); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("unsupported maintenance status %q", r.Status)
-	}
-	if r.CompletedAt != nil {
-		if err := r.CompletedAt.Validate(); err != nil {
-			return err
-		}
-		started, _ := time.Parse(time.RFC3339Nano, string(r.StartedAt))
-		completed, _ := time.Parse(time.RFC3339Nano, string(*r.CompletedAt))
-		if completed.Before(started) {
-			return fmt.Errorf("maintenance completedAt must not precede startedAt")
-		}
-	}
-	return nil
 }
 
 type Record interface {
@@ -545,10 +409,6 @@ func ParseHEAD(data []byte) (HEAD, error) {
 
 func ParseWriterLock(data []byte) (WriterLock, error) {
 	return parseCanonical[WriterLock](data)
-}
-
-func ParseRetentionMaintenance(data []byte) (RetentionMaintenance, error) {
-	return parseCanonical[RetentionMaintenance](data)
 }
 
 func parseCanonical[T Record](data []byte) (T, error) {

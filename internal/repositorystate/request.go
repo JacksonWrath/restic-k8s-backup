@@ -10,7 +10,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 )
 
-const RequestVersion = 1
+const RequestVersion = 2
 
 type Operation string
 
@@ -67,19 +67,70 @@ func (e ExpectedHEAD) Validate() error {
 }
 
 type RetentionInput struct {
-	CommitID  string               `json:"commitId"`
-	Attempt   int                  `json:"attempt"`
-	StartedAt repository.Timestamp `json:"startedAt"`
+	MaintenanceID            repository.MaintenanceID   `json:"maintenanceId"`
+	Attempt                  int                        `json:"attempt"`
+	StartedAt                repository.Timestamp       `json:"startedAt"`
+	RepositoryID             string                     `json:"repositoryId"`
+	HEADGeneration           uint64                     `json:"headGeneration"`
+	CommitID                 string                     `json:"commitId"`
+	CommitSHA256             string                     `json:"commitSha256"`
+	SnapshotID               string                     `json:"snapshotId"`
+	Policy                   repository.RetentionPolicy `json:"policy"`
+	PriorAttemptResultSHA256 *string                    `json:"priorAttemptResultSha256"`
 }
 
 func (r RetentionInput) Validate() error {
+	if err := r.MaintenanceID.Validate(); err != nil {
+		return err
+	}
+	if err := repository.ValidateRetentionAttempt(r.Attempt); err != nil {
+		return err
+	}
+	if err := r.StartedAt.Validate(); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("expected Restic repository ID", r.RepositoryID); err != nil {
+		return err
+	}
+	if r.HEADGeneration == 0 {
+		return fmt.Errorf("retention expected HEAD generation must be at least 1")
+	}
 	if err := repository.ValidateCommitID(r.CommitID); err != nil {
 		return err
 	}
-	if r.Attempt != 1 && r.Attempt != 2 {
-		return fmt.Errorf("retention attempt must be 1 or 2")
+	if err := validateSHA256("retention commit SHA-256", r.CommitSHA256); err != nil {
+		return err
 	}
-	return r.StartedAt.Validate()
+	if err := repository.ValidateFullResticID("expected HEAD Restic snapshot ID", r.SnapshotID); err != nil {
+		return err
+	}
+	if err := r.Policy.Validate(); err != nil {
+		return err
+	}
+	if r.Attempt == 1 && r.PriorAttemptResultSHA256 != nil {
+		return fmt.Errorf("retention attempt 1 requires null priorAttemptResultSha256")
+	}
+	if r.Attempt == 2 {
+		if r.PriorAttemptResultSHA256 == nil {
+			return fmt.Errorf("retention attempt 2 requires priorAttemptResultSha256")
+		}
+		if err := validateSHA256("prior retention result SHA-256", *r.PriorAttemptResultSHA256); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSHA256(kind, value string) error {
+	if len(value) != 64 {
+		return fmt.Errorf("%s must contain 64 lowercase hexadecimal characters", kind)
+	}
+	for _, character := range value {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return fmt.Errorf("%s must contain 64 lowercase hexadecimal characters", kind)
+		}
+	}
+	return nil
 }
 
 type Request struct {
@@ -112,6 +163,9 @@ func (r Request) Validate() error {
 	}
 	if err := r.Layout.Validate(); err != nil {
 		return err
+	}
+	if r.Layout != repository.LayoutV2 {
+		return fmt.Errorf("repository-state requests support only v2 layout")
 	}
 	if err := repository.ValidatePipelineID(r.PipelineID); err != nil {
 		return err
@@ -154,6 +208,9 @@ func (r Request) Validate() error {
 		}
 		if err := r.Retention.Validate(); err != nil {
 			return err
+		}
+		if string(r.Retention.MaintenanceID) != r.PipelineID {
+			return fmt.Errorf("retention maintenance ID must equal repository-state pipeline ID")
 		}
 	}
 	return nil

@@ -18,9 +18,6 @@ func TestVersionOneRecordsRoundTripCanonicalJSON(t *testing.T) {
 	t.Parallel()
 
 	completed := Timestamp("2026-08-02T12:08:00Z")
-	actor := "operator@example"
-	reason := "cluster metadata was lost"
-	errorText := "retention command failed"
 	records := []struct {
 		name   string
 		record Record
@@ -42,18 +39,6 @@ func TestVersionOneRecordsRoundTripCanonicalJSON(t *testing.T) {
 			parse:  func(data []byte) error { _, err := ParseCommit(data); return err },
 		},
 		{
-			name: "operator registration commit",
-			record: Commit{
-				Version: 1, RepositoryScope: testSource.Scope, Namespace: testSource.Namespace, PVC: testSource.PVC,
-				CommitID: "registration-" + testPipelineID, BackupPipelineID: nil,
-				AcceptanceMode: AcceptanceLegacyOperator, SnapshotIdentityVersion: SnapshotIdentityLegacyV1,
-				SnapshotID: testSnapshotID, BackupCompletedAt: "2026-07-31T10:00:00Z", AcceptedAt: "2026-08-02T12:08:00Z",
-				Verification:       CommitVerification{Status: VerificationNotRecordedLegacy, CompletedAt: nil},
-				LegacyRegistration: &LegacyRegistration{Source: RegistrationSourceOperator, Actor: &actor, Reason: &reason},
-			},
-			parse: func(data []byte) error { _, err := ParseCommit(data); return err },
-		},
-		{
 			name:   "HEAD",
 			record: testHEAD(t, testCommit(&completed)),
 			parse:  func(data []byte) error { _, err := ParseHEAD(data); return err },
@@ -62,16 +47,6 @@ func TestVersionOneRecordsRoundTripCanonicalJSON(t *testing.T) {
 			name:   "writer lock",
 			record: WriterLock{Version: 1, RepositoryScope: testSource.Scope, Namespace: testSource.Namespace, PVC: testSource.PVC, Operation: LockCommit, PipelineID: stringPointer(testPipelineID), JobNamespace: "apps", JobName: "repository-commit", JobUID: "01234567-89ab-cdef-0123-456789abcdef", AcquiredAt: "2026-08-02T12:07:00Z"},
 			parse:  func(data []byte) error { _, err := ParseWriterLock(data); return err },
-		},
-		{
-			name:   "planned retention",
-			record: RetentionMaintenance{Version: 1, RepositoryScope: testSource.Scope, Namespace: testSource.Namespace, PVC: testSource.PVC, CommitID: testPipelineID, Attempt: 1, Status: MaintenancePlanned, StartedAt: "2026-08-02T12:09:00Z"},
-			parse:  func(data []byte) error { _, err := ParseRetentionMaintenance(data); return err },
-		},
-		{
-			name:   "failed retention",
-			record: RetentionMaintenance{Version: 1, RepositoryScope: testSource.Scope, Namespace: testSource.Namespace, PVC: testSource.PVC, CommitID: testPipelineID, Attempt: 2, Status: MaintenanceFailed, StartedAt: "2026-08-02T12:07:00Z", CompletedAt: &completed, Error: &errorText},
-			parse:  func(data []byte) error { _, err := ParseRetentionMaintenance(data); return err },
 		},
 	}
 
@@ -159,7 +134,7 @@ func TestCommitRejectsContradictoryModes(t *testing.T) {
 
 	completed := Timestamp("2026-08-02T12:08:00Z")
 	commit := testCommit(&completed)
-	commit.Verification = CommitVerification{Status: VerificationNotRecordedLegacy}
+	commit.Verification = CommitVerification{Status: "not-recorded-legacy"}
 	if _, err := MarshalCanonical(commit); err == nil {
 		t.Fatal("pipeline commit accepted legacy verification status")
 	}

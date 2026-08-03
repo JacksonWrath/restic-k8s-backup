@@ -23,13 +23,32 @@ func TestV2LayoutSeparatesFormerLegacyCollision(t *testing.T) {
 		t.Fatalf("v2 paths collided at %q", leftV2.Repository)
 	}
 
-	collisions, err := LegacyCollisions("/mnt/restic-nfs", []Source{left, right})
+}
+
+func TestRetentionLedgerPathsSeparateMaintenanceAndAttempts(t *testing.T) {
+	t.Parallel()
+	paths, err := Resolve("/mnt/restic-nfs", testSource, LayoutV2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyPath := "/mnt/restic-nfs/a-b-c"
-	if len(collisions[legacyPath]) != 2 {
-		t.Fatalf("legacy collision = %#v, want both sources at %q", collisions, legacyPath)
+	first := MaintenanceID(testPipelineID)
+	second := MaintenanceID("20260803t120000.000000000z-fedcba9876543210")
+	firstIntent, err := paths.RetentionIntent(first, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstResult, _ := paths.RetentionResult(first, 1)
+	secondAttempt, _ := paths.RetentionIntent(first, 2)
+	secondAction, _ := paths.RetentionIntent(second, 1)
+	seen := map[string]bool{firstIntent: true, firstResult: true, secondAttempt: true, secondAction: true}
+	if len(seen) != 4 {
+		t.Fatalf("retention paths are not distinct: %#v", seen)
+	}
+	if _, err := paths.RetentionIntent("../escape", 1); err == nil {
+		t.Fatal("retention path accepted traversal maintenance ID")
+	}
+	if _, err := paths.RetentionResult(first, 3); err == nil {
+		t.Fatal("retention path accepted unsupported attempt")
 	}
 }
 

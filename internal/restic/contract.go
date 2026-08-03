@@ -14,8 +14,8 @@ import (
 
 // DiscoveredRunnerContract identifies the immutable workflow relationships a
 // previously created runner must prove before the orchestrator reattaches to
-// it. Data-runner image and retention defaults remain mutable compatibility
-// choices; repository-state image and structured input are exact contracts.
+// it. Data-runner image and deployment defaults remain configuration choices;
+// repository-state image and structured input are exact contracts.
 type DiscoveredRunnerContract struct {
 	Stage               pipeline.Stage
 	Namespace           string

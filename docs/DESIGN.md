@@ -178,19 +178,20 @@ Every ephemeral resource provisioned by the orchestrator is stamped with metadat
 - Labels:
   - `backup.restic.io/managed-by: restic-backup-orchestrator`
   - `backup.restic.io/source-pvc: <safe-source-identity>`
-  - `backup.restic.io/operation: <backup | restore | bootstrap-restore | bootstrap-probe | legacy-registration>`
-  - `backup.restic.io/stage: <snapshot | clone | backup | verify-restore | verify | restore | bootstrap-probe | repository-inspect | repository-initialize | repository-commit | retention | legacy-register | nfs | credentials>`
+  - `backup.restic.io/operation: <backup | restore | bootstrap-restore | bootstrap-probe | retention-maintenance>`
+  - `backup.restic.io/stage: <snapshot | clone | backup | verify-restore | verify | restore | bootstrap-probe | repository-inspect | repository-initialize | repository-commit | retention | nfs | credentials>`
   - `backup.restic.io/pipeline-id: <safe-pipeline-identity>`
 - Annotations:
   - Full human-readable source and pipeline values that cannot safely fit in labels.
 
 `verify` and `verify-restore` are stages of a `backup` operation rather than separate operations. Resource names and metadata alone do not establish ownership. Before adopting, observing as authoritative, mutating, or deleting an existing resource, the orchestrator validates management identity, pipeline identity, and the workflow-relevant immutable configuration.
 
-`repository-initialize`, `repository-commit`, and `retention` are stages of a
-`backup` operation. `repository-inspect` uses the operation whose decision it
-serves. `legacy-register` belongs only to the explicit `legacy-registration`
-maintenance operation. Every new stage has one immutable runner contract used
-for both creation and resumption; no stage is inferred from a command string.
+`repository-initialize` and `repository-commit` are stages of a `backup`
+operation. Automatic `retention` is a post-acceptance stage of that operation;
+an operator-requested later attempt uses the distinct `retention-maintenance`
+operation. `repository-inspect` uses the operation whose decision it serves.
+Every stage has one immutable runner contract used for both creation and
+resumption; no stage is inferred from a command string.
 
 ### State Reconstruction on Resumption
 If the orchestrator is terminated (e.g. node eviction, OOM kill) mid-run, a restarted instance does not blind-delete resources or start from scratch. Instead, it **reconstructs the state of the pipeline** for each target PVC:
@@ -244,7 +245,7 @@ stateDiagram-v2
 - **Cleanup-only reconstruction**: If durable source-PVC metadata matches a remaining pipeline's identity, operation, status, and exact result identity, that pipeline is closed and may only resume idempotent cleanup. It cannot transition back to Restic runner creation after partial cleanup.
 - **Durable Run Tracking**: Before successful cleanup, the orchestrator stamps a state marker on the **Source PVC** using annotations:
   - `backup.restic.io/last-attempt-timestamp: <rfc3339-timestamp>`
-  - `backup.restic.io/last-attempt-status: <Succeeded | Failed | VerificationFailed | BootstrapRequired | SafetyLockRejected | RepositoryMissing | RepositoryStateMissing | LegacyRepositoryRegistrationRequired | NeedsAttention>`
+  - `backup.restic.io/last-attempt-status: <Succeeded | Failed | VerificationFailed | BootstrapRequired | SafetyLockRejected | RepositoryMissing | RepositoryStateMissing | NeedsAttention>`
   - `backup.restic.io/last-attempt-operation: <backup | restore | bootstrap-restore | bootstrap-probe>`
   - `backup.restic.io/last-attempt-pipeline-id: <pipeline-identity>`
   - `backup.restic.io/last-backup-run: <orchestrator-job-name>` (the parent execution Job ID, e.g., `backup-orchestrator-28634120`)
@@ -253,9 +254,9 @@ stateDiagram-v2
   - `backup.restic.io/last-backup-repository-scope: <repository-scope>`
   - `backup.restic.io/last-backup-commit: <repository-commit-id>`
   - `backup.restic.io/last-backup-snapshot: <exact-restic-snapshot-id>`
-  - `backup.restic.io/last-backup-acceptance-mode: <pipeline-policy | legacy-pvc-finalization | legacy-operator-selection>`
-  - `backup.restic.io/last-backup-snapshot-identity-version: <typed-v1 | legacy-v1>`
-  - `backup.restic.io/last-backup-verification-status: <succeeded | not-required | not-recorded-legacy>`
+  - `backup.restic.io/last-backup-acceptance-mode: pipeline-policy`
+  - `backup.restic.io/last-backup-snapshot-identity-version: typed-v1`
+  - `backup.restic.io/last-backup-verification-status: <succeeded | not-required>`
   - `backup.restic.io/last-restore-validation-timestamp: <rfc3339-timestamp>` remains the latest successful verification time and is absent until one exists
   - Restore outcomes use separate `last-restore-*` annotations and never imply backup success.
   
@@ -310,7 +311,11 @@ versioned, collision-free layout:
     ├── HEAD.json
     ├── commits/<commit-id>.json
     ├── pending/initialize-<initialization-id>.json
-    ├── maintenance/retention-<commit-id>.json
+    ├── maintenance/retention/<maintenance-id>/
+    │   ├── attempt-1-intent.json
+    │   ├── attempt-1-result.json
+    │   ├── attempt-2-intent.json
+    │   └── attempt-2-result.json
     └── writer.lock/lock.json
 ```
 
@@ -333,15 +338,13 @@ One typed resolver owns all repository and metadata paths. Record values never
 supply an arbitrary path. The resolver rejects non-absolute or non-canonical
 mount roots, traversal, empty components, unsupported layouts, and any
 symlink encountered from the mount root through the selected repository or
-metadata path. The supported layout enum is `v2` or `legacy-v1`. `legacy-v1`
-calculates the physical repository as `<namespace>-<pvc>` beneath the mount
-root but stores its registration metadata in the v2 metadata hierarchy. A
-scope-wide inventory must reject every logical source participating in a
-legacy physical-path collision.
+metadata path. The only supported layout is `v2`. An old flat or otherwise
+unexpected repository is not registered or migrated automatically; inspection
+fails closed with an actionable unsupported-repository diagnostic.
 
 ### Public repository record contract
 
-Repository record version 1 is a public recovery compatibility contract.
+Repository record version 1 is a public recovery contract.
 Files are UTF-8 canonical JSON produced from the concrete schemas below: field
 order is the documented order, there is no insignificant whitespace or
 trailing newline, strings use Go `encoding/json` escaping, and unknown or
@@ -356,11 +359,8 @@ calculated over the canonical bytes of the referenced record.
 {"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","layout":"v2","resticRepositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","createdAt":"2026-08-02T12:00:00Z"}
 ```
 
-`createdAt` is the identity-publication time. For registered legacy state it is
-the registration time; no legacy filesystem timestamp is treated as repository
-creation evidence. A break-glass commit's `backupCompletedAt` is the selected
-snapshot time returned by structured Restic metadata, while `acceptedAt` is
-the registration time.
+`createdAt` is the identity-publication time. No filesystem timestamp is
+treated as repository creation evidence.
 
 Before initializing a truly absent v2 repository, the runner create-only
 publishes an initialization intent with exactly `version`,
@@ -380,19 +380,12 @@ present as JSON `null`):
 {"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","commitId":"20260802t120000.000000000z-0123456789abcdef","backupPipelineId":"20260802t120000.000000000z-0123456789abcdef","acceptanceMode":"pipeline-policy","snapshotIdentityVersion":"typed-v1","snapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","backupCompletedAt":"2026-08-02T12:05:00Z","acceptedAt":"2026-08-02T12:08:00Z","verification":{"status":"succeeded","completedAt":"2026-08-02T12:08:00Z"},"legacyRegistration":null}
 ```
 
-`acceptanceMode` is `pipeline-policy`, `legacy-pvc-finalization`, or
-`legacy-operator-selection`. `snapshotIdentityVersion` is `typed-v1` for a
-normal commit and `legacy-v1` for either registration mode. Verification is
-`succeeded` with a non-null completion time, `not-required` with a null time,
-or, only for legacy registration, `not-recorded-legacy` with a null time.
-Normal commits use the pipeline ID as both commit and backup pipeline ID and
-have a null `legacyRegistration`. A legacy commit uses a registration commit
-ID. Its backup pipeline ID is the matching historical pipeline ID for
-PVC-based registration or null for operator selection. Its non-null
-`legacyRegistration` contains exactly `source` (`source-pvc-finalization` or
-`operator-selection`), `actor`, and `reason`; `actor` and `reason` are null for
-PVC-based registration and required for operator selection. Actor is 1 through
-128 trimmed printable UTF-8 bytes; reason is 1 through 512.
+`acceptanceMode` is `pipeline-policy` and `snapshotIdentityVersion` is
+`typed-v1`. Verification is `succeeded` with a non-null completion time or
+`not-required` with a null time. The commit uses the pipeline ID as both commit
+and backup pipeline ID. The existing `legacyRegistration` field is reserved
+and must be JSON `null`; unsupported non-null pre-release shapes are rejected
+instead of decoded through a compatibility branch.
 
 `metadata/HEAD.json` is the only replaceable acceptance pointer:
 
@@ -405,15 +398,46 @@ verification is null until one exists, points to the current commit when it
 was verified, and otherwise carries forward the prior validated value.
 
 The writer-lock record contains exactly `version`, repository source fields,
-`operation` (`initialize`, `commit`, `retention`, or `register`),
-`pipelineId`, `jobNamespace`, `jobName`, `jobUid`, and `acquiredAt`.
-`pipelineId` is nullable only for operator-selected registration. Kubernetes
-Job namespace/name follow Kubernetes name validation and `jobUid` is a UUID.
-The retention-maintenance record contains exactly `version`, repository source
-fields, `commitId`, `attempt` (1 or 2), `status` (`planned`, `succeeded`, or
-`failed`), `startedAt`, `completedAt`, and `error`; the last two fields are
-nullable while planned, `error` is null on success, and a failed record has a
-non-empty error of at most 1024 printable UTF-8 bytes.
+`operation` (`initialize`, `commit`, or `retention`), `pipelineId`,
+`jobNamespace`, `jobName`, `jobUid`, and `acquiredAt`. Kubernetes Job
+namespace/name follow Kubernetes name validation and `jobUid` is a UUID.
+
+Retention uses a distinct validated `maintenanceId` with the same lexical form
+as a pipeline ID. A maintenance ID identifies one automatic or explicit
+action; `attempt` is 1 or 2 within that action. Records are an append-only audit
+and reconstruction ledger and never authorize Kubernetes ownership or choose a
+recovery snapshot.
+
+An immutable intent has this exact canonical field order:
+
+```json
+{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","maintenanceId":"20260802t121000.000000000z-0123456789abcdef","attempt":1,"repositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","headGeneration":17,"commitId":"20260802t120000.000000000z-0123456789abcdef","commitSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","snapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","policy":{"keepDaily":7,"keepWeekly":4},"snapshotFilter":{"tags":["restic-k8s-backup:v1","scope:homelab-primary","namespace:apps","pvc:postgres-data"]},"consideredSnapshotIds":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"keptSnapshotIds":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"removedSnapshotIds":[],"startedAt":"2026-08-02T12:10:00Z"}
+```
+
+The tag array is in the shown marker/scope/namespace/PVC order and is passed to
+Restic as one conjunctive filter. Every considered snapshot must have those
+four typed source tags and exactly one valid typed pipeline tag. The three ID
+arrays contain sorted, unique full Restic IDs. Kept and removed are disjoint;
+their union is exactly considered. The selected HEAD snapshot is considered
+and kept and is never removed. Policy values are non-negative and not both
+zero. Canonical intent bytes are the sole authorization for the recorded exact
+removal set, and their SHA-256 is the intent identity used by the result.
+
+An immutable terminal result has this exact canonical field order:
+
+```json
+{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","maintenanceId":"20260802t121000.000000000z-0123456789abcdef","attempt":1,"commitId":"20260802t120000.000000000z-0123456789abcdef","status":"succeeded","intentSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","completedAt":"2026-08-02T12:11:00Z","error":null,"repositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","postHeadGeneration":17,"postCommitSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","postSnapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","headSnapshotRediscovered":true}
+```
+
+`status` is `succeeded` or `failed`. Success requires null error, exact
+post-operation identity equal to the intent proof, and
+`headSnapshotRediscovered:true`. Failure requires a trimmed printable error of
+1 through 1024 bytes and records the strongest observation available; the four
+post-operation proof fields are nullable, including a nullable rediscovery
+boolean when observation is uncertain. Completion cannot precede intent start.
+If execution cannot publish a canonical result, absence of the result means
+the attempt is incomplete; no failure record is fabricated from partial
+knowledge.
 
 ### Repository publication and storage assumptions
 
@@ -458,9 +482,8 @@ pipeline:<pipeline-id>
 
 Tags are built by the repository package, are at most 320 bytes each, and are
 validated before Job creation. Duplicate, missing, or contradictory machine
-tags fail validation. Legacy raw namespace and PVC tags may also be written
-during compatibility, but never participate in typed identity. Registered
-legacy snapshots validate their exact historical namespace and PVC tags.
+tags fail validation. New candidates write only this typed machine set; no raw
+namespace/PVC compatibility tags are added.
 
 ### Acceptance, retention, and recovery
 
@@ -479,17 +502,41 @@ HEAD by one generation, and performs exact readback. Only then may the source
 PVC be finalized with the same pipeline, commit, snapshot, acceptance mode,
 and verification facts. Cleanup still follows PVC finalization.
 
-Retention is post-acceptance maintenance. It validates identity, HEAD, commit,
-and a structured Restic dry-run plan scoped to the exact typed source; refuses
-mutation when the plan is uncertain or removes HEAD; executes the accepted
-plan; and proves HEAD remains discoverable. PVC annotations separately project
-`last-retention-attempt-timestamp`, `last-retention-status`,
-`last-retention-commit`, `last-retention-attempt`, and
-`last-retention-error`. A first failure is retried once on the next scheduled
-run. A second failure remains visible and requires an explicit later
-maintenance action. Each terminal Job is preserved until its structured result
-is projected. Retention failure makes the overall run fail but never revokes
-accepted backup fields or reruns backup/verification for that commit.
+Retention is post-acceptance maintenance. It first validates repository
+identity, HEAD, selected commit, repository ID, the exact HEAD snapshot, and
+its typed tags. It resolves the PVC policy before Job creation, asks Restic for
+one structured dry-run plan using the complete conjunctive source-tag filter,
+strictly normalizes every group and full snapshot ID, and publishes the exact
+intent under the writer lock only after revalidating unchanged HEAD. Malformed,
+duplicate, partial, mixed-source, unexpected-group, or unaccounted output
+authorizes no mutation.
+
+Phase 4 executes only full snapshot IDs in the published removal set; it never
+reruns the policy as the destructive command. Already absent removal IDs are
+treated as reconciled, while every still-present removal candidate must retain
+the expected typed source identity. It then prunes, rereads identity/HEAD/
+commit/repository/snapshot proof, and publishes one immutable terminal result.
+No newly discovered snapshot is added to an existing intent.
+
+PVC annotations separately project `last-retention-maintenance-id`,
+`last-retention-commit`, `last-retention-attempt`,
+`last-retention-started-at`, `last-retention-completed-at`,
+`last-retention-status`, `last-retention-intent-sha256`, and
+`last-retention-error`. The error annotation is absent on success. A terminal
+Job is deleted only after its exact terminal result is projected.
+
+An intent without a result resumes the same maintenance ID and attempt and
+does not consume a retry. A caught attempt-1 failure makes the run fail; the
+next scheduled run dispatches attempt 2 before creating a new backup for that
+PVC, but only after the attempt-1 result is projected. A caught attempt-2
+failure ends automatic retries for that maintenance ID. Later scheduled runs
+may create and accept new backups; a newly accepted commit receives its own
+new automatic maintenance ID. An operator may request a new action through
+`--run-retention-maintenance=namespace/pvc`; this finite maintenance-only mode
+creates a new maintenance ID at attempt 1, never creates a backup, refuses an
+incomplete or contradictory prior action, and reconstructs an already-created
+Job or ledger attempt before generating another ID. Retention failure makes
+the overall run fail but never revokes or alters accepted backup fields.
 
 Automatic recovery requires valid matching identity, HEAD, commit, canonical
 hash, repository ID, exact snapshot, and source tags. An empty target restores
@@ -499,16 +546,10 @@ fallback selection. Declarative `latest` means exact committed HEAD; it never
 means Restic raw latest. An operator-supplied hexadecimal selector may restore
 a non-HEAD snapshot only after exact repository/source identity validation.
 
-Legacy repositories are inert until explicitly registered. The maintenance
-mode is `--register-legacy-repositories`; it performs a dry-run inventory unless
-`--apply-legacy-registration` is also supplied. `--legacy-source=namespace/pvc`
-narrows registration. Break-glass registration additionally requires a full
-`--legacy-snapshot-id`, `--legacy-registration-actor`, and
-`--legacy-registration-reason`. It never proposes raw latest, moves data,
-creates a backup, changes tags, or runs retention. Physical relocation is
-deferred to a separately approved retirement phase. Once a repository has been
-written under candidate/commit semantics, binaries that ignore record version
-1 and HEAD are unsafe and must be rejected by deployment downgrade gates.
+Old flat repositories and obsolete pre-release record shapes are unsupported.
+They fail closed and are never registered, migrated, dual-read, or selected by
+automatic recovery. Development repositories using those shapes may be
+discarded and recreated as typed v2 repositories.
 
 - Deduplication and Restic locking remain isolated to each logical PVC.
 - Repository metadata selects recovery data but never authorizes Kubernetes
@@ -541,7 +582,7 @@ The Go Orchestrator ServiceAccount requires the following permissions:
 | `""` (Core) | `namespaces` | `get`, `list` | Discover target namespaces |
 | `""` (Core) | `secrets` | `get`, `create`, `update`, `delete` | Read the source password and reconcile owned target-namespace runner credentials |
 | `""` (Core) | `pods`, `pods/log` | `get`, `list`, `delete` | Monitor runner Pods, fetch logs, and perform owned cleanup |
-| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, repository-state, retention, legacy-registration, restore, and bootstrap-probe Jobs |
+| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, repository-state, retention, restore, and bootstrap-probe Jobs |
 | `snapshot.storage.k8s.io` | `volumesnapshots` | `get`, `list`, `create`, `delete` | Provision and clean up CSI Volume Snapshots |
 
 ---
@@ -595,7 +636,7 @@ The complete selection table is:
 | Repository exists but identity or HEAD is missing | Any | Record `RepositoryStateMissing`; do not initialize, restore, or retain |
 | Identity, HEAD, commit, hash, tags, repository ID, scope, source, or snapshot disagree | Any | Record `NeedsAttention`; preserve all evidence and report all contradictions |
 | HEAD snapshot is absent | Any | Record `NeedsAttention`; never choose another snapshot |
-| Unregistered legacy repository exists | Any | Record `LegacyRepositoryRegistrationRequired`; no automatic selection |
+| Old flat or otherwise unsupported repository exists | Any | Record `RepositoryStateMissing`; no automatic selection or migration |
 
 Restore-only mode uses separate repository inspection and `bootstrap-probe`
 operations for an untriggered PVC with no durable backup or restore state. The

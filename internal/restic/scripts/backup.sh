@@ -2,7 +2,7 @@ set -euo pipefail
 BACKUP_OUTPUT=$(restic -r "$RESTIC_REPOSITORY" backup /data --host "$RESTIC_HOST" \
   --tag "$RESTIC_TAG_IDENTITY" --tag "$RESTIC_TAG_SCOPE" \
   --tag "$RESTIC_TAG_NAMESPACE" --tag "$RESTIC_TAG_PVC" \
-  --tag "$RESTIC_TAG_PIPELINE" --tag "$TARGET_NS" --tag "$TARGET_PVC" --json)
+  --tag "$RESTIC_TAG_PIPELINE" --json)
 printf '%s\n' "$BACKUP_OUTPUT"
 SNAPSHOT_ID=$(printf '%s\n' "$BACKUP_OUTPUT" | sed -n 's/.*"snapshot_id":"\([^"]*\)".*/\1/p' | tail -n 1)
 if [ "${#SNAPSHOT_ID}" -ne 64 ] || printf '%s' "$SNAPSHOT_ID" | grep -q '[^0-9a-f]'; then

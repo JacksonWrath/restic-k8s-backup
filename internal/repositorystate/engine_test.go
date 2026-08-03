@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,9 +22,20 @@ const (
 )
 
 type fakeRestic struct {
-	repositoryID string
-	initialized  bool
-	snapshots    map[string]Snapshot
+	repositoryID   string
+	initialized    bool
+	snapshots      map[string]Snapshot
+	retentionPlan  []RetentionGroup
+	retentionErr   error
+	retentionCalls int
+}
+
+func (f *fakeRestic) RetentionPlan(_ context.Context, _ string, _ repository.RetentionPolicy, _ []string) ([]RetentionGroup, error) {
+	f.retentionCalls++
+	if f.retentionErr != nil {
+		return nil, f.retentionErr
+	}
+	return f.retentionPlan, nil
 }
 
 func (f *fakeRestic) Initialize(_ context.Context, repositoryPath string) error {
@@ -208,29 +220,243 @@ func TestInspectAndRetentionPublishStructuredDurableState(t *testing.T) {
 		t.Fatalf("inspect committed result=%#v err=%v", result, err)
 	}
 
-	startedAt := repository.Timestamp("2026-08-02T14:00:00Z")
-	retention := Request{
-		Version: RequestVersion, Operation: OperationRetention, RepositoryScope: testSource().Scope,
-		Namespace: testSource().Namespace, PVC: testSource().PVC, Layout: repository.LayoutV2,
-		PipelineID: testPipelineTwo,
-		Retention:  &RetentionInput{CommitID: head.CommitID, Attempt: 1, StartedAt: startedAt},
-	}
+	restic.retentionPlan = validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+	retention := retentionRequest(head, testPipelineTwo, 1, nil)
 	first, err := mustEngine(t, mountRoot, restic, retention, nil).Run(context.Background())
-	if err != nil || first.RepositoryStatus != StatusRetentionPlanned || first.MaintenanceStatus != string(repository.MaintenancePlanned) {
+	if err != nil || first.RepositoryStatus != StatusRetentionIncomplete || first.IntentSHA256 == "" || first.MaintenanceAttempt != 1 {
 		t.Fatalf("retention result=%#v err=%v", first, err)
 	}
 	second, err := mustEngine(t, mountRoot, restic, retention, nil).Run(context.Background())
-	if err != nil || first.CommitSHA256 != second.CommitSHA256 {
+	if err != nil || first.IntentSHA256 != second.IntentSHA256 || restic.retentionCalls != 1 {
 		t.Fatalf("idempotent retention result=%#v err=%v", second, err)
 	}
 	paths := mustPaths(t, mountRoot)
-	data, err := os.ReadFile(filepath.Join(paths.Maintenance, "retention-"+head.CommitID+".json"))
+	intentPath, _ := paths.RetentionIntent(repository.MaintenanceID(testPipelineTwo), 1)
+	data, err := os.ReadFile(intentPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repository.ParseRetentionMaintenance(data); err != nil {
-		t.Fatalf("published maintenance record: %v", err)
+	intent, err := repository.ParseRetentionIntent(data)
+	if err != nil {
+		t.Fatalf("published maintenance intent: %v", err)
 	}
+	completed := repository.Timestamp("2026-08-02T14:01:00Z")
+	errorText := "forget failed"
+	failed := repository.RetentionResult{
+		Version: 1, RepositoryScope: testSource().Scope, Namespace: testSource().Namespace, PVC: testSource().PVC,
+		MaintenanceID: intent.MaintenanceID, Attempt: 1, CommitID: intent.CommitID, Status: repository.RetentionFailed,
+		IntentSHA256: first.IntentSHA256, CompletedAt: completed, Error: &errorText, RepositoryID: testRepositoryID,
+	}
+	engine := mustEngine(t, mountRoot, restic, retention, nil)
+	if err := engine.publishRetentionResult(failed); err != nil {
+		t.Fatalf("publish failed result: %v", err)
+	}
+	terminal, err := engine.Run(context.Background())
+	if err != nil || terminal.RepositoryStatus != StatusRetentionFailed || terminal.Outcome != "failed" || terminal.RetentionError != errorText {
+		t.Fatalf("terminal retention result=%#v err=%v", terminal, err)
+	}
+}
+
+func TestRetentionAttemptOrderingAndExplicitNewMaintenanceID(t *testing.T) {
+	mountRoot, restic, head := initializedCommittedFixture(t)
+	restic.retentionPlan = validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+	firstRequest := retentionRequest(head, testPipelineTwo, 1, nil)
+	engine := mustEngine(t, mountRoot, restic, firstRequest, nil)
+	first, err := engine.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentData, err := os.ReadFile(mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 1, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := repository.ParseRetentionIntent(intentData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed := repository.Timestamp("2026-08-02T14:01:00Z")
+	errorText := "caught failure"
+	failed := repository.RetentionResult{Version: 1, RepositoryScope: testSource().Scope, Namespace: testSource().Namespace, PVC: testSource().PVC,
+		MaintenanceID: intent.MaintenanceID, Attempt: 1, CommitID: intent.CommitID, Status: repository.RetentionFailed,
+		IntentSHA256: first.IntentSHA256, CompletedAt: completed, Error: &errorText, RepositoryID: testRepositoryID}
+	if err := engine.publishRetentionResult(failed); err != nil {
+		t.Fatal(err)
+	}
+	priorHash, err := repository.HashRetentionResult(failed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongHash := strings.Repeat("0", 64)
+	if _, err := mustEngine(t, mountRoot, restic, retentionRequest(head, testPipelineTwo, 2, &wrongHash), nil).Run(context.Background()); err == nil {
+		t.Fatal("attempt 2 accepted a contradictory prior result hash")
+	}
+	secondRequest := retentionRequest(head, testPipelineTwo, 2, &priorHash)
+	changedPolicy := secondRequest
+	changedRetention := *secondRequest.Retention
+	changedPolicy.Retention = &changedRetention
+	changedPolicy.Retention.Policy.KeepDaily++
+	if _, err := mustEngine(t, mountRoot, restic, changedPolicy, nil).Run(context.Background()); err == nil {
+		t.Fatal("attempt 2 accepted a changed policy")
+	}
+	assertPathExists(t, mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 2, true), false)
+	second, err := mustEngine(t, mountRoot, restic, secondRequest, nil).Run(context.Background())
+	if err != nil || second.RepositoryStatus != StatusRetentionIncomplete || second.MaintenanceAttempt != 2 {
+		t.Fatalf("attempt 2 result=%#v err=%v", second, err)
+	}
+	secondIntentData, err := os.ReadFile(mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 2, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondIntent, err := repository.ParseRetentionIntent(secondIntentData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondFailure := failed
+	secondFailure.MaintenanceID = secondIntent.MaintenanceID
+	secondFailure.Attempt = secondIntent.Attempt
+	secondFailure.IntentSHA256 = second.IntentSHA256
+	if err := mustEngine(t, mountRoot, restic, secondRequest, nil).publishRetentionResult(secondFailure); err != nil {
+		t.Fatal(err)
+	}
+	newMaintenanceID := "20260802t150000.000000000z-1111111111111111"
+	newRequest := retentionRequest(head, newMaintenanceID, 1, nil)
+	newResult, err := mustEngine(t, mountRoot, restic, newRequest, nil).Run(context.Background())
+	if err != nil || newResult.MaintenanceID != repository.MaintenanceID(newMaintenanceID) {
+		t.Fatalf("explicit new maintenance action result=%#v err=%v", newResult, err)
+	}
+	if _, err := os.Stat(mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 1, false)); err != nil {
+		t.Fatalf("prior audit result changed or disappeared: %v", err)
+	}
+}
+
+func TestRetentionPublicationCrashBoundaries(t *testing.T) {
+	for _, point := range []FaultPoint{FaultBeforeIntentPublish, FaultAfterIntentPublish, FaultDuringIntentReadback} {
+		t.Run(string(point), func(t *testing.T) {
+			mountRoot, restic, head := initializedCommittedFixture(t)
+			restic.retentionPlan = validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+			request := retentionRequest(head, testPipelineTwo, 1, nil)
+			if _, err := mustEngine(t, mountRoot, restic, request, failAt(point)).Run(context.Background()); err == nil {
+				t.Fatalf("retention succeeded at injected fault %q", point)
+			}
+			path := mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 1, true)
+			assertPathExists(t, path, point != FaultBeforeIntentPublish)
+			repairWriterLock(t, mustPaths(t, mountRoot))
+			resumed, err := mustEngine(t, mountRoot, restic, request, nil).Run(context.Background())
+			if err != nil || resumed.RepositoryStatus != StatusRetentionIncomplete {
+				t.Fatalf("resume result=%#v err=%v", resumed, err)
+			}
+		})
+	}
+}
+
+func TestRetentionRejectsUncertainPlansBeforeIntent(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*fakeRestic, repository.HEAD)
+	}{
+		{name: "restic error", mutate: func(restic *fakeRestic, _ repository.HEAD) { restic.retentionErr = errors.New("dry-run failed") }},
+		{name: "unexpected groups", mutate: func(restic *fakeRestic, head repository.HEAD) {
+			restic.retentionPlan = append(validRetentionPlan(t, head.SnapshotID, testSnapshotTwo), RetentionGroup{})
+		}},
+		{name: "duplicate snapshot", mutate: func(restic *fakeRestic, head repository.HEAD) {
+			plan := validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+			plan[0].Remove[0] = plan[0].Keep[0]
+			restic.retentionPlan = plan
+		}},
+		{name: "removes HEAD", mutate: func(restic *fakeRestic, head repository.HEAD) {
+			restic.retentionPlan = validRetentionPlan(t, testSnapshotTwo, head.SnapshotID)
+		}},
+		{name: "mixed source", mutate: func(restic *fakeRestic, head repository.HEAD) {
+			plan := validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+			plan[0].Remove[0].Tags[3] = "pvc:other"
+			restic.retentionPlan = plan
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mountRoot, restic, head := initializedCommittedFixture(t)
+			test.mutate(restic, head)
+			result, err := mustEngine(t, mountRoot, restic, retentionRequest(head, testPipelineTwo, 1, nil), nil).Run(context.Background())
+			if err != nil || result.RepositoryStatus != StatusRetentionPlanRejected || result.Outcome != "needs-attention" {
+				t.Fatalf("rejected plan result=%#v err=%v", result, err)
+			}
+			assertPathExists(t, mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 1, true), false)
+			assertPathExists(t, mustPaths(t, mountRoot).WriterLock, false)
+		})
+	}
+}
+
+func TestRetentionResultPublicationCrashBoundaries(t *testing.T) {
+	for _, point := range []FaultPoint{FaultBeforeResultPublish, FaultAfterResultPublish, FaultDuringResultReadback} {
+		t.Run(string(point), func(t *testing.T) {
+			mountRoot, restic, head := initializedCommittedFixture(t)
+			restic.retentionPlan = validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+			request := retentionRequest(head, testPipelineTwo, 1, nil)
+			initial, err := mustEngine(t, mountRoot, restic, request, nil).Run(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			intentData, err := os.ReadFile(mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 1, true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := repository.ParseRetentionIntent(intentData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			completed := repository.Timestamp("2026-08-02T14:01:00Z")
+			rediscovered := true
+			generation, commitHash, snapshotID := intent.HEADGeneration, intent.CommitSHA256, intent.SnapshotID
+			result := repository.RetentionResult{Version: 1, RepositoryScope: testSource().Scope, Namespace: testSource().Namespace, PVC: testSource().PVC,
+				MaintenanceID: intent.MaintenanceID, Attempt: 1, CommitID: intent.CommitID, Status: repository.RetentionSucceeded,
+				IntentSHA256: initial.IntentSHA256, CompletedAt: completed, RepositoryID: intent.RepositoryID,
+				PostHEADGeneration: &generation, PostCommitSHA256: &commitHash, PostSnapshotID: &snapshotID, HEADSnapshotRediscovered: &rediscovered}
+			if err := mustEngine(t, mountRoot, restic, request, failAt(point)).publishRetentionResult(result); err == nil {
+				t.Fatalf("result publication succeeded at injected fault %q", point)
+			}
+			resultPath := mustRetentionPath(t, mustPaths(t, mountRoot), testPipelineTwo, 1, false)
+			assertPathExists(t, resultPath, point != FaultBeforeResultPublish)
+			if err := mustEngine(t, mountRoot, restic, request, nil).publishRetentionResult(result); err != nil {
+				t.Fatalf("idempotent result publication: %v", err)
+			}
+			terminal, err := mustEngine(t, mountRoot, restic, request, nil).Run(context.Background())
+			if err != nil || terminal.RepositoryStatus != StatusRetentionSucceeded {
+				t.Fatalf("terminal result=%#v err=%v", terminal, err)
+			}
+		})
+	}
+}
+
+func TestRetentionLedgerRejectsUnexpectedFilesAndSymlinks(t *testing.T) {
+	t.Run("unexpected file", func(t *testing.T) {
+		mountRoot, restic, head := initializedCommittedFixture(t)
+		restic.retentionPlan = validRetentionPlan(t, head.SnapshotID, testSnapshotTwo)
+		request := retentionRequest(head, testPipelineTwo, 1, nil)
+		if _, err := mustEngine(t, mountRoot, restic, request, nil).Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		directory, _ := mustPaths(t, mountRoot).RetentionDirectory(repository.MaintenanceID(testPipelineTwo))
+		if err := os.WriteFile(filepath.Join(directory, "unexpected.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mustEngine(t, mountRoot, restic, request, nil).Run(context.Background()); err == nil {
+			t.Fatal("ledger accepted unexpected file")
+		}
+	})
+	t.Run("symlink directory", func(t *testing.T) {
+		mountRoot, restic, head := initializedCommittedFixture(t)
+		paths := mustPaths(t, mountRoot)
+		directory, _ := paths.RetentionDirectory(repository.MaintenanceID(testPipelineTwo))
+		if err := os.MkdirAll(filepath.Dir(directory), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(t.TempDir(), directory); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mustEngine(t, mountRoot, restic, retentionRequest(head, testPipelineTwo, 1, nil), nil).Run(context.Background()); err == nil {
+			t.Fatal("ledger accepted symlink directory")
+		}
+	})
 }
 
 func TestCommittedResultsCarryCanonicalCommitAndHEADVerificationProof(t *testing.T) {
@@ -354,6 +580,60 @@ func commitRequest(pipelineID, snapshotID string, expected ExpectedHEAD) Request
 		Namespace: testSource().Namespace, PVC: testSource().PVC, Layout: repository.LayoutV2,
 		PipelineID: pipelineID, Commit: &commit, ExpectedHEAD: &expected,
 	}
+}
+
+func retentionRequest(head repository.HEAD, maintenanceID string, attempt int, priorHash *string) Request {
+	return Request{
+		Version: RequestVersion, Operation: OperationRetention, RepositoryScope: testSource().Scope,
+		Namespace: testSource().Namespace, PVC: testSource().PVC, Layout: repository.LayoutV2,
+		PipelineID: maintenanceID,
+		Retention: &RetentionInput{
+			MaintenanceID: repository.MaintenanceID(maintenanceID), Attempt: attempt,
+			StartedAt: repository.Timestamp("2026-08-02T14:00:00Z"), RepositoryID: testRepositoryID,
+			HEADGeneration: head.Generation, CommitID: head.CommitID, CommitSHA256: head.CommitSHA256,
+			SnapshotID: head.SnapshotID, Policy: repository.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4},
+			PriorAttemptResultSHA256: priorHash,
+		},
+	}
+}
+
+func validRetentionPlan(t *testing.T, keptID, removedID string) []RetentionGroup {
+	t.Helper()
+	keptPipeline := testPipelineOne
+	if keptID == testSnapshotTwo {
+		keptPipeline = testPipelineTwo
+	}
+	removedPipeline := testPipelineOne
+	if removedID == testSnapshotTwo {
+		removedPipeline = testPipelineTwo
+	}
+	keptTags, err := repository.SnapshotTags(testSource(), keptPipeline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removedTags, err := repository.SnapshotTags(testSource(), removedPipeline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []RetentionGroup{{
+		Keep:   []Snapshot{{ID: keptID, Tags: keptTags}},
+		Remove: []Snapshot{{ID: removedID, Tags: removedTags}},
+	}}
+}
+
+func mustRetentionPath(t *testing.T, paths repository.Paths, maintenanceID string, attempt int, intent bool) string {
+	t.Helper()
+	var path string
+	var err error
+	if intent {
+		path, err = paths.RetentionIntent(repository.MaintenanceID(maintenanceID), attempt)
+	} else {
+		path, err = paths.RetentionResult(repository.MaintenanceID(maintenanceID), attempt)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func testSource() repository.Source {

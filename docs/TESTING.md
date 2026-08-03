@@ -26,15 +26,19 @@ Test files follow their owning production concerns:
   finalization, and cleanup-only behavior.
 - `internal/restic/job_test.go` and `protocol_test.go` cover canonical runner
   rendering and structured outcomes.
-- `internal/repository/records_test.go`, `locator_test.go`, and `tags_test.go`
-  cover canonical version-1 record round trips and rejection, stable commit
-  hashes, HEAD cross-checking, collision-free v2 paths, legacy collision
-  detection, symlink rejection, and typed tag validation.
+- `internal/repository/records_test.go`, `maintenance_test.go`,
+  `locator_test.go`, and `tags_test.go` cover canonical version-1 record round
+  trips and rejection, stable commit and retention-intent hashes, HEAD
+  cross-checking, collision-free v2 and per-attempt ledger paths, unsafe plan
+  set rejection, obsolete fixed-record rejection, symlink rejection, and typed
+  tag/filter validation.
 - `internal/repositorystate/engine_test.go` and `request_test.go` cover strict
   canonical inputs, fixed-path enforcement, initialization interruption and
   resumption, all commit/HEAD publication crash points, fail-closed locks,
-  exact Restic identity/tag validation, idempotency, contradictions, and
-  retention-plan publication.
+  exact Restic identity/tag validation, idempotency, contradictions, strict
+  non-destructive retention planning, immutable intent/result publication,
+  attempt ordering, deterministic ledger classification, and publication/
+  readback crash boundaries.
 - `internal/kube/jobs_test.go`, `discovery_test.go`, `volumes_test.go`,
   `credentials_test.go`, and `infrastructure_test.go` cover facade operations
   at their Kubernetes ownership boundary.
@@ -54,6 +58,25 @@ pre-commit resumption checks; clone creation failures remain covered through
 their candidate evidence; and PVC finalization projects the exact repository
 scope, pipeline, commit, snapshot, acceptance, identity-version, and
 verification facts.
+
+The durable-recovery design-remediation detectors additionally prove that:
+
+- old fixed `retention-<commit>.json` and `retention-planned` shapes are
+  rejected directly;
+- maintenance IDs and attempts resolve to distinct non-traversable paths;
+- intent arrays contain sorted full IDs, exactly partition considered
+  snapshots, and always keep exact HEAD;
+- one-byte intent mutations change the durable SHA-256 authorization;
+- the helper request binds policy, repository ID, HEAD proof, maintenance ID,
+  attempt, and the prior failed-result hash;
+- Restic dry-run uses one conjunctive typed source filter and no destructive
+  flag;
+- malformed, duplicate, mixed-source, grouped, or HEAD-removing plans publish
+  no intent;
+- crashes before/after intent and result publication/readback reconstruct as
+  absent, incomplete, or terminal from file presence; and
+- attempt 2 cannot start after success, incompleteness, or a missing/changed
+  failed attempt-1 result.
 
 Use package-scoped commands while iterating, for example:
 
@@ -111,10 +134,10 @@ settings with the environment variables in
 [`e2e/config.sh`](../jsonnet/environments/minikube/e2e/config.sh). Set
 `E2E_PARALLEL_TESTS=0` to serialize every scenario while debugging.
 
-The legacy standalone, bootstrap, and declarative raw-`latest` restore
+The pre-exact-HEAD standalone, bootstrap, and declarative raw-`latest` restore
 scenarios remain in the harness but are gated by `RUN_RESTORE_TEST=1`. They are
 not part of the default suite while candidate backups write only the v2
-repository and exact HEAD-based recovery remains assigned to Phase 6. Phase 6
+repository and exact HEAD-based recovery remains assigned to Phase 5. Phase 5
 must update those scenarios to resolve and restore the exact committed HEAD
 before re-enabling them by default.
 

@@ -84,9 +84,13 @@ func (e *Engine) Run(ctx context.Context) (Result, error) {
 		err = fmt.Errorf("unsupported repository-state operation %q", e.config.Request.Operation)
 	}
 	if err != nil {
+		status := StatusContradictory
+		if e.config.Request.Operation == OperationRetention {
+			status = StatusRetentionContradictory
+		}
 		return Result{
 			Version: ResultVersion, Stage: e.config.Request.Operation.Stage(),
-			Outcome: pipeline.OutcomeNeedsAttention, RepositoryStatus: StatusContradictory,
+			Outcome: pipeline.OutcomeNeedsAttention, RepositoryStatus: status,
 			RepositoryScope: e.config.Request.RepositoryScope, Namespace: e.config.Request.Namespace, PVC: e.config.Request.PVC,
 			Detail: boundedDetail(err.Error()),
 		}, err
@@ -113,7 +117,7 @@ func (e *Engine) inspect(ctx context.Context) (Result, error) {
 	case StatusInitialized:
 	case StatusCommitted:
 		addCommittedProof(&result, state.head, state.commit)
-	case StatusLegacyRegistrationRequired, StatusRepositoryStateMissing:
+	case StatusRepositoryStateMissing:
 		result.Outcome = pipeline.OutcomeNeedsAttention
 	default:
 		return Result{}, fmt.Errorf("unsupported inspected repository status %q", state.status)
@@ -141,9 +145,6 @@ func (e *Engine) inspectState(ctx context.Context) (inspectedState, error) {
 	if !identityExists {
 		if !repositoryExists {
 			return inspectedState{status: StatusRepositoryMissing}, nil
-		}
-		if e.config.Request.Layout == repository.LayoutLegacyV1 {
-			return inspectedState{status: StatusLegacyRegistrationRequired}, nil
 		}
 		return inspectedState{status: StatusRepositoryStateMissing}, nil
 	}
@@ -280,17 +281,10 @@ func (e *Engine) validateSnapshot(ctx context.Context, commit repository.Commit)
 		return fmt.Errorf("expected exactly one full Restic snapshot %q, found %d", commit.SnapshotID, len(snapshots))
 	}
 	source := e.config.Request.Source()
-	switch commit.SnapshotIdentityVersion {
-	case repository.SnapshotIdentityTypedV1:
-		if commit.BackupPipelineID == nil {
-			return fmt.Errorf("typed snapshot commit is missing backup pipeline ID")
-		}
-		return repository.ValidateSnapshotTags(snapshots[0].Tags, source, *commit.BackupPipelineID)
-	case repository.SnapshotIdentityLegacyV1:
-		return repository.ValidateLegacySnapshotTags(snapshots[0].Tags, source)
-	default:
-		return fmt.Errorf("unsupported snapshot identity version %q", commit.SnapshotIdentityVersion)
+	if commit.SnapshotIdentityVersion != repository.SnapshotIdentityTypedV1 || commit.BackupPipelineID == nil {
+		return fmt.Errorf("commit does not contain supported typed snapshot identity")
 	}
+	return repository.ValidateSnapshotTags(snapshots[0].Tags, source, *commit.BackupPipelineID)
 }
 
 func (e *Engine) initialize(ctx context.Context) (Result, error) {
@@ -594,12 +588,33 @@ func matchExpectedHEAD(state inspectedState, expected ExpectedHEAD) error {
 }
 
 func (e *Engine) retention(ctx context.Context) (Result, error) {
+	request := e.config.Request.Retention
 	state, err := e.inspectState(ctx)
 	if err != nil {
 		return Result{}, err
 	}
-	if state.status != StatusCommitted || state.head.CommitID != e.config.Request.Retention.CommitID {
-		return Result{}, fmt.Errorf("retention request must name the exact current HEAD commit")
+	if err := matchRetentionProof(state, *request); err != nil {
+		return Result{}, err
+	}
+	ledger, err := e.inspectRetentionLedger(request.MaintenanceID)
+	if err != nil {
+		return Result{}, err
+	}
+	if result, handled, err := e.retentionLedgerResult(ledger, *request, state); handled || err != nil {
+		return result, err
+	}
+
+	filter, err := repository.NewRetentionSnapshotFilter(e.config.Request.Source())
+	if err != nil {
+		return Result{}, err
+	}
+	groups, err := e.config.Restic.RetentionPlan(ctx, e.paths.Repository, request.Policy, filter.Tags)
+	if err != nil {
+		return retentionAttention(StatusRetentionPlanRejected, request, err), nil
+	}
+	considered, kept, removed, err := normalizeRetentionPlan(groups, e.config.Request.Source(), state.head.SnapshotID)
+	if err != nil {
+		return retentionAttention(StatusRetentionPlanRejected, request, err), nil
 	}
 	if err := e.acquireLock(repository.LockRetention); err != nil {
 		return Result{}, err
@@ -608,35 +623,195 @@ func (e *Engine) retention(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if state.status != StatusCommitted || state.head.CommitID != e.config.Request.Retention.CommitID {
-		return Result{}, fmt.Errorf("HEAD changed before retention planning")
+	if err := matchRetentionProof(state, *request); err != nil {
+		return Result{}, fmt.Errorf("HEAD changed before retention intent publication: %w", err)
 	}
-	record := repository.RetentionMaintenance{
+	intent := repository.RetentionIntent{
 		Version: repository.RecordVersion, RepositoryScope: e.config.Request.RepositoryScope,
 		Namespace: e.config.Request.Namespace, PVC: e.config.Request.PVC,
-		CommitID: e.config.Request.Retention.CommitID, Attempt: e.config.Request.Retention.Attempt,
-		Status: repository.MaintenancePlanned, StartedAt: e.config.Request.Retention.StartedAt,
+		MaintenanceID: request.MaintenanceID, Attempt: request.Attempt, RepositoryID: request.RepositoryID,
+		HEADGeneration: request.HEADGeneration, CommitID: request.CommitID, CommitSHA256: request.CommitSHA256,
+		SnapshotID: request.SnapshotID, Policy: request.Policy, SnapshotFilter: filter,
+		ConsideredSnapshotIDs: considered, KeptSnapshotIDs: kept, RemovedSnapshotIDs: removed, StartedAt: request.StartedAt,
 	}
-	data, err := repository.MarshalCanonical(record)
-	if err != nil {
-		return Result{}, err
-	}
-	path := filepath.Join(e.paths.Maintenance, "retention-"+record.CommitID+".json")
-	if err := e.publishIdempotent(path, data); err != nil {
+	if err := e.publishRetentionIntent(intent); err != nil {
 		return Result{}, err
 	}
 	if err := e.releaseLock(); err != nil {
 		return Result{}, err
 	}
+	hash, err := repository.HashRetentionIntent(intent)
+	if err != nil {
+		return Result{}, err
+	}
 	result := Result{
 		Version: ResultVersion, Stage: pipeline.StageRetention,
-		Outcome: pipeline.OutcomeSucceeded, RepositoryStatus: StatusRetentionPlanned,
+		Outcome: pipeline.OutcomeNoOp, RepositoryStatus: StatusRetentionIncomplete,
 		RepositoryID: state.repositoryID, CommitID: state.head.CommitID,
 		SnapshotID: state.head.SnapshotID, HEADGeneration: state.head.Generation,
-		CommitSHA256: state.head.CommitSHA256, MaintenanceStatus: string(repository.MaintenancePlanned),
+		CommitSHA256: state.head.CommitSHA256, MaintenanceID: request.MaintenanceID,
+		MaintenanceAttempt: request.Attempt, IntentSHA256: hash,
 	}
 	addCommittedProof(&result, state.head, state.commit)
 	return result, nil
+}
+
+func matchRetentionProof(state inspectedState, request RetentionInput) error {
+	if state.status != StatusCommitted {
+		return fmt.Errorf("retention requires a committed repository, found %q", state.status)
+	}
+	if state.repositoryID != request.RepositoryID || state.head.Generation != request.HEADGeneration || state.head.CommitID != request.CommitID || state.head.CommitSHA256 != request.CommitSHA256 || state.head.SnapshotID != request.SnapshotID {
+		return fmt.Errorf("retention request does not match exact repository and HEAD proof")
+	}
+	return nil
+}
+
+func (e *Engine) retentionLedgerResult(ledger maintenanceLedger, request RetentionInput, state inspectedState) (Result, bool, error) {
+	if request.Attempt == 2 {
+		if ledger.State == MaintenanceTerminalFailed && ledger.Attempt == 1 {
+			if err := matchRetryRequest(ledger.Intent, request); err != nil {
+				return Result{}, true, err
+			}
+			hash, err := repository.HashRetentionResult(*ledger.Result)
+			if err != nil {
+				return Result{}, true, err
+			}
+			if request.PriorAttemptResultSHA256 == nil || hash != *request.PriorAttemptResultSHA256 {
+				return Result{}, true, fmt.Errorf("retention attempt 2 prior result hash does not match ledger")
+			}
+			return Result{}, false, nil
+		}
+		if ledger.Attempt < 2 {
+			return Result{}, true, fmt.Errorf("retention attempt 2 requires terminal failed attempt 1")
+		}
+	}
+	if ledger.State == MaintenanceAbsent {
+		if request.Attempt == 2 {
+			return Result{}, true, fmt.Errorf("retention attempt 2 cannot skip attempt 1")
+		}
+		return Result{}, false, nil
+	}
+	if ledger.Attempt != request.Attempt {
+		return Result{}, true, fmt.Errorf("retention request attempt %d contradicts ledger attempt %d", request.Attempt, ledger.Attempt)
+	}
+	if err := matchIntentRequest(ledger.Intent, request); err != nil {
+		return Result{}, true, err
+	}
+	hash, err := repository.HashRetentionIntent(ledger.Intent)
+	if err != nil {
+		return Result{}, true, err
+	}
+	result := Result{
+		Version: ResultVersion, Stage: pipeline.StageRetention, RepositoryID: ledger.Intent.RepositoryID,
+		CommitID: ledger.Intent.CommitID, SnapshotID: ledger.Intent.SnapshotID, HEADGeneration: ledger.Intent.HEADGeneration,
+		CommitSHA256: ledger.Intent.CommitSHA256, MaintenanceID: ledger.Intent.MaintenanceID,
+		MaintenanceAttempt: ledger.Intent.Attempt, IntentSHA256: hash,
+	}
+	if ledger.State == MaintenanceIntentOnly {
+		result.Outcome = pipeline.OutcomeNoOp
+		result.RepositoryStatus = StatusRetentionIncomplete
+		addCommittedProof(&result, state.head, state.commit)
+		return result, true, nil
+	}
+	if ledger.Result == nil {
+		return Result{}, true, fmt.Errorf("terminal retention ledger is missing result")
+	}
+	result.RetentionStatus = ledger.Result.Status
+	result.RetentionCompletedAt = string(ledger.Result.CompletedAt)
+	result.HEADSnapshotRediscovered = ledger.Result.HEADSnapshotRediscovered
+	if ledger.Result.Error != nil {
+		result.RetentionError = *ledger.Result.Error
+	}
+	if ledger.Result.PostHEADGeneration != nil {
+		result.PostHEADGeneration = *ledger.Result.PostHEADGeneration
+		result.PostCommitSHA256 = *ledger.Result.PostCommitSHA256
+		result.PostSnapshotID = *ledger.Result.PostSnapshotID
+	}
+	if ledger.State == MaintenanceTerminalSucceeded {
+		result.Outcome = pipeline.OutcomeSucceeded
+		result.RepositoryStatus = StatusRetentionSucceeded
+	} else {
+		result.Outcome = pipeline.OutcomeFailed
+		result.RepositoryStatus = StatusRetentionFailed
+	}
+	addCommittedProof(&result, state.head, state.commit)
+	return result, true, nil
+}
+
+func matchRetryRequest(first repository.RetentionIntent, request RetentionInput) error {
+	if first.MaintenanceID != request.MaintenanceID || first.RepositoryID != request.RepositoryID || first.HEADGeneration != request.HEADGeneration ||
+		first.CommitID != request.CommitID || first.CommitSHA256 != request.CommitSHA256 || first.SnapshotID != request.SnapshotID || first.Policy != request.Policy {
+		return fmt.Errorf("retention attempt 2 changes maintenance source, accepted HEAD, or policy")
+	}
+	return nil
+}
+
+func matchIntentRequest(intent repository.RetentionIntent, request RetentionInput) error {
+	if intent.MaintenanceID != request.MaintenanceID || intent.Attempt != request.Attempt || intent.StartedAt != request.StartedAt ||
+		intent.RepositoryID != request.RepositoryID || intent.HEADGeneration != request.HEADGeneration || intent.CommitID != request.CommitID ||
+		intent.CommitSHA256 != request.CommitSHA256 || intent.SnapshotID != request.SnapshotID || intent.Policy != request.Policy {
+		return fmt.Errorf("retention request contradicts immutable intent")
+	}
+	return nil
+}
+
+func retentionAttention(status Status, request *RetentionInput, err error) Result {
+	return Result{
+		Version: ResultVersion, Stage: pipeline.StageRetention, Outcome: pipeline.OutcomeNeedsAttention,
+		RepositoryStatus: status, RepositoryID: request.RepositoryID, CommitID: request.CommitID,
+		SnapshotID: request.SnapshotID, HEADGeneration: request.HEADGeneration, CommitSHA256: request.CommitSHA256,
+		MaintenanceID: request.MaintenanceID, MaintenanceAttempt: request.Attempt, Detail: boundedDetail(err.Error()),
+	}
+}
+
+func normalizeRetentionPlan(groups []RetentionGroup, source repository.Source, headSnapshotID string) ([]string, []string, []string, error) {
+	if len(groups) != 1 {
+		return nil, nil, nil, fmt.Errorf("retention dry-run must return exactly one ungrouped result, found %d", len(groups))
+	}
+	group := groups[0]
+	if group.Host != "" || len(group.Paths) != 0 || len(group.Tags) != 0 {
+		return nil, nil, nil, fmt.Errorf("retention dry-run returned an unexpected grouped result")
+	}
+	seen := make(map[string]struct{})
+	kept := make([]string, 0, len(group.Keep))
+	removed := make([]string, 0, len(group.Remove))
+	consume := func(snapshot Snapshot, target *[]string) error {
+		if err := repository.ValidateFullResticID("retention plan snapshot ID", snapshot.ID); err != nil {
+			return err
+		}
+		if _, duplicate := seen[snapshot.ID]; duplicate {
+			return fmt.Errorf("retention dry-run contains duplicate snapshot %q", snapshot.ID)
+		}
+		if err := repository.ValidateRetentionSnapshotTags(snapshot.Tags, source); err != nil {
+			return fmt.Errorf("retention snapshot %q has unexpected typed identity: %w", snapshot.ID, err)
+		}
+		seen[snapshot.ID] = struct{}{}
+		*target = append(*target, snapshot.ID)
+		return nil
+	}
+	for _, snapshot := range group.Keep {
+		if err := consume(snapshot, &kept); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	for _, snapshot := range group.Remove {
+		if err := consume(snapshot, &removed); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if _, ok := seen[headSnapshotID]; !ok {
+		return nil, nil, nil, fmt.Errorf("retention dry-run does not account for exact HEAD snapshot")
+	}
+	for _, id := range removed {
+		if id == headSnapshotID {
+			return nil, nil, nil, fmt.Errorf("retention dry-run removes exact HEAD snapshot")
+		}
+	}
+	sort.Strings(kept)
+	sort.Strings(removed)
+	considered := append(append(make([]string, 0, len(seen)), kept...), removed...)
+	sort.Strings(considered)
+	return considered, kept, removed, nil
 }
 
 func (e *Engine) publishIdempotent(path string, expected []byte) error {

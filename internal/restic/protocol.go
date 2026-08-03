@@ -50,7 +50,16 @@ type RunnerResult struct {
 	VerificationCompletedAt                 string                             `json:"verificationCompletedAt,omitempty"`
 	LatestSuccessfulVerificationCommitID    string                             `json:"latestSuccessfulVerificationCommitId,omitempty"`
 	LatestSuccessfulVerificationCompletedAt string                             `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
-	MaintenanceStatus                       string                             `json:"maintenanceStatus,omitempty"`
+	MaintenanceID                           repository.MaintenanceID           `json:"maintenanceId,omitempty"`
+	MaintenanceAttempt                      int                                `json:"maintenanceAttempt,omitempty"`
+	IntentSHA256                            string                             `json:"intentSha256,omitempty"`
+	RetentionStatus                         repository.RetentionResultStatus   `json:"retentionStatus,omitempty"`
+	RetentionCompletedAt                    string                             `json:"retentionCompletedAt,omitempty"`
+	RetentionError                          string                             `json:"retentionError,omitempty"`
+	PostHEADGeneration                      uint64                             `json:"postHeadGeneration,omitempty"`
+	PostCommitSHA256                        string                             `json:"postCommitSha256,omitempty"`
+	PostSnapshotID                          string                             `json:"postSnapshotId,omitempty"`
+	HEADSnapshotRediscovered                *bool                              `json:"headSnapshotRediscovered,omitempty"`
 }
 
 type BootstrapProbeStatus string
@@ -220,7 +229,7 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 		if err := repository.ValidateFullResticID("Restic repository ID", result.RepositoryID); err != nil {
 			return err
 		}
-		if result.CommitID != "" || result.SnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" || result.MaintenanceStatus != "" || result.Detail != "" {
+		if result.CommitID != "" || result.SnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" || hasMaintenanceProof(result) || result.Detail != "" {
 			return fmt.Errorf("initialized result contains unexpected commit or maintenance proof")
 		}
 	case repositorystate.StatusCommitted:
@@ -230,27 +239,58 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 		if err := validateCommittedRepositoryResult(result); err != nil {
 			return err
 		}
-		if result.MaintenanceStatus != "" || result.Detail != "" {
+		if hasMaintenanceProof(result) || result.Detail != "" {
 			return fmt.Errorf("committed result contains unexpected maintenance status or detail")
 		}
-	case repositorystate.StatusRetentionPlanned:
-		if !success || result.Outcome != pipeline.OutcomeSucceeded || result.Stage != pipeline.StageRetention || result.MaintenanceStatus != string(repository.MaintenancePlanned) {
-			return fmt.Errorf("retention-planned result conflicts with stage, exit code, outcome, or maintenance status")
+	case repositorystate.StatusRetentionIncomplete:
+		if !success || result.Outcome != pipeline.OutcomeNoOp || result.Stage != pipeline.StageRetention || result.RetentionStatus != "" || result.Detail != "" {
+			return fmt.Errorf("retention-incomplete result conflicts with stage, exit code, outcome, or terminal fields")
 		}
 		if err := validateCommittedRepositoryResult(result); err != nil {
 			return err
 		}
-		if result.Detail != "" {
-			return fmt.Errorf("retention-planned result contains unexpected detail")
+		return validateRetentionIdentity(result, true)
+	case repositorystate.StatusRetentionSucceeded:
+		if !success || result.Outcome != pipeline.OutcomeSucceeded || result.Stage != pipeline.StageRetention || result.RetentionStatus != repository.RetentionSucceeded || result.RetentionError != "" || result.Detail != "" {
+			return fmt.Errorf("retention-succeeded result conflicts with terminal proof")
 		}
-	case repositorystate.StatusLegacyRegistrationRequired, repositorystate.StatusRepositoryStateMissing:
+		if err := validateCommittedRepositoryResult(result); err != nil {
+			return err
+		}
+		if err := validateRetentionIdentity(result, true); err != nil {
+			return err
+		}
+		if err := repository.Timestamp(result.RetentionCompletedAt).Validate(); err != nil || result.PostHEADGeneration != result.HEADGeneration || result.PostCommitSHA256 != result.CommitSHA256 || result.PostSnapshotID != result.SnapshotID || result.HEADSnapshotRediscovered == nil || !*result.HEADSnapshotRediscovered {
+			return fmt.Errorf("retention-succeeded result requires exact completion and rediscovered HEAD proof")
+		}
+	case repositorystate.StatusRetentionFailed:
+		if success || result.Outcome != pipeline.OutcomeFailed || result.Stage != pipeline.StageRetention || result.RetentionStatus != repository.RetentionFailed || strings.TrimSpace(result.RetentionError) == "" || result.Detail != "" {
+			return fmt.Errorf("retention-failed result conflicts with terminal proof")
+		}
+		if err := validateCommittedRepositoryResult(result); err != nil {
+			return err
+		}
+		if err := validateRetentionIdentity(result, true); err != nil {
+			return err
+		}
+		if err := repository.Timestamp(result.RetentionCompletedAt).Validate(); err != nil {
+			return fmt.Errorf("retention-failed result requires canonical completion time")
+		}
+	case repositorystate.StatusRetentionPlanRejected:
+		if success || result.Outcome != pipeline.OutcomeNeedsAttention || result.Stage != pipeline.StageRetention || strings.TrimSpace(result.Detail) == "" {
+			return fmt.Errorf("retention-plan-rejected result conflicts with exit code, outcome, or detail")
+		}
+		if err := validateRetentionIdentity(result, false); err != nil {
+			return err
+		}
+	case repositorystate.StatusRepositoryStateMissing:
 		if result.Stage != pipeline.StageRepositoryInspect || success || result.Outcome != pipeline.OutcomeNeedsAttention {
 			return fmt.Errorf("repository attention result conflicts with stage, exit code, or outcome")
 		}
 		if hasRepositoryProof(result) || result.Detail != "" {
 			return fmt.Errorf("repository attention result contains unexpected repository proof")
 		}
-	case repositorystate.StatusContradictory:
+	case repositorystate.StatusContradictory, repositorystate.StatusRetentionContradictory:
 		if success || result.Outcome != pipeline.OutcomeNeedsAttention || strings.TrimSpace(result.Detail) == "" {
 			return fmt.Errorf("contradictory repository result conflicts with exit code, outcome, or detail")
 		}
@@ -324,7 +364,44 @@ func validateCommittedRepositoryResult(result RunnerResult) error {
 func hasRepositoryProof(result RunnerResult) bool {
 	return result.RepositoryID != "" || result.CommitID != "" || result.SnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" ||
 		result.BackupPipelineID != "" || result.AcceptanceMode != "" || result.SnapshotIdentityVersion != "" || result.VerificationStatus != "" ||
-		result.VerificationCompletedAt != "" || result.LatestSuccessfulVerificationCommitID != "" || result.LatestSuccessfulVerificationCompletedAt != "" || result.MaintenanceStatus != ""
+		result.VerificationCompletedAt != "" || result.LatestSuccessfulVerificationCommitID != "" || result.LatestSuccessfulVerificationCompletedAt != "" || hasMaintenanceProof(result)
+}
+
+func hasMaintenanceProof(result RunnerResult) bool {
+	return result.MaintenanceID != "" || result.MaintenanceAttempt != 0 || result.IntentSHA256 != "" || result.RetentionStatus != "" ||
+		result.RetentionCompletedAt != "" || result.RetentionError != "" || result.PostHEADGeneration != 0 || result.PostCommitSHA256 != "" ||
+		result.PostSnapshotID != "" || result.HEADSnapshotRediscovered != nil
+}
+
+func validateRetentionIdentity(result RunnerResult, requireIntent bool) error {
+	if err := (repository.Source{Scope: repository.Scope(result.RepositoryScope), Namespace: result.Namespace, PVC: result.PVC}).Validate(); err != nil {
+		return fmt.Errorf("invalid retention repository source: %w", err)
+	}
+	if err := result.MaintenanceID.Validate(); err != nil {
+		return err
+	}
+	if err := repository.ValidateRetentionAttempt(result.MaintenanceAttempt); err != nil {
+		return err
+	}
+	if requireIntent && !lowerHex64(result.IntentSHA256) {
+		return fmt.Errorf("retention result requires canonical intent SHA-256")
+	}
+	if !requireIntent && result.IntentSHA256 != "" {
+		return fmt.Errorf("rejected retention plan cannot contain an intent hash")
+	}
+	if err := repository.ValidateFullResticID("Restic repository ID", result.RepositoryID); err != nil {
+		return err
+	}
+	if err := repository.ValidateCommitID(result.CommitID); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("Restic snapshot ID", result.SnapshotID); err != nil {
+		return err
+	}
+	if result.HEADGeneration == 0 || !lowerHex64(result.CommitSHA256) {
+		return fmt.Errorf("retention result requires exact HEAD generation and commit hash")
+	}
+	return nil
 }
 
 func lowerHex64(value string) bool {

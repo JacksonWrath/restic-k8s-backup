@@ -1,6 +1,11 @@
 package repositorystate
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+)
 
 func TestParseRequestRequiresCanonicalStrictJSON(t *testing.T) {
 	canonical, err := MarshalRequest(initializeRequest(testPipelineOne))
@@ -20,6 +25,45 @@ func TestParseRequestRequiresCanonicalStrictJSON(t *testing.T) {
 				t.Fatalf("ParseRequest(%s) accepted malformed input", malformed)
 			}
 		})
+	}
+}
+
+func TestRetentionRequestCarriesExactAttemptAuthorization(t *testing.T) {
+	_, _, head := initializedCommittedFixture(t)
+	request := retentionRequest(head, testPipelineTwo, 1, nil)
+	canonical, err := MarshalRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseRequest(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Retention.MaintenanceID != request.Retention.MaintenanceID || parsed.Retention.CommitSHA256 != head.CommitSHA256 || parsed.Retention.Policy != request.Retention.Policy {
+		t.Fatalf("retention request lost exact authorization: %#v", parsed.Retention)
+	}
+
+	for name, mutate := range map[string]func(*Request){
+		"maintenance differs from job identity": func(changed *Request) { changed.Retention.MaintenanceID = testPipelineOne },
+		"missing repository proof":              func(changed *Request) { changed.Retention.RepositoryID = "" },
+		"malformed HEAD proof":                  func(changed *Request) { changed.Retention.CommitSHA256 = "bad" },
+		"zero policy":                           func(changed *Request) { changed.Retention.Policy = repository.RetentionPolicy{} },
+		"attempt 2 without prior result":        func(changed *Request) { changed.Retention.Attempt = 2 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := request
+			retention := *request.Retention
+			changed.Retention = &retention
+			mutate(&changed)
+			if _, err := MarshalRequest(changed); err == nil {
+				t.Fatal("invalid retention request was accepted")
+			}
+		})
+	}
+
+	obsolete := bytes.Replace(canonical, []byte(`"maintenanceId":"`+testPipelineTwo+`",`), nil, 1)
+	if _, err := ParseRequest(obsolete); err == nil {
+		t.Fatal("obsolete planning-only retention request was accepted")
 	}
 }
 

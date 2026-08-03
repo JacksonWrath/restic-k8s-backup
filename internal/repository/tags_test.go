@@ -9,9 +9,8 @@ func TestSnapshotTagsRequireExactTypedIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tags = append(tags, testSource.Namespace, testSource.PVC)
 	if err := ValidateSnapshotTags(tags, testSource, testPipelineID); err != nil {
-		t.Fatalf("ValidateSnapshotTags rejected typed tags plus legacy tags: %v", err)
+		t.Fatalf("ValidateSnapshotTags rejected exact typed tags: %v", err)
 	}
 
 	for _, mutate := range []func([]string) []string{

@@ -8,10 +8,21 @@ import (
 const SnapshotIdentityTag = "restic-k8s-backup:v1"
 
 func SnapshotTags(source Source, pipelineID string) ([]string, error) {
-	if err := source.Validate(); err != nil {
+	tags, err := SnapshotSourceTags(source)
+	if err != nil {
 		return nil, err
 	}
 	if err := ValidatePipelineID(pipelineID); err != nil {
+		return nil, err
+	}
+	tags = append(tags,
+		"pipeline:"+pipelineID,
+	)
+	return tags, nil
+}
+
+func SnapshotSourceTags(source Source) ([]string, error) {
+	if err := source.Validate(); err != nil {
 		return nil, err
 	}
 	tags := []string{
@@ -19,7 +30,6 @@ func SnapshotTags(source Source, pipelineID string) ([]string, error) {
 		"scope:" + string(source.Scope),
 		"namespace:" + source.Namespace,
 		"pvc:" + source.PVC,
-		"pipeline:" + pipelineID,
 	}
 	for _, tag := range tags {
 		if len(tag) > MaxSnapshotTagLength {
@@ -56,23 +66,40 @@ func ValidateSnapshotTags(tags []string, source Source, pipelineID string) error
 	return nil
 }
 
-func ValidateLegacySnapshotTags(tags []string, source Source) error {
-	if err := source.Validate(); err != nil {
+func ValidateRetentionSnapshotTags(tags []string, source Source) error {
+	expected, err := SnapshotSourceTags(source)
+	if err != nil {
 		return err
 	}
-	counts := make(map[string]int, 2)
+	counts := make(map[string]int, len(expected))
+	pipelineCount := 0
 	for _, tag := range tags {
 		if len(tag) > MaxSnapshotTagLength {
 			return fmt.Errorf("snapshot tag exceeds %d bytes", MaxSnapshotTagLength)
 		}
-		if tag == source.Namespace || tag == source.PVC {
+		if strings.HasPrefix(tag, "pipeline:") {
+			pipelineCount++
+			if err := ValidatePipelineID(strings.TrimPrefix(tag, "pipeline:")); err != nil {
+				return fmt.Errorf("invalid typed retention snapshot pipeline tag %q: %w", tag, err)
+			}
+		}
+		if isMachineTag(tag) {
 			counts[tag]++
 		}
 	}
-	for _, expected := range []string{source.Namespace, source.PVC} {
-		if counts[expected] != 1 {
-			return fmt.Errorf("expected exactly one legacy snapshot tag %q, found %d", expected, counts[expected])
+	for _, tag := range expected {
+		if counts[tag] != 1 {
+			return fmt.Errorf("expected exactly one snapshot tag %q, found %d", tag, counts[tag])
 		}
+	}
+	if pipelineCount != 1 {
+		return fmt.Errorf("expected exactly one typed pipeline snapshot tag, found %d", pipelineCount)
+	}
+	for tag, count := range counts {
+		if count == 0 || contains(expected, tag) || strings.HasPrefix(tag, "pipeline:") {
+			continue
+		}
+		return fmt.Errorf("contradictory machine snapshot tag %q", tag)
 	}
 	return nil
 }

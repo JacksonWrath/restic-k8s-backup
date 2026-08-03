@@ -4,20 +4,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
 type Layout string
 
 const (
-	LayoutV2       Layout = "v2"
-	LayoutLegacyV1 Layout = "legacy-v1"
+	LayoutV2 Layout = "v2"
 )
 
 func (l Layout) Validate() error {
 	switch l {
-	case LayoutV2, LayoutLegacyV1:
+	case LayoutV2:
 		return nil
 	default:
 		return fmt.Errorf("unsupported repository layout %q", l)
@@ -50,9 +48,6 @@ func Resolve(mountRoot string, source Source, layout Layout) (Paths, error) {
 
 	sourceRoot := filepath.Join(mountRoot, "restic-k8s-backup", "v2", string(source.Scope), source.Namespace, source.PVC)
 	repositoryPath := filepath.Join(sourceRoot, "repository")
-	if layout == LayoutLegacyV1 {
-		repositoryPath = filepath.Join(mountRoot, source.Namespace+"-"+source.PVC)
-	}
 	metadata := filepath.Join(sourceRoot, "metadata")
 	return Paths{
 		MountRoot:        mountRoot,
@@ -66,6 +61,35 @@ func Resolve(mountRoot string, source Source, layout Layout) (Paths, error) {
 		Maintenance:      filepath.Join(metadata, "maintenance"),
 		WriterLock:       filepath.Join(metadata, "writer.lock"),
 	}, nil
+}
+
+func (p Paths) RetentionDirectory(maintenanceID MaintenanceID) (string, error) {
+	if err := maintenanceID.Validate(); err != nil {
+		return "", err
+	}
+	return filepath.Join(p.Maintenance, "retention", string(maintenanceID)), nil
+}
+
+func (p Paths) RetentionIntent(maintenanceID MaintenanceID, attempt int) (string, error) {
+	directory, err := p.RetentionDirectory(maintenanceID)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateRetentionAttempt(attempt); err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, fmt.Sprintf("attempt-%d-intent.json", attempt)), nil
+}
+
+func (p Paths) RetentionResult(maintenanceID MaintenanceID, attempt int) (string, error) {
+	directory, err := p.RetentionDirectory(maintenanceID)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateRetentionAttempt(attempt); err != nil {
+		return "", err
+	}
+	return filepath.Join(directory, fmt.Sprintf("attempt-%d-result.json", attempt)), nil
 }
 
 func ValidateNoSymlinks(paths Paths) error {
@@ -103,38 +127,4 @@ func validateExistingPathNoSymlinks(root, target string) error {
 		}
 	}
 	return nil
-}
-
-func LegacyCollisions(mountRoot string, sources []Source) (map[string][]Source, error) {
-	byPath := make(map[string]map[Source]struct{})
-	for _, source := range sources {
-		paths, err := Resolve(mountRoot, source, LayoutLegacyV1)
-		if err != nil {
-			return nil, err
-		}
-		if byPath[paths.Repository] == nil {
-			byPath[paths.Repository] = make(map[Source]struct{})
-		}
-		byPath[paths.Repository][source] = struct{}{}
-	}
-	collisions := make(map[string][]Source)
-	for path, unique := range byPath {
-		if len(unique) < 2 {
-			continue
-		}
-		for source := range unique {
-			collisions[path] = append(collisions[path], source)
-		}
-		sort.Slice(collisions[path], func(i, j int) bool {
-			left, right := collisions[path][i], collisions[path][j]
-			if left.Scope != right.Scope {
-				return left.Scope < right.Scope
-			}
-			if left.Namespace != right.Namespace {
-				return left.Namespace < right.Namespace
-			}
-			return left.PVC < right.PVC
-		})
-	}
-	return collisions, nil
 }

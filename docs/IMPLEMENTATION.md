@@ -15,7 +15,9 @@ as current behavior.
 The approved repository-durable recovery rollout is tracked in
 [REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
 Its phase table distinguishes the implemented schema, helper, and candidate
-acceptance lifecycle from later retention, migration, and recovery changes.
+acceptance lifecycle from later destructive retention and recovery changes.
+The retention-specific Phase 0-2 remediation is tracked in
+[DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md).
 
 ---
 
@@ -37,8 +39,8 @@ The project layout separates the Go implementation from the deployment configura
 * **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, one concrete state representation with a copied artifact view, validated resource-graph reconstruction, durable finalization records, cleanup-only state, and in-process advancement after successful API mutations.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
 * **[internal/restic](../internal/restic)**: Owns embedded runner scripts, one canonical immutable contract per runner stage, typed backup/verification/restore/bootstrap-probe Job builders and their shared renderer, discovery validation against those same contracts, and the stage-aware structured result protocol.
-* **[internal/repository](../internal/repository)**: Owns validated scope/source identity, centralized v2 and registered-legacy locators, canonical version-1 records and commit hashes, typed snapshot tags, legacy collision detection, and path/symlink rejection.
-* **[internal/repositorystate](../internal/repositorystate)**: Owns the structured repository helper command: canonical requests and results, typed Restic JSON parsing, exact identity checks, create-only immutable publication, atomic `HEAD.json` replacement and readback, initialization intents, writer locks, and retention-plan records.
+* **[internal/repository](../internal/repository)**: Owns validated scope/source/maintenance identity, the centralized v2 locator and per-attempt maintenance paths, canonical version-1 accepted-backup and retention intent/result records, stable hashes, typed snapshot tags and retention filters, and path/symlink rejection.
+* **[internal/repositorystate](../internal/repositorystate)**: Owns the structured repository helper command: canonical requests and results, typed Restic JSON parsing, exact identity checks, create-only immutable publication, atomic `HEAD.json` replacement and readback, initialization intents, writer locks, non-destructive retention dry-run normalization, and maintenance-ledger reconstruction/publication primitives.
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
 * **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 
@@ -100,14 +102,18 @@ candidate creation, optional verification, and repository commit through them. T
 environment variable, resolves the repository only through
 `internal/repository`, invokes Restic directly from Go, and writes a strict
 structured termination result. Supported operations are inspection, v2
-initialization, accepted-snapshot commit, and retention planning. Candidate
+initialization, accepted-snapshot commit, and retention authorization. Candidate
 backup Jobs use the collision-free v2 path and typed snapshot tags, return a
 full exact snapshot ID plus typed source identity, and never initialize,
-forget, or prune. Retention planning is present, but destructive post-acceptance
-retention remains disabled until Phase 4.
+forget, or prune. Retention authorization runs Restic's structured dry-run with
+one conjunctive typed source filter, normalizes and validates the complete
+keep/remove sets, and create-only publishes an immutable per-attempt intent.
+Destructive forget/prune, PVC projection, retry dispatch, and terminal Job
+cleanup remain disabled until Phase 4.
 
 Mutating helper operations use an atomic create-only writer-lock directory.
-Immutable intent, identity, commit, and maintenance records are published with
+Immutable initialization/retention intents, identity, commit, and retention
+result records are published with
 same-directory temporary files, flushes, and create-only links. `HEAD.json` is
 replaced by same-directory atomic rename, flushed, and read back with the exact
 identity, canonical commit hash, full Restic repository ID, full snapshot ID,
@@ -119,14 +125,33 @@ Inspection mounts repository storage read-only. Its Restic config and snapshot
 queries therefore use explicit `--no-lock` reads; initialization and commit
 remain read-write operations governed by the repository metadata writer lock.
 
-The centralized locator calculates new v2 paths as
-`restic-k8s-backup/v2/<scope>/<namespace>/<pvc>` and registered legacy paths as
-the calculated flat `<namespace>-<pvc>` repository plus v2 metadata. It never
-accepts a path from a record. Existing path components can be checked for
-symlinks before filesystem access, and scope-wide legacy inventory reports all
-logical identities sharing a flat physical path. Candidate backup and
+The centralized locator calculates only
+`restic-k8s-backup/v2/<scope>/<namespace>/<pvc>` and never accepts a path from a
+record. It derives retention ledger paths from a validated maintenance ID and
+attempt, and checks existing path components for symlinks before filesystem
+access. Old flat and obsolete pre-release repositories are unsupported and
+fail closed; there is no registration or migration path. Candidate backup and
 verification use the v2 locator. Bootstrap and declarative restore selection
-have not yet switched to repository HEAD; Phase 6 owns that recovery cutover.
+have not yet switched to repository HEAD; Phase 5 owns that recovery cutover.
+
+### Retention remediation boundary
+
+The current retention request is version 2 and carries the maintenance ID,
+attempt, start time, exact Restic repository ID, exact HEAD generation/commit/
+hash/snapshot proof, resolved daily/weekly policy, and the canonical SHA-256 of
+the failed prior result required for attempt 2. Job creation and discovery use
+the same canonical bytes, so changed policy, identity, attempt, proof, image,
+command, mount, or credentials rejects reattachment.
+
+The repository package stores an append-only ledger under
+`metadata/maintenance/retention/<maintenance-id>/`. Intent validation requires
+sorted full considered/kept/removed IDs, an exact disjoint union, complete typed
+source identity, and HEAD in keep but not remove. Results are immutable
+`succeeded`/`failed` records bound to the canonical intent hash. The helper
+classifies absent, intent-only, terminal-succeeded, terminal-failed, and
+contradictory states; attempt 2 requires an exact failed attempt-1 result. Fault
+injection covers the boundaries before/after intent and result publication and
+canonical readback. No current production path runs Restic forget or prune.
 
 ### Pipeline Vocabulary
 
@@ -278,10 +303,10 @@ arbitrarily long interruption; failed verification evidence remains until
 explicit managed-resource cleanup.
 
 ### Safety Check and Auto-Restoration
-During the Phase 3 rollout, a committed v2 repository with no exactly matching
+Before the exact-HEAD recovery phase, a committed v2 repository with no exactly matching
 source-PVC accepted-history annotations fails closed before snapshot or
-candidate creation. Exact HEAD-based empty-volume recovery is implemented in
-Phase 6. The existing legacy restore-only probe remains available but does not
+candidate creation. Exact HEAD-based empty-volume recovery is assigned to
+Phase 5. The existing pre-cutover restore-only probe remains available but does not
 authorize a v2 candidate:
 1. A bootstrap outcome is never a successful backup; bootstrap restore and
    normal backup remain distinct operations with distinct durable outcomes.

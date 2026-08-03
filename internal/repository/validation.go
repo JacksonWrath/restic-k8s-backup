@@ -14,8 +14,6 @@ const (
 	MaxNamespaceLength      = 63
 	MaxPVCNameLength        = 253
 	MaxSnapshotTagLength    = 320
-	MaxRegistrationActor    = 128
-	MaxRegistrationReason   = 512
 	MaxMaintenanceError     = 1024
 	FullResticIDLength      = 64
 	CanonicalPipelineIDSize = 43
@@ -90,12 +88,29 @@ func ValidatePipelineID(value string) error {
 }
 
 func ValidateCommitID(value string) error {
-	pipelineID := value
-	if strings.HasPrefix(value, "registration-") {
-		pipelineID = strings.TrimPrefix(value, "registration-")
-	}
-	if err := ValidatePipelineID(pipelineID); err != nil {
+	if err := ValidatePipelineID(value); err != nil {
 		return fmt.Errorf("invalid commit ID: %w", err)
+	}
+	return nil
+}
+
+type MaintenanceID string
+
+func ParseMaintenanceID(value string) (MaintenanceID, error) {
+	if err := ValidatePipelineID(value); err != nil {
+		return "", fmt.Errorf("invalid maintenance ID: %w", err)
+	}
+	return MaintenanceID(value), nil
+}
+
+func (id MaintenanceID) Validate() error {
+	_, err := ParseMaintenanceID(string(id))
+	return err
+}
+
+func ValidateRetentionAttempt(attempt int) error {
+	if attempt != 1 && attempt != 2 {
+		return fmt.Errorf("retention attempt must be 1 or 2")
 	}
 	return nil
 }
