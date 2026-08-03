@@ -36,6 +36,14 @@ const (
 	lastAttemptStatusAnnotation                 = kube.AnnotationLastAttemptStatus
 	lastAttemptOperationAnnotation              = kube.AnnotationLastAttemptOperation
 	lastAttemptPipelineAnnotation               = kube.AnnotationLastAttemptPipelineID
+	lastRetentionMaintenanceIDAnnotation        = kube.AnnotationLastRetentionMaintenanceID
+	lastRetentionCommitAnnotation               = kube.AnnotationLastRetentionCommit
+	lastRetentionAttemptAnnotation              = kube.AnnotationLastRetentionAttempt
+	lastRetentionStartedAtAnnotation            = kube.AnnotationLastRetentionStartedAt
+	lastRetentionCompletedAtAnnotation          = kube.AnnotationLastRetentionCompletedAt
+	lastRetentionStatusAnnotation               = kube.AnnotationLastRetentionStatus
+	lastRetentionIntentSHA256Annotation         = kube.AnnotationLastRetentionIntentSHA256
+	lastRetentionErrorAnnotation                = kube.AnnotationLastRetentionError
 )
 
 type PVCSettings struct {

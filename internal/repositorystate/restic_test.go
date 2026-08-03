@@ -41,6 +41,9 @@ esac
 	if _, err := restic.Snapshots(context.Background(), "/repository", strings.Repeat("b", 64)); err != nil {
 		t.Fatalf("Snapshots() returned error: %v", err)
 	}
+	if _, err := restic.SnapshotsByTags(context.Background(), "/repository", []string{"scope:homelab-primary", "namespace:apps"}); err != nil {
+		t.Fatalf("SnapshotsByTags() returned error: %v", err)
+	}
 
 	arguments, err := os.ReadFile(argumentsPath)
 	if err != nil {
@@ -50,6 +53,7 @@ esac
 	want := []string{
 		"-r /repository cat config --no-lock",
 		"-r /repository snapshots --json --no-lock " + strings.Repeat("b", 64),
+		"-r /repository snapshots --json --no-lock --tag scope:homelab-primary,namespace:apps",
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("captured arguments = %q, want %q", lines, want)
@@ -97,6 +101,42 @@ printf '[{"tags":null,"host":"","paths":null,"keep":[{"id":"bbbbbbbbbbbbbbbbbbbb
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("retention arguments %q do not contain %q", got, want)
+		}
+	}
+}
+
+func TestExecResticDestructiveRetentionUsesExactForgetAndSeparatePrune(t *testing.T) {
+	directory := t.TempDir()
+	binary := filepath.Join(directory, "restic-test")
+	argumentsPath := filepath.Join(directory, "arguments")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$RESTIC_TEST_ARGUMENTS"
+`
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RESTIC_TEST_ARGUMENTS", argumentsPath)
+	first := strings.Repeat("a", 64)
+	second := strings.Repeat("b", 64)
+	restic := ExecRestic{Binary: binary}
+	if err := restic.Forget(context.Background(), "/repository", []string{first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := restic.Prune(context.Background(), "/repository"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(argumentsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "-r /repository forget " + first + " " + second + "\n-r /repository prune\n"
+	if string(data) != want {
+		t.Fatalf("destructive Restic commands = %q, want %q", data, want)
+	}
+	for _, forbidden := range []string{"--keep-daily", "--keep-weekly", "--prune", "--dry-run"} {
+		if strings.Contains(string(data), forbidden) {
+			t.Fatalf("destructive command contains forbidden policy/planning flag %q: %s", forbidden, data)
 		}
 	}
 }

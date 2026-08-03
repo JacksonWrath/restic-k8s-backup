@@ -15,10 +15,11 @@ const RequestVersion = 2
 type Operation string
 
 const (
-	OperationInspect    Operation = "inspect"
-	OperationInitialize Operation = "initialize"
-	OperationCommit     Operation = "commit"
-	OperationRetention  Operation = "retention"
+	OperationInspect           Operation = "inspect"
+	OperationInitialize        Operation = "initialize"
+	OperationCommit            Operation = "commit"
+	OperationRetention         Operation = "retention"
+	OperationRetentionDiscover Operation = "retention-discover"
 )
 
 func (o Operation) Stage() pipeline.Stage {
@@ -29,7 +30,7 @@ func (o Operation) Stage() pipeline.Stage {
 		return pipeline.StageRepositoryInit
 	case OperationCommit:
 		return pipeline.StageRepositoryCommit
-	case OperationRetention:
+	case OperationRetention, OperationRetentionDiscover:
 		return pipeline.StageRetention
 	default:
 		return ""
@@ -175,6 +176,10 @@ func (r Request) Validate() error {
 	case OperationInspect:
 		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil {
 			return fmt.Errorf("inspect request requires null operation-specific fields")
+		}
+	case OperationRetentionDiscover:
+		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil {
+			return fmt.Errorf("retention-discover request requires null operation-specific fields")
 		}
 	case OperationInitialize:
 		if r.Layout != repository.LayoutV2 {

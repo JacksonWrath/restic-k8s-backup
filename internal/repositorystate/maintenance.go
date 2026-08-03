@@ -4,9 +4,62 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 )
+
+func (e *Engine) findActionableRetentionLedger(state inspectedState) (maintenanceLedger, bool, error) {
+	root := filepath.Join(e.paths.Maintenance, "retention")
+	entries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return maintenanceLedger{}, false, nil
+	}
+	if err != nil {
+		return maintenanceLedger{}, false, fmt.Errorf("list retention maintenance actions: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			return maintenanceLedger{}, false, fmt.Errorf("retention maintenance root contains non-directory entry %q", entry.Name())
+		}
+		if _, err := repository.ParseMaintenanceID(entry.Name()); err != nil {
+			return maintenanceLedger{}, false, fmt.Errorf("retention maintenance root contains invalid action %q: %w", entry.Name(), err)
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	var actionable []maintenanceLedger
+	for _, name := range names {
+		ledger, err := e.inspectRetentionLedger(repository.MaintenanceID(name))
+		if err != nil {
+			return maintenanceLedger{}, false, err
+		}
+		isActionable := ledger.State == MaintenanceIntentOnly || (ledger.State == MaintenanceTerminalFailed && ledger.Attempt == 1)
+		if !isActionable {
+			continue
+		}
+		if err := matchIntentProof(state, ledger.Intent); err != nil {
+			return maintenanceLedger{}, false, fmt.Errorf("actionable retention ledger %s no longer matches current HEAD: %w", name, err)
+		}
+		actionable = append(actionable, ledger)
+	}
+	if len(actionable) > 1 {
+		return maintenanceLedger{}, false, fmt.Errorf("multiple actionable retention ledgers exist for current HEAD")
+	}
+	if len(actionable) == 0 {
+		candidate := repository.MaintenanceID(e.config.Request.PipelineID)
+		path, _ := e.paths.RetentionDirectory(candidate)
+		if _, err := os.Lstat(path); err == nil {
+			return maintenanceLedger{}, false, fmt.Errorf("new explicit maintenance ID %s collides with an existing ledger", candidate)
+		} else if !os.IsNotExist(err) {
+			return maintenanceLedger{}, false, fmt.Errorf("inspect proposed explicit maintenance ID: %w", err)
+		}
+		return maintenanceLedger{}, false, nil
+	}
+	return actionable[0], true, nil
+}
 
 type MaintenanceState string
 

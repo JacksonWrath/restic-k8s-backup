@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 
@@ -103,6 +104,54 @@ func (c *Client) PatchPVCAnnotations(ctx context.Context, namespace, name string
 		return fmt.Errorf("patch PVC %s/%s annotations: %w", namespace, name, err)
 	}
 	return nil
+}
+
+// CompareAndPatchPVCAnnotations performs an optimistic exact projection. The
+// selected old values must still match and Kubernetes must accept the same
+// resourceVersion that was inspected before the patch.
+func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, namespace, name string, expected map[string]*string, set map[string]string, remove ...string) (*corev1.PersistentVolumeClaim, error) {
+	current, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get PVC %s/%s before exact annotation patch: %w", namespace, name, err)
+	}
+	for key, want := range expected {
+		got, found := current.Annotations[key]
+		if want == nil {
+			if found {
+				return nil, fmt.Errorf("PVC %s/%s annotation %s appeared before exact patch", namespace, name, key)
+			}
+			continue
+		}
+		if !found || got != *want {
+			return nil, fmt.Errorf("PVC %s/%s annotation %s changed before exact patch", namespace, name, key)
+		}
+	}
+	annotations := make(map[string]any, len(set)+len(remove))
+	for key, value := range set {
+		annotations[key] = value
+	}
+	for _, key := range remove {
+		annotations[key] = nil
+	}
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": current.ResourceVersion, "annotations": annotations}})
+	if err != nil {
+		return nil, fmt.Errorf("marshal exact PVC annotation patch: %w", err)
+	}
+	updated, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name, types.MergePatchType, body, metav1.PatchOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("exactly patch PVC %s/%s annotations: %w", namespace, name, err)
+	}
+	for key, want := range set {
+		if updated.Annotations[key] != want {
+			return nil, fmt.Errorf("PVC %s/%s exact annotation readback for %s differs", namespace, name, key)
+		}
+	}
+	for _, key := range remove {
+		if _, found := updated.Annotations[key]; found {
+			return nil, fmt.Errorf("PVC %s/%s exact annotation readback retained %s", namespace, name, key)
+		}
+	}
+	return updated, nil
 }
 
 func IsAccessDenied(err error) bool {

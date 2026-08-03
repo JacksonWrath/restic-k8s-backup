@@ -14,12 +14,12 @@ as current behavior.
 
 The approved repository-durable recovery rollout is tracked in
 [REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
-Its phase table distinguishes the implemented schema, helper, and candidate
-acceptance lifecycle from later destructive retention and recovery changes.
+Its phase table distinguishes the implemented schema, candidate acceptance,
+and destructive-retention lifecycle from later exact-recovery changes.
 The retention-specific Phase 0-2 remediation is tracked in
 [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md).
-The completed review of the still-unimplemented retention, exact-recovery, and
-integrated-verification contract is recorded in
+The completed review of the retention, exact-recovery, and integrated-
+verification contract is recorded in
 [DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md](DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md).
 
 ---
@@ -37,13 +37,14 @@ The project layout separates the Go implementation from the deployment configura
   - Runner Job execution and typed observation handling ([job.go](../internal/orchestrator/job.go))
   - Transactional source-PVC finalization ([finalization.go](../internal/orchestrator/finalization.go))
   - Normal pipeline cleanup ([cleanup.go](../internal/orchestrator/cleanup.go))
+  - Automatic and explicit retention execution, projection, and retry ([retention.go](../internal/orchestrator/retention.go))
   - Shared runner-capacity scheduling ([scheduler.go](../internal/orchestrator/scheduler.go))
 * **[internal/config](../internal/config)**: Owns isolated CLI/environment loading, defaults, mode-aware validation, restore-selector validation, and test-only fault-injection settings.
 * **[internal/pipeline](../internal/pipeline)**: Owns pipeline identities, typed phases and outcomes, one concrete state representation with a copied artifact view, validated resource-graph reconstruction, durable finalization records, cleanup-only state, and in-process advancement after successful API mutations.
 * **[internal/kube](../internal/kube)**: Provides the concrete Kubernetes facade, including typed discovery descriptions, immutable create-or-validate checks, exact Job/Pod observation, and ownership-aware cleanup.
 * **[internal/restic](../internal/restic)**: Owns embedded runner scripts, one canonical immutable contract per runner stage, typed backup/verification/restore/bootstrap-probe Job builders and their shared renderer, discovery validation against those same contracts, and the stage-aware structured result protocol.
 * **[internal/repository](../internal/repository)**: Owns validated scope/source/maintenance identity, the centralized v2 locator and per-attempt maintenance paths, canonical version-1 accepted-backup and retention intent/result records, stable hashes, typed snapshot tags and retention filters, and path/symlink rejection.
-* **[internal/repositorystate](../internal/repositorystate)**: Owns the structured repository helper command: canonical requests and results, typed Restic JSON parsing, exact identity checks, create-only immutable publication, atomic `HEAD.json` replacement and readback, initialization intents, writer locks, non-destructive retention dry-run normalization, and maintenance-ledger reconstruction/publication primitives.
+* **[internal/repositorystate](../internal/repositorystate)**: Owns the structured repository helper command: canonical requests and results, typed Restic JSON parsing, exact identity checks, create-only immutable publication, atomic `HEAD.json` replacement and readback, initialization intents, writer locks, retention planning and exact-ID execution, and deterministic maintenance-ledger discovery/reconstruction/publication.
 * **[jsonnet](../jsonnet)**: Defines the `CronJob`, RBAC, and deployment defaults.
 * **[jsonnet/environments/minikube](../jsonnet/environments/minikube)**: Contains the Tanka environment, fixtures, and integrated E2E harness.
 
@@ -84,6 +85,7 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
 - `--restore-only`: Skips regular backups, processes explicit restore triggers, and runs non-backup bootstrap eligibility probes for untriggered state-less PVCs.
 - `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It inventories and preflights the full scope, then deletes owned runners/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and target-namespace runner credential Secrets in dependency order. Stable managed NFS infrastructure is last and is removed only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched. The operator-owned source password Secret is never removed.
+- `--run-retention-maintenance=namespace/pvc`: Runs one finite retention-only action for the exact target and exits. It may target a disabled PVC, resumes exactly one actionable immutable ledger before allocating a fresh action, and never chooses an action by time or directory order. It cannot be combined with restore-only or explicit cleanup mode.
 - `--cleanup-timeout`: Positive Go duration bounding the entire explicit managed-resource cleanup command (default `10m`). A deadline or cancellation stops later dependent phases, preserves resources whose safe deletion cannot be proven, and returns an actionable error; cleanup never force-deletes finalizers or unrelated Pods.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
@@ -105,17 +107,29 @@ candidate creation, optional verification, and repository commit through them. T
 environment variable, resolves the repository only through
 `internal/repository`, invokes Restic directly from Go, and writes a strict
 structured termination result. Supported operations are inspection, v2
-initialization, accepted-snapshot commit, and retention authorization. Candidate
+initialization, accepted-snapshot commit, retention discovery, and retention execution. Candidate
 backup Jobs use the collision-free v2 path and typed snapshot tags, return a
 full exact snapshot ID plus typed source identity, and never initialize,
-forget, or prune. Retention authorization runs Restic's structured dry-run with
+forget, or prune. Retention planning runs Restic's structured dry-run with
 one conjunctive typed source filter, normalizes and validates the complete
 keep/remove sets, and create-only publishes an immutable per-attempt intent.
-Destructive forget/prune, PVC projection, retry dispatch, and terminal Job
-cleanup remain disabled until Phase 4. Phase 4 will use the accepted commit ID
-as the automatic maintenance ID, execute one policy-free exact-ID forget
-invocation followed by a separate prune, and select no maintenance action by
-time or directory order.
+While holding the repository metadata writer lock, execution reconciles and
+identity-checks every intended removal, invokes one sorted policy-free exact-ID
+forget when IDs remain, always invokes prune separately, verifies the exact
+current HEAD snapshot, and publishes an immutable terminal result before
+releasing the lock. The orchestrator projects only the dedicated
+`last-retention-*` PVC fields with exact compare-and-patch semantics and deletes
+a terminal retention Job only after exact projection.
+
+Automatic retention uses the accepted commit ID as its deterministic
+maintenance ID. Intent-only attempts resume unchanged; a projected failed
+attempt 1 authorizes one attempt 2 bound to the first result hash; success or a
+failed attempt 2 exhausts that action without blocking later backups. Disabled
+PVCs receive no new automatic action, but already-created active or terminal
+retention Jobs remain observable and finalizable. Explicit retention uses
+deterministic ledger discovery, rejects multiple actionable ledgers or changed
+HEAD, and allocates a fresh collision-checked action only when none is
+actionable.
 
 Mutating helper operations use an atomic create-only writer-lock directory.
 Immutable initialization/retention intents, identity, commit, and retention
@@ -130,6 +144,8 @@ audit evidence and are never selected by filename or time.
 Inspection mounts repository storage read-only. Its Restic config and snapshot
 queries therefore use explicit `--no-lock` reads; initialization and commit
 remain read-write operations governed by the repository metadata writer lock.
+Retention takes the same writer lock before destructive reconciliation and
+holds it through immutable terminal-result publication.
 
 The centralized locator calculates only
 `restic-k8s-backup/v2/<scope>/<namespace>/<pvc>` and never accepts a path from a
@@ -163,13 +179,15 @@ source identity, and HEAD in keep but not remove. Results are immutable
 classifies absent, intent-only, terminal-succeeded, terminal-failed, and
 contradictory states; attempt 2 requires an exact failed attempt-1 result. Fault
 injection covers the boundaries before/after intent and result publication and
-canonical readback. No current production path runs Restic forget or prune.
+canonical readback, plus before/after exact forget and prune. Production
+retention runs no policy flags after authorization and skips only an empty
+forget while still running prune.
 
 ### Pipeline Vocabulary
 
 The metadata and state packages use exact typed values:
 
-- Operations: `backup`, `restore`, `bootstrap-restore`, and `bootstrap-probe`.
+- Operations: `backup`, `restore`, `bootstrap-restore`, `bootstrap-probe`, and `retention-maintenance`.
 - Stages: `snapshot`, `clone`, `backup`, `verify-restore`, `verify`, `restore`, `bootstrap-probe`, `repository-inspect`, `repository-initialize`, `repository-commit`, `retention`, `nfs`, and `credentials`.
 - Runner observations: `terminal-succeeded`, `terminal-failed`, `still-active`, and `observation-failed`.
 

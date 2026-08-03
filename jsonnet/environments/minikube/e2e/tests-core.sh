@@ -93,8 +93,12 @@ assert_combined_runner_stages() {
     printf 'Could not resolve the loaded combined image ID from orchestrator Pod %s.\n' "${orchestrator_pod}" >&2
     return 1
   fi
+  if [[ "${expected_image_id}" != "docker://${loaded_image_id}" ]]; then
+    printf 'Live orchestrator imageID %s does not match newly loaded node imageID docker://%s.\n' "${expected_image_id}" "${loaded_image_id}" >&2
+    return 1
+  fi
 
-  local stages=(repository-inspect repository-initialize backup verify repository-commit)
+  local stages=(repository-inspect repository-initialize backup verify repository-commit retention)
   local elapsed=0
   local observed_count=0
   local observed_stages=""
@@ -119,7 +123,7 @@ assert_combined_runner_stages() {
       observed_count=$((observed_count + 1))
     done
     if (( observed_count == ${#stages[@]} )); then
-      log "All Phase 3 runner stages used the loaded combined image ${expected_image_id}"
+      log "All Phase 4 runner stages used the newly loaded combined image ${expected_image_id}"
       return 0
     fi
     if kubectl get job -n "${namespace}" "${orchestrator_job}" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; then
@@ -180,6 +184,20 @@ run_backup_validation() {
   wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-acceptance-mode}' 'pipeline-policy'
   wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-snapshot-identity-version}' 'typed-v1'
   wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-verification-status}' 'succeeded'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-retention-maintenance-id}' "${backup_commit_id}"
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-retention-attempt}' '1'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-retention-status}' 'succeeded'
+  if kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-retention-error}' | grep -q .; then
+    printf 'Successful automatic retention retained a failure annotation.\n' >&2
+    return 1
+  fi
+  local retention_root="/tmp/restic-nfs-test/restic-k8s-backup/v2/${repository_scope}/default/mock-app-pvc/metadata/maintenance/retention/${backup_commit_id}"
+  minikube ssh --profile="${profile}" "sudo test -f ${retention_root}/attempt-1-intent.json"
+  minikube ssh --profile="${profile}" "sudo test -f ${retention_root}/attempt-1-result.json"
+  if kubectl get jobs -n "${namespace}" -l "backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=retention" -o name | grep -q .; then
+    printf 'Projected automatic retention left its terminal Job behind.\n' >&2
+    return 1
+  fi
   assert_restic_snapshot_discoverable "${backup_snapshot_id}" "${backup_commit_id}" "${repository_scope}"
   wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/managed-by}' 'restic-backup-orchestrator'
   wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/stage}' 'credentials'
@@ -189,6 +207,36 @@ run_backup_validation() {
     printf 'Expected restore verification timestamp annotation to be set.\n' >&2
     return 1
   fi
+}
+
+run_explicit_retention_validation() {
+  local commit_id prior_maintenance explicit_pod explicit_maintenance
+  commit_id="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-commit}')"
+  prior_maintenance="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-retention-maintenance-id}')"
+  explicit_pod="$(new_workload_name explicit-retention)"
+
+  log "Running explicit retention-only maintenance against a disabled PVC"
+  kubectl label pvc -n "${namespace}" mock-app-pvc backup.restic.io/enabled=false --overwrite
+  apply_retention_maintenance_pod "${explicit_pod}" "${namespace}" mock-app-pvc
+  if ! wait_for_pod_phase "${explicit_pod}" Succeeded "${namespace}"; then
+    kubectl logs -n "${namespace}" "pod/${explicit_pod}" --all-containers=true >&2 || true
+    return 1
+  fi
+  explicit_maintenance="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-retention-maintenance-id}')"
+  if [[ -z "${explicit_maintenance}" || "${explicit_maintenance}" == "${commit_id}" || "${explicit_maintenance}" == "${prior_maintenance}" ]]; then
+    printf 'Explicit retention did not allocate a fresh non-automatic maintenance ID: %s\n' "${explicit_maintenance}" >&2
+    return 1
+  fi
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-retention-commit}' "${commit_id}"
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-retention-attempt}' '1'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-retention-status}' 'succeeded'
+  if kubectl get jobs -n "${namespace}" -l "backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=retention" -o name | grep -q .; then
+    printf 'Explicit retention left a terminal discovery or execution Job behind.\n' >&2
+    return 1
+  fi
+  kubectl delete pod -n "${namespace}" "${explicit_pod}" --ignore-not-found
+  kubectl label pvc -n "${namespace}" mock-app-pvc backup.restic.io/enabled=true --overwrite
+  log "Explicit disabled-PVC retention validation passed"
 }
 
 run_committed_history_contradiction_validation() {
@@ -530,7 +578,7 @@ EOF
   apply_orchestrator_pod "${observer_pod}" "${test_namespace}" "${image_ref}" 1 5s
 
   elapsed=0
-  while ! kubectl logs -n "${test_namespace}" "pod/${observer_pod}" 2>/dev/null | grep -q 'reattaching inventoried active runner'; do
+  while ! kubectl logs -n "${test_namespace}" "pod/${observer_pod}" 2>/dev/null | grep -q 'reattaching inventoried runner'; do
     if (( elapsed >= 90 )); then
       printf 'Restarted orchestrator did not reattach the disabled PVC runner.\n' >&2
       kubectl logs -n "${test_namespace}" "pod/${observer_pod}" >&2 || true

@@ -15,13 +15,13 @@ downgrade gates, and compatibility-retirement phases are not part of this
 plan. An unexpected old repository fails closed and may be discarded and
 recreated during development.
 
-Phase 3 remains complete. The retention portions of the original Phases 0
+Phases 3 and 4 are complete. The retention portions of the original Phases 0
 through 2 were reopened and corrected by
 [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md).
-That remediation and its repository-wide checks are complete. Phase 4 is
-unblocked but has not started. [IMPLEMENTATION.md](IMPLEMENTATION.md)
-identifies the current code boundary. The remaining Phase 4-6 decision audit
-is complete in
+That remediation and its repository-wide checks are complete. Phase 4 now
+executes exact intent-authorized retention and projects its terminal result;
+Phase 5 is the next implementation boundary. [IMPLEMENTATION.md](IMPLEMENTATION.md)
+identifies the current code boundary. The Phase 4-6 decision audit is recorded in
 [DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md](DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md).
 
 ## Overall status
@@ -32,7 +32,7 @@ is complete in
 | 1 | Introduce v2 repository identity and canonical schemas | Complete |
 | 2 | Add structured repository-state runner support | Complete |
 | 3 | Separate candidate backup, verification, and repository commit | Complete |
-| 4 | Execute safe post-acceptance retention | Not started |
+| 4 | Execute safe post-acceptance retention | Complete |
 | 5 | Restore exact committed snapshots after cluster-state loss | Not started |
 | 6 | Complete integrated fault testing and operational documentation | Not started |
 
@@ -399,14 +399,14 @@ portion, and a recovery runbook without editing human-comment sections.
 - [x] Exact retention request/result contract implemented.
 - [x] Non-destructive dry-run normalization and ledger reconstruction
   primitives implemented.
-- [ ] Destructive retention and PVC projection implemented.
+- [x] Destructive retention and PVC projection implemented.
 - [ ] Bootstrap and declarative latest restore exact HEAD.
 
 ### Verification and closeout
 
 - [x] Phase 3 focused unit and reconstruction tests pass.
 - [x] Design remediation repository-wide gates pass.
-- [ ] Expanded Phase 4 minikube retention suite passes.
+- [x] Expanded Phase 4 minikube retention suite passes.
 - [ ] Exact-HEAD recovery drill passes.
 
 ## Progress log
@@ -419,3 +419,4 @@ portion, and a recovery runbook without editing human-comment sections.
 | 2026-08-02 | Design remediation | Reopened retention decisions, blocked Phase 4, selected immutable per-attempt intent/result ledger, and removed unreleased compatibility work | [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md) |
 | 2026-08-02 | 0-2 | Retention remediation completed; exact immutable planning and recovery contracts are implemented and Phase 4 is unblocked | Full Go, vet, race, diff, and minikube smoke evidence recorded in [DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md](DURABLE_RECOVERY_DESIGN_REMEDIATION_PLAN.md) |
 | 2026-08-02 | 4-6 design audit | Closed deterministic maintenance identity/selection, exact destructive command, recovery-state matrix, durable restore request/replay, target-use safety, and post-bootstrap source-baseline decisions | [DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md](DURABLE_RECOVERY_REMAINING_DESIGN_AUDIT.md) |
+| 2026-08-02 | 4 | Exact intent-authorized forget/prune, immutable terminal results, deterministic automatic/explicit action selection, two-attempt recovery, exact PVC projection, disabled-PVC observation, and terminal cleanup completed | Full Go test/vet/race, ShellCheck, diff, and default minikube E2E suite |

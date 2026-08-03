@@ -18,6 +18,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	if o.config.CleanupManagedResources {
 		return o.cleanupAllManagedResources(ctx)
 	}
+	if o.config.RunRetentionMaintenance != "" {
+		return o.runExplicitRetentionMaintenance(ctx)
+	}
 
 	namespaces, err := o.listTargetNamespaces(ctx)
 	if err != nil {
@@ -145,6 +148,9 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	}
 	if state.Phase() == pipeline.PhaseCleanupOnly {
 		return o.reconcileFinalizedCleanup(ctx, pvc, state)
+	}
+	if state.RepositoryStage() == pipeline.StageRetention {
+		return o.reconcileRetentionJob(ctx, pvc, state)
 	}
 	if state.Identity().Operation == pipeline.OperationBackup && state.Identity().PipelineID != "" {
 		return o.reconcileBackup(ctx, pvc, state)
@@ -364,6 +370,18 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 				return fmt.Errorf("persist repository/PVC history contradiction: %w", err)
 			}
 			return fmt.Errorf("repository HEAD and source-PVC accepted history disagree for PVC %s/%s: %s", pvc.Namespace, pvc.Name, strings.Join(mismatches, "; "))
+		}
+		retentionRequest, retentionIdentity, started, retentionErr := o.automaticRetentionRequest(pvc, repositoryInspection, settings)
+		if retentionErr != nil {
+			return retentionErr
+		}
+		if started {
+			if state.Artifacts().RepositoryInspectJob != "" {
+				if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryInspect, state.Artifacts().RepositoryInspectJob); err != nil {
+					return fmt.Errorf("clean repository inspection before retention handoff: %w", err)
+				}
+			}
+			return o.reconcileRetentionRequest(ctx, pvc, retentionRequest, retentionIdentity)
 		}
 	}
 

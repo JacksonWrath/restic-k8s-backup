@@ -11,10 +11,11 @@ import (
 type Operation string
 
 const (
-	OperationBackup           Operation = "backup"
-	OperationRestore          Operation = "restore"
-	OperationBootstrapRestore Operation = "bootstrap-restore"
-	OperationBootstrapProbe   Operation = "bootstrap-probe"
+	OperationBackup               Operation = "backup"
+	OperationRestore              Operation = "restore"
+	OperationBootstrapRestore     Operation = "bootstrap-restore"
+	OperationBootstrapProbe       Operation = "bootstrap-probe"
+	OperationRetentionMaintenance Operation = "retention-maintenance"
 )
 
 func IsRestoreOperation(operation Operation) bool {

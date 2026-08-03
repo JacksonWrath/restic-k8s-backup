@@ -50,9 +50,14 @@ type RunnerResult struct {
 	VerificationCompletedAt                 string                             `json:"verificationCompletedAt,omitempty"`
 	LatestSuccessfulVerificationCommitID    string                             `json:"latestSuccessfulVerificationCommitId,omitempty"`
 	LatestSuccessfulVerificationCompletedAt string                             `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
+	MaintenanceState                        repositorystate.MaintenanceState   `json:"maintenanceState,omitempty"`
 	MaintenanceID                           repository.MaintenanceID           `json:"maintenanceId,omitempty"`
 	MaintenanceAttempt                      int                                `json:"maintenanceAttempt,omitempty"`
+	RetentionStartedAt                      string                             `json:"retentionStartedAt,omitempty"`
+	RetentionPolicy                         *repository.RetentionPolicy        `json:"retentionPolicy,omitempty"`
 	IntentSHA256                            string                             `json:"intentSha256,omitempty"`
+	RetentionResultSHA256                   string                             `json:"retentionResultSha256,omitempty"`
+	PriorAttemptResultSHA256                string                             `json:"priorAttemptResultSha256,omitempty"`
 	RetentionStatus                         repository.RetentionResultStatus   `json:"retentionStatus,omitempty"`
 	RetentionCompletedAt                    string                             `json:"retentionCompletedAt,omitempty"`
 	RetentionError                          string                             `json:"retentionError,omitempty"`
@@ -233,14 +238,22 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 			return fmt.Errorf("initialized result contains unexpected commit or maintenance proof")
 		}
 	case repositorystate.StatusCommitted:
-		if !success || result.Outcome != pipeline.OutcomeSucceeded || (result.Stage != pipeline.StageRepositoryInspect && result.Stage != pipeline.StageRepositoryCommit) {
+		if !success || result.Outcome != pipeline.OutcomeSucceeded || (result.Stage != pipeline.StageRepositoryInspect && result.Stage != pipeline.StageRepositoryCommit && result.Stage != pipeline.StageRetention) {
 			return fmt.Errorf("committed result conflicts with stage, exit code, or outcome")
 		}
 		if err := validateCommittedRepositoryResult(result); err != nil {
 			return err
 		}
-		if hasMaintenanceProof(result) || result.Detail != "" {
-			return fmt.Errorf("committed result contains unexpected maintenance status or detail")
+		if result.Stage == pipeline.StageRepositoryCommit && hasMaintenanceProof(result) {
+			return fmt.Errorf("repository commit result contains unexpected maintenance status")
+		}
+		if result.Stage == pipeline.StageRepositoryInspect || result.Stage == pipeline.StageRetention {
+			if err := validateInspectedMaintenance(result); err != nil {
+				return err
+			}
+		}
+		if result.Detail != "" {
+			return fmt.Errorf("committed result contains unexpected detail")
 		}
 	case repositorystate.StatusRetentionIncomplete:
 		if !success || result.Outcome != pipeline.OutcomeNoOp || result.Stage != pipeline.StageRetention || result.RetentionStatus != "" || result.Detail != "" {
@@ -260,6 +273,9 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 		if err := validateRetentionIdentity(result, true); err != nil {
 			return err
 		}
+		if err := validateRetentionExecutionInput(result); err != nil {
+			return err
+		}
 		if err := repository.Timestamp(result.RetentionCompletedAt).Validate(); err != nil || result.PostHEADGeneration != result.HEADGeneration || result.PostCommitSHA256 != result.CommitSHA256 || result.PostSnapshotID != result.SnapshotID || result.HEADSnapshotRediscovered == nil || !*result.HEADSnapshotRediscovered {
 			return fmt.Errorf("retention-succeeded result requires exact completion and rediscovered HEAD proof")
 		}
@@ -271,6 +287,9 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 			return err
 		}
 		if err := validateRetentionIdentity(result, true); err != nil {
+			return err
+		}
+		if err := validateRetentionExecutionInput(result); err != nil {
 			return err
 		}
 		if err := repository.Timestamp(result.RetentionCompletedAt).Validate(); err != nil {
@@ -299,6 +318,22 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 		}
 	default:
 		return fmt.Errorf("unsupported repository-state result status %q", result.RepositoryStatus)
+	}
+	return nil
+}
+
+func validateRetentionExecutionInput(result RunnerResult) error {
+	if err := repository.Timestamp(result.RetentionStartedAt).Validate(); err != nil {
+		return fmt.Errorf("terminal retention result requires canonical start time: %w", err)
+	}
+	if result.RetentionPolicy == nil {
+		return fmt.Errorf("terminal retention result requires resolved policy")
+	}
+	if err := result.RetentionPolicy.Validate(); err != nil {
+		return fmt.Errorf("terminal retention result has invalid resolved policy: %w", err)
+	}
+	if result.MaintenanceState != "" || result.RetentionResultSHA256 != "" || result.PriorAttemptResultSHA256 != "" {
+		return fmt.Errorf("terminal retention result contains discovery-only fields")
 	}
 	return nil
 }
@@ -368,9 +403,64 @@ func hasRepositoryProof(result RunnerResult) bool {
 }
 
 func hasMaintenanceProof(result RunnerResult) bool {
-	return result.MaintenanceID != "" || result.MaintenanceAttempt != 0 || result.IntentSHA256 != "" || result.RetentionStatus != "" ||
+	return result.MaintenanceState != "" || result.MaintenanceID != "" || result.MaintenanceAttempt != 0 || result.RetentionStartedAt != "" || result.RetentionPolicy != nil ||
+		result.IntentSHA256 != "" || result.RetentionResultSHA256 != "" || result.PriorAttemptResultSHA256 != "" || result.RetentionStatus != "" ||
 		result.RetentionCompletedAt != "" || result.RetentionError != "" || result.PostHEADGeneration != 0 || result.PostCommitSHA256 != "" ||
 		result.PostSnapshotID != "" || result.HEADSnapshotRediscovered != nil
+}
+
+func validateInspectedMaintenance(result RunnerResult) error {
+	switch result.MaintenanceState {
+	case "":
+		if hasMaintenanceProof(result) {
+			return fmt.Errorf("committed inspection has partial maintenance proof")
+		}
+		return nil
+	case repositorystate.MaintenanceIntentOnly, repositorystate.MaintenanceTerminalSucceeded, repositorystate.MaintenanceTerminalFailed:
+	default:
+		return fmt.Errorf("committed inspection has unsupported maintenance state %q", result.MaintenanceState)
+	}
+	if err := validateRetentionIdentity(result, true); err != nil {
+		return err
+	}
+	if err := repository.Timestamp(result.RetentionStartedAt).Validate(); err != nil {
+		return fmt.Errorf("committed inspection requires retention start time: %w", err)
+	}
+	if result.RetentionPolicy == nil {
+		return fmt.Errorf("committed inspection requires retention policy")
+	}
+	if err := result.RetentionPolicy.Validate(); err != nil {
+		return fmt.Errorf("committed inspection has invalid retention policy: %w", err)
+	}
+	if result.MaintenanceState == repositorystate.MaintenanceIntentOnly {
+		if result.RetentionResultSHA256 != "" || result.RetentionStatus != "" || result.RetentionCompletedAt != "" || result.RetentionError != "" {
+			return fmt.Errorf("incomplete maintenance inspection contains terminal fields")
+		}
+		if result.MaintenanceAttempt == 2 && !lowerHex64(result.PriorAttemptResultSHA256) {
+			return fmt.Errorf("incomplete attempt 2 inspection requires prior result SHA-256")
+		}
+		if result.MaintenanceAttempt == 1 && result.PriorAttemptResultSHA256 != "" {
+			return fmt.Errorf("incomplete attempt 1 inspection has unexpected prior result SHA-256")
+		}
+		return nil
+	}
+	if !lowerHex64(result.RetentionResultSHA256) {
+		return fmt.Errorf("terminal maintenance inspection requires canonical result SHA-256")
+	}
+	if result.MaintenanceAttempt == 1 && result.PriorAttemptResultSHA256 != "" {
+		return fmt.Errorf("terminal attempt 1 inspection has unexpected prior result SHA-256")
+	}
+	if err := repository.Timestamp(result.RetentionCompletedAt).Validate(); err != nil {
+		return fmt.Errorf("terminal maintenance inspection requires completion time: %w", err)
+	}
+	if result.MaintenanceState == repositorystate.MaintenanceTerminalSucceeded {
+		if result.RetentionStatus != repository.RetentionSucceeded || result.RetentionError != "" {
+			return fmt.Errorf("succeeded maintenance inspection conflicts with terminal fields")
+		}
+	} else if result.RetentionStatus != repository.RetentionFailed || strings.TrimSpace(result.RetentionError) == "" {
+		return fmt.Errorf("failed maintenance inspection conflicts with terminal fields")
+	}
+	return nil
 }
 
 func validateRetentionIdentity(result RunnerResult, requireIntent bool) error {

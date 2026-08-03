@@ -44,9 +44,14 @@ type Result struct {
 	VerificationCompletedAt                 string                             `json:"verificationCompletedAt,omitempty"`
 	LatestSuccessfulVerificationCommitID    string                             `json:"latestSuccessfulVerificationCommitId,omitempty"`
 	LatestSuccessfulVerificationCompletedAt string                             `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
+	MaintenanceState                        MaintenanceState                   `json:"maintenanceState,omitempty"`
 	MaintenanceID                           repository.MaintenanceID           `json:"maintenanceId,omitempty"`
 	MaintenanceAttempt                      int                                `json:"maintenanceAttempt,omitempty"`
+	RetentionStartedAt                      string                             `json:"retentionStartedAt,omitempty"`
+	RetentionPolicy                         *repository.RetentionPolicy        `json:"retentionPolicy,omitempty"`
 	IntentSHA256                            string                             `json:"intentSha256,omitempty"`
+	RetentionResultSHA256                   string                             `json:"retentionResultSha256,omitempty"`
+	PriorAttemptResultSHA256                string                             `json:"priorAttemptResultSha256,omitempty"`
 	RetentionStatus                         repository.RetentionResultStatus   `json:"retentionStatus,omitempty"`
 	RetentionCompletedAt                    string                             `json:"retentionCompletedAt,omitempty"`
 	RetentionError                          string                             `json:"retentionError,omitempty"`

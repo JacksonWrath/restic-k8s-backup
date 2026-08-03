@@ -220,7 +220,15 @@ func (o *Orchestrator) reconcileRepositoryCommit(ctx context.Context, pvc *corev
 	if err := o.persistCommittedBackup(ctx, pvc, state, result, *request.Commit); err != nil {
 		return fmt.Errorf("persist repository-accepted backup before cleanup: %w", err)
 	}
-	return o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{})
+	if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{}); err != nil {
+		return err
+	}
+	settings, err := o.settingsFromPVC(pvc)
+	if err != nil {
+		return fmt.Errorf("resolve retention policy after accepted backup: %w", err)
+	}
+	_, err = o.reconcileAutomaticRetention(ctx, pvc, result, settings)
+	return err
 }
 
 func (o *Orchestrator) newCommitRequest(pvc *corev1.PersistentVolumeClaim, state pipeline.State, inspect, candidate restic.RunnerResult, verificationCompletedAt string) (repositorystate.Request, error) {

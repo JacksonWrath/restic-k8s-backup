@@ -227,6 +227,46 @@ spec:
 EOF
 }
 
+apply_retention_maintenance_pod() {
+  local pod_name="$1"
+  local target_namespace="$2"
+  local target_pvc="$3"
+
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod_name}
+  namespace: ${target_namespace}
+spec:
+  restartPolicy: Never
+  serviceAccountName: backup-orchestrator
+  containers:
+    - name: backup-orchestrator
+      image: ${image_ref}
+      imagePullPolicy: IfNotPresent
+      args:
+        - --namespace=${target_namespace}
+        - --run-retention-maintenance=${target_namespace}/${target_pvc}
+        - --restic-secret-namespace=${namespace}
+        - --nfs-server=127.0.0.1
+        - --nfs-path=/tmp/restic-nfs-test
+        - --nfs-csi-driver=hostPath
+        - --restic-secret-name=restic-repo-passwords
+        - --restic-secret-key=default-password
+        - --restic-image=${image_ref}
+        - --repository-scope=minikube
+        - --max-concurrent-jobs=1
+      env:
+        - name: JOB_NAME
+          value: ${pod_name}
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+EOF
+}
+
 prepare_isolated_namespace() {
   local target_namespace="$1"
   local binding_name="backup-orchestrator-${target_namespace}"

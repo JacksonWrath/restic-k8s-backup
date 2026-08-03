@@ -115,6 +115,9 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 		{name: "positional argument", args: []string{"--dry-run", "extra"}, wantErr: "unexpected positional"},
 		{name: "invalid repository scope", args: []string{"--dry-run", "--repository-scope=Not/Path/Safe"}, wantErr: "repository-scope"},
 		{name: "invalid derived repository scope", args: []string{"--dry-run", "--cluster-name=Cluster Name"}, wantErr: "repository-scope"},
+		{name: "malformed retention target", args: []string{"--dry-run", "--run-retention-maintenance=apps"}, wantErr: "namespace/pvc"},
+		{name: "retention target namespace mismatch", args: []string{"--dry-run", "--namespace=other", "--run-retention-maintenance=apps/data"}, wantErr: "must be empty or match"},
+		{name: "retention and restore modes", args: []string{"--dry-run", "--restore-only", "--run-retention-maintenance=apps/data"}, wantErr: "cannot be combined"},
 	}
 
 	for _, test := range tests {
@@ -126,6 +129,16 @@ func TestLoadRejectsInvalidInput(t *testing.T) {
 				t.Fatalf("Load error = %v, want error containing %q", err, test.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadAcceptsExplicitRetentionOnlyTarget(t *testing.T) {
+	cfg, err := Load([]string{"--dry-run", "--run-retention-maintenance=apps/data"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RunRetentionMaintenance != "apps/data" {
+		t.Fatalf("RunRetentionMaintenance = %q", cfg.RunRetentionMaintenance)
 	}
 }
 

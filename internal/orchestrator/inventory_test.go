@@ -154,6 +154,58 @@ func TestPreparePipelineWorkReattachesActiveRunnerForDisabledPVC(t *testing.T) {
 	}
 }
 
+func TestPreparePipelineWorkReattachesTerminalRetentionForDisabledPVC(t *testing.T) {
+	t.Parallel()
+
+	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	request := repositorystate.Request{
+		Version: repositorystate.RequestVersion, Operation: repositorystate.OperationRetention,
+		RepositoryScope: repository.Scope("homelab-primary"), Namespace: source.Namespace, PVC: source.Name,
+		Layout: repository.LayoutV2, PipelineID: repositoryHelperPipelineID,
+		Retention: &repositorystate.RetentionInput{
+			MaintenanceID: repository.MaintenanceID(repositoryHelperPipelineID), Attempt: 1,
+			StartedAt: repository.Timestamp("2026-08-02T12:10:00Z"), RepositoryID: strings.Repeat("a", 64),
+			HEADGeneration: 3, CommitID: repositoryHelperPipelineID, CommitSHA256: strings.Repeat("c", 64),
+			SnapshotID: strings.Repeat("b", 64), Policy: repository.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4},
+		},
+	}
+	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: repositoryHelperPipelineID, Operation: pipeline.OperationBackup}
+	job, err := restic.BuildRepositoryStateJob(restic.RepositoryStateJob{RunnerJob: restic.RunnerJob{
+		Name: "retention-job", Namespace: source.Namespace, Image: "example.test/runner:v1.2.3",
+		Metadata: kube.MetadataBuilder{}.Build(identity, pipeline.StageRetention, kube.Relationships{}), TargetPVC: source.Name,
+	}, Request: request})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.UID = types.UID("01234567-89ab-cdef-0123-456789abcdef")
+	job.Status.Succeeded = 1
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := fake.NewSimpleClientset(source, job, secret)
+	orchestrator := &Orchestrator{
+		kubeClient: kube.NewClient(typed, newSnapshotDynamicClient()),
+		config:     config.Config{RestoreOnly: true},
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	inventory, err := orchestrator.inventoryActiveRunners(context.Background(), []string{source.Namespace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, reserved, problems, err := orchestrator.preparePipelineWork(context.Background(), nil, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reserved != 0 || len(problems) != 0 || len(work) != 1 {
+		t.Fatalf("work=%d reserved=%d problems=%v, want one terminal retention reconciliation", len(work), reserved, problems)
+	}
+	if work[0].state.Phase() != pipeline.PhaseRetentionCompleted || work[0].state.Artifacts().RepositoryJob != job.Name {
+		t.Fatalf("terminal retention state = phase %q job %q", work[0].state.Phase(), work[0].state.Artifacts().RepositoryJob)
+	}
+}
+
 func TestPreparePipelineWorkCountsRestoreOnlyFilteredActiveBackupOnce(t *testing.T) {
 	t.Parallel()
 

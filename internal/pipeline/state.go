@@ -119,6 +119,8 @@ type Artifacts struct {
 	RepositoryInspectRequest string
 	RepositoryInitRequest    string
 	RepositoryCommitRequest  string
+	RetentionJob             string
+	RetentionRequest         string
 	RestoreSelector          string
 	ResticSnapshotID         string
 }
@@ -301,7 +303,7 @@ func validateIdentity(identity Identity) error {
 	if identity.SourcePVC == "" || identity.PipelineID == "" {
 		return fmt.Errorf("source PVC and pipeline ID are required")
 	}
-	if identity.Operation != OperationBackup && identity.Operation != OperationBootstrapProbe && !IsRestoreOperation(identity.Operation) {
+	if identity.Operation != OperationBackup && identity.Operation != OperationBootstrapProbe && identity.Operation != OperationRetentionMaintenance && !IsRestoreOperation(identity.Operation) {
 		return fmt.Errorf("unsupported pipeline operation %q", identity.Operation)
 	}
 	return nil
@@ -421,7 +423,7 @@ func describeGroup(sourcePVC, pipelineID string, resources []ObservedResource) (
 	byStage := make(map[Stage]ObservedResource)
 	var operation Operation
 	for _, resource := range resources {
-		if resource.Operation != OperationBackup && resource.Operation != OperationBootstrapProbe && !IsRestoreOperation(resource.Operation) {
+		if resource.Operation != OperationBackup && resource.Operation != OperationBootstrapProbe && resource.Operation != OperationRetentionMaintenance && !IsRestoreOperation(resource.Operation) {
 			reasons = append(reasons, fmt.Sprintf("%s %s has unsupported operation %q", resource.Kind, resource.Name, resource.Operation))
 		} else if operation == "" {
 			operation = resource.Operation
@@ -658,6 +660,8 @@ func (a *Artifacts) setRepositoryArtifact(stage Stage, name, request string) {
 		a.RepositoryInitJob, a.RepositoryInitRequest = name, request
 	case StageRepositoryCommit:
 		a.RepositoryCommitJob, a.RepositoryCommitRequest = name, request
+	case StageRetention:
+		a.RetentionJob, a.RetentionRequest = name, request
 	}
 }
 
@@ -744,10 +748,9 @@ func reconstructRepositoryHelper(identity Identity, byStage map[Stage]ObservedRe
 		phase = completed
 		outcome = runnerOutcome(job.JobSucceeded)
 	}
-	return State{
-		phase: phase, outcome: outcome, identity: identity,
-		artifacts: Artifacts{RepositoryJob: job.Name},
-	}
+	artifacts := artifactsFromObserved(byStage)
+	artifacts.RepositoryJob = job.Name
+	return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
 }
 
 func repositoryPhases(stage Stage) (Phase, Phase) {

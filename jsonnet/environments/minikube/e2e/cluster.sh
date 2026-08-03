@@ -92,15 +92,26 @@ setup_cluster() {
   kubectl wait -n "${namespace}" --for=condition=Ready --timeout=180s pod/mock-app
 
   log "Building ${image_ref}"
-  docker build -t "${image_ref}" "${repo_root}"
+  # A provenance attestation makes the local tag a multi-manifest index. The
+  # minikube Docker loader can then retain the old same-tag platform image even
+  # with --overwrite, so build a directly loadable single-platform image.
+  docker build --provenance=false -t "${image_ref}" "${repo_root}"
 
 	log "Checking combined runner image binaries"
 	docker run --rm --entrypoint /bin/sh "${image_ref}" -c \
 		'test -x /usr/local/bin/backup-orchestrator && command -v restic >/dev/null'
 
   log "Loading image into minikube"
-  minikube image rm --profile="${profile}" "${image_ref}" >/dev/null 2>&1 || true
+  # Terminated test containers can keep the old image referenced after their
+  # Kubernetes Pods are deleted. Force-untag only this exact local test image
+  # so the subsequent load cannot silently retain stale same-tag content.
+  minikube ssh --profile="${profile}" -- docker image rm --force "${image_ref}" >/dev/null 2>&1 || true
   minikube image load --profile="${profile}" --overwrite=true "${image_ref}"
+  loaded_image_id="$(minikube ssh --profile="${profile}" -- docker image inspect "${image_ref}" --format '{{.Id}}' | tr -d '\r')"
+  if [[ "${loaded_image_id}" != sha256:* ]]; then
+    printf 'Unable to resolve loaded image ID for %s: %s\n' "${image_ref}" "${loaded_image_id}" >&2
+    return 1
+  fi
 
   log "Deploying orchestrator via Tanka"
   apply_tanka "false" "false"

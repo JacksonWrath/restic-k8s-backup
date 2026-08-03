@@ -132,9 +132,10 @@ func (c *Client) DiscoverPipelineResources(ctx context.Context, namespace, selec
 	return resources, nil
 }
 
-// DiscoverActiveRunnerJobs inventories every non-terminal managed runner in a
-// namespace before source-PVC selection. Candidate Jobs remain visible with
-// validation issues so callers can reserve capacity without adopting them.
+// DiscoverActiveRunnerJobs inventories every non-terminal managed runner and
+// every terminal retention runner in a namespace before source-PVC selection.
+// Terminal retention evidence remains visible even for a disabled PVC so its
+// durable result can be projected before cleanup.
 func (c *Client) DiscoverActiveRunnerJobs(ctx context.Context, namespace string) ([]PipelineResourceDescription, error) {
 	jobs, err := c.typed.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: LabelManagedBy + "=" + ManagedByValue,
@@ -147,7 +148,7 @@ func (c *Client) DiscoverActiveRunnerJobs(ctx context.Context, namespace string)
 	for index := range jobs.Items {
 		job := &jobs.Items[index]
 		complete, _ := JobCompletion(job.Status)
-		if !complete {
+		if !complete || job.Labels[LabelStage] == string(pipeline.StageRetention) {
 			active = append(active, job)
 		}
 	}

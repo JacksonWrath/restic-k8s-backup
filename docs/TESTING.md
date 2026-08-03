@@ -36,16 +36,19 @@ Test files follow their owning production concerns:
   canonical inputs, fixed-path enforcement, initialization interruption and
   resumption, all commit/HEAD publication crash points, fail-closed locks,
   exact Restic identity/tag validation, idempotency, contradictions, strict
-  non-destructive retention planning, immutable intent/result publication,
-  attempt ordering, deterministic ledger classification, and publication/
-  readback crash boundaries.
+  retention planning, exact sorted forget plus separate prune execution,
+  empty-removal handling, immutable intent/result publication under the writer
+  lock, attempt ordering, deterministic actionable-ledger discovery, and every
+  destructive/publication/readback crash boundary.
 - `internal/kube/jobs_test.go`, `discovery_test.go`, `volumes_test.go`,
   `credentials_test.go`, and `infrastructure_test.go` cover facade operations
   at their Kubernetes ownership boundary.
 - `internal/orchestrator/run_test.go`, `backup_test.go`, `restore_test.go`,
   `runner_observation_test.go`, `infrastructure_test.go`,
-  `explicit_cleanup_test.go`, `inventory_test.go`, `scheduler_test.go`, and
-  `state_test.go` cover finite workflow orchestration by concern.
+  `explicit_cleanup_test.go`, `retention_test.go`, `inventory_test.go`,
+  `scheduler_test.go`, and `state_test.go` cover finite workflow orchestration
+  by concern. `internal/kube/annotation_patch_test.go` covers exact selective
+  annotation comparison and mutation.
 
 Phase 3 change detectors additionally prove that candidate scripts contain no
 initialization, forget, prune, bootstrap, or raw-`latest` transition; typed
@@ -120,7 +123,7 @@ are covered by the builder and integrated tests.
 
 ## 2. Automated E2E Run
 
-Run the current Phase 3-compatible suite with:
+Run the current default suite with:
 
 ```bash
 make e2e
@@ -141,14 +144,17 @@ repository and exact HEAD-based recovery remains assigned to Phase 5. Phase 5
 must update those scenarios to resolve and restore the exact committed HEAD
 before re-enabling them by default.
 
-The remaining-phase design audit adds mandatory change detectors before those
-phases can close:
+The remaining-phase design audit defines mandatory change detectors. Phase 4
+now covers:
 
-- Phase 4 covers deterministic automatic maintenance ID, explicit action
-  collision and selection, zero-removal success, one exact-ID forget followed
-  by separate prune, attempt-2 replanning under unchanged HEAD, disabled PVC
-  behavior, multiple actionable ledgers, projection conflicts, and every
-  destructive/publication crash boundary.
+- deterministic automatic maintenance ID, exact explicit action discovery,
+  zero-removal success, one exact-ID forget followed by separate prune,
+  attempt-2 replanning under unchanged HEAD, disabled PVC observation,
+  multiple-actionable rejection, projection conflicts, and every destructive/
+  publication crash boundary.
+
+The later phases still require:
+
 - Phase 5 covers absent versus initialized versus incomplete versus committed
   repositories for empty and non-empty targets in both modes; exact HEAD and
   unique typed-prefix selection; resolve/validate helper proof and discovery;
@@ -175,30 +181,37 @@ The default suite currently performs these checks:
    the Tanka environment.
 2. Runs a successful snapshot/clone backup with exact-ID restore verification,
    durable source-PVC annotations, namespace-local credentials, and normal
-   ephemeral cleanup. While live, it proves inspection, initialization,
-   candidate, verification, and commit Pods all use that exact loaded imageID.
-3. Corrupts the accepted source-PVC pipeline fact, proves the next run records
+   ephemeral cleanup. It also verifies automatic retention uses the accepted
+   commit as its action ID, projects an exact succeeded result, persists the
+   canonical intent/result ledger, and removes the terminal retention Job.
+   While live, it proves inspection, initialization, candidate, verification,
+   commit, and retention Pods all use that exact loaded imageID.
+3. Disables the source PVC and runs explicit retention-only maintenance,
+   proving the mode still targets it, allocates a fresh action after resolving
+   the automatic ledger, projects success, cleans its Jobs, and does not create
+   a backup pipeline.
+4. Corrupts the accepted source-PVC pipeline fact, proves the next run records
    `NeedsAttention`, creates no data-path or commit resource, preserves the
    inspection evidence and prior successful backup fields, and leaves
    `HEAD.json` byte-for-byte unchanged.
-4. Reconstructs a partially cleaned, durably finalized pipeline as
+5. Reconstructs a partially cleaned, durably finalized pipeline as
    `cleanup-only`, removes its remaining snapshot, and proves that it creates
    no new runner or derived PVC.
-5. Forces a candidate verification mismatch, expects Restic exit code `42`,
+6. Forces a candidate verification mismatch, expects Restic exit code `42`,
    records `VerificationFailed`, creates no repository-commit Job, proves HEAD
    still selects the prior accepted snapshot, and preserves candidate evidence
    for inspection.
-6. In the isolated `restic-e2e-reconstruction` namespace, resumes a compatible
+7. In the isolated `restic-e2e-reconstruction` namespace, resumes a compatible
    pre-existing snapshot and rejects a metadata-correct snapshot whose
    immutable source PVC is wrong, leaving the incompatible resource untouched.
-7. Concurrently with step 6, in the isolated `restic-e2e-inventory` namespace,
+8. Concurrently with step 7, in the isolated `restic-e2e-inventory` namespace,
    reattaches an active Restore Job for a disabled PVC under a one-runner limit.
    A forced Pending observation returns `still-active`, preserves the Job and
    its capacity, and prevents a queued PVC from creating any resource.
-8. Runs explicit NFS cleanup against a compatible managed pair, then proves an
+9. Runs explicit NFS cleanup against a compatible managed pair, then proves an
     incompatibly configured same-named pair is rejected and preserved.
 
-Steps 6 and 7 form one bounded parallel group. The baseline backup must create
+Steps 7 and 8 form one bounded parallel group. The baseline backup must create
 the repository first, and explicit NFS cleanup deletes shared infrastructure,
 so the remaining checks stay linear on one minikube cluster.
 

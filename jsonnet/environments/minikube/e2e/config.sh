@@ -12,6 +12,7 @@ namespace="default"
 image_repo="${IMAGE_REPO:-homelab/backup-orchestrator}"
 image_tag="${IMAGE_TAG:-local}"
 image_ref="${image_repo}:${image_tag}"
+loaded_image_id=""
 job_prefix="${JOB_PREFIX:-manual-test-run}"
 job_timeout="${JOB_TIMEOUT:-10m}"
 # Exact repository-HEAD recovery is introduced in Phase 6. Keep the legacy

@@ -57,6 +57,7 @@ type Config struct {
 	DryRun                  bool
 	CurrentJobName          string
 	RestoreOnly             bool
+	RunRetentionMaintenance string
 	CleanupManagedResources bool
 	CleanupTimeout          time.Duration
 	Kubeconfig              string
@@ -144,6 +145,17 @@ func (cfg Config) Validate() error {
 	if cfg.CleanupTimeout <= 0 {
 		problems = append(problems, "--cleanup-timeout must be positive")
 	}
+	if cfg.RunRetentionMaintenance != "" {
+		namespace, _, err := ParseRetentionMaintenanceTarget(cfg.RunRetentionMaintenance)
+		if err != nil {
+			problems = append(problems, "--run-retention-maintenance: "+err.Error())
+		} else if cfg.Namespace != "" && cfg.Namespace != namespace {
+			problems = append(problems, "--namespace must be empty or match the explicit retention target namespace")
+		}
+		if cfg.RestoreOnly || cfg.CleanupManagedResources {
+			problems = append(problems, "--run-retention-maintenance cannot be combined with --restore-only or --cleanup-managed-resources")
+		}
+	}
 	if _, err := repository.ParseScope(cfg.RepositoryScope); err != nil {
 		problems = append(problems, "--repository-scope: "+err.Error())
 	}
@@ -164,7 +176,7 @@ func (cfg Config) Validate() error {
 		if cfg.NFSCSIDriver == "" {
 			problems = append(problems, "--nfs-csi-driver is required")
 		}
-		if cfg.DefaultSnapshotClass == "" {
+		if cfg.DefaultSnapshotClass == "" && cfg.RunRetentionMaintenance == "" {
 			problems = append(problems, "--default-snapshot-class is required")
 		}
 		if cfg.ResticSecretNamespace == "" {
@@ -181,7 +193,7 @@ func (cfg Config) Validate() error {
 		} else if err := restic.ValidateRunnerImage(cfg.ResticImage); err != nil {
 			problems = append(problems, "--restic-image: "+err.Error())
 		}
-		if cfg.ClusterName == "" {
+		if cfg.ClusterName == "" && cfg.RunRetentionMaintenance == "" {
 			problems = append(problems, "--cluster-name is required")
 		}
 	}
@@ -190,6 +202,18 @@ func (cfg Config) Validate() error {
 		return fmt.Errorf("invalid configuration: %s", strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+func ParseRetentionMaintenanceTarget(value string) (string, string, error) {
+	parts := strings.Split(value, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("target must use exact namespace/pvc form")
+	}
+	source := repository.Source{Scope: "validation", Namespace: parts[0], PVC: parts[1]}
+	if err := source.Validate(); err != nil {
+		return "", "", err
+	}
+	return parts[0], parts[1], nil
 }
 
 // ValidateRestoreSelector accepts the documented restore selector forms: the
@@ -233,6 +257,7 @@ func newFlagSet(cfg *Config, output io.Writer) *flag.FlagSet {
 	flags.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error.")
 	flags.BoolVar(&cfg.DryRun, "dry-run", false, "Print planned actions without creating or deleting resources.")
 	flags.BoolVar(&cfg.RestoreOnly, "restore-only", false, "Skip regular backups and only process restore triggers or auto-restores.")
+	flags.StringVar(&cfg.RunRetentionMaintenance, "run-retention-maintenance", "", "Run finite retention-only maintenance for one namespace/pvc target.")
 	flags.BoolVar(&cfg.CleanupManagedResources, "cleanup-managed-resources", false, "Explicitly delete owned pipeline resources and unused managed NFS infrastructure in the target scope, then exit.")
 	flags.DurationVar(&cfg.CleanupTimeout, "cleanup-timeout", DefaultCleanupTimeout, "Overall deadline for explicit managed-resource cleanup.")
 	return flags
@@ -251,6 +276,7 @@ func trimStrings(cfg *Config) {
 	cfg.ResticImage = strings.TrimSpace(cfg.ResticImage)
 	cfg.ClusterName = strings.TrimSpace(cfg.ClusterName)
 	cfg.RepositoryScope = strings.TrimSpace(cfg.RepositoryScope)
+	cfg.RunRetentionMaintenance = strings.TrimSpace(cfg.RunRetentionMaintenance)
 	cfg.LogLevel = strings.TrimSpace(cfg.LogLevel)
 }
 

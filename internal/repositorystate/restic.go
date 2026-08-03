@@ -30,7 +30,34 @@ type Restic interface {
 	Initialize(ctx context.Context, repositoryPath string) error
 	RepositoryID(ctx context.Context, repositoryPath string) (string, error)
 	Snapshots(ctx context.Context, repositoryPath string, snapshotID string) ([]Snapshot, error)
+	SnapshotsByTags(ctx context.Context, repositoryPath string, tags []string) ([]Snapshot, error)
 	RetentionPlan(ctx context.Context, repositoryPath string, policy repository.RetentionPolicy, tags []string) ([]RetentionGroup, error)
+	Forget(ctx context.Context, repositoryPath string, snapshotIDs []string) error
+	Prune(ctx context.Context, repositoryPath string) error
+}
+
+// Forget removes only the exact, already-authorized full snapshot IDs. Policy
+// flags and --prune are deliberately unavailable at this boundary.
+func (r ExecRestic) Forget(ctx context.Context, repositoryPath string, snapshotIDs []string) error {
+	if len(snapshotIDs) == 0 {
+		return fmt.Errorf("exact retention forget requires at least one snapshot ID")
+	}
+	arguments := []string{"forget"}
+	for _, snapshotID := range snapshotIDs {
+		if err := repository.ValidateFullResticID("retention removal snapshot ID", snapshotID); err != nil {
+			return err
+		}
+		arguments = append(arguments, snapshotID)
+	}
+	_, err := r.run(ctx, repositoryPath, arguments...)
+	return err
+}
+
+// Prune is a distinct command so exact deletion authorization can never be
+// widened by combining policy evaluation, forget, and prune in one call.
+func (r ExecRestic) Prune(ctx context.Context, repositoryPath string) error {
+	_, err := r.run(ctx, repositoryPath, "prune")
+	return err
 }
 
 func (r ExecRestic) RetentionPlan(ctx context.Context, repositoryPath string, policy repository.RetentionPolicy, tags []string) ([]RetentionGroup, error) {
@@ -112,6 +139,17 @@ func (r ExecRestic) Snapshots(ctx context.Context, repositoryPath string, snapsh
 	if snapshotID != "" {
 		arguments = append(arguments, snapshotID)
 	}
+	return r.snapshots(ctx, repositoryPath, arguments)
+}
+
+func (r ExecRestic) SnapshotsByTags(ctx context.Context, repositoryPath string, tags []string) ([]Snapshot, error) {
+	if len(tags) == 0 {
+		return nil, fmt.Errorf("typed snapshot listing requires a non-empty conjunctive tag filter")
+	}
+	return r.snapshots(ctx, repositoryPath, []string{"snapshots", "--json", "--no-lock", "--tag", strings.Join(tags, ",")})
+}
+
+func (r ExecRestic) snapshots(ctx context.Context, repositoryPath string, arguments []string) ([]Snapshot, error) {
 	output, err := r.run(ctx, repositoryPath, arguments...)
 	if err != nil {
 		return nil, err

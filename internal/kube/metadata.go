@@ -59,6 +59,14 @@ const (
 	AnnotationLastAttemptStatus                 = "backup.restic.io/last-attempt-status"
 	AnnotationLastAttemptOperation              = "backup.restic.io/last-attempt-operation"
 	AnnotationLastAttemptPipelineID             = "backup.restic.io/last-attempt-pipeline-id"
+	AnnotationLastRetentionMaintenanceID        = "backup.restic.io/last-retention-maintenance-id"
+	AnnotationLastRetentionCommit               = "backup.restic.io/last-retention-commit"
+	AnnotationLastRetentionAttempt              = "backup.restic.io/last-retention-attempt"
+	AnnotationLastRetentionStartedAt            = "backup.restic.io/last-retention-started-at"
+	AnnotationLastRetentionCompletedAt          = "backup.restic.io/last-retention-completed-at"
+	AnnotationLastRetentionStatus               = "backup.restic.io/last-retention-status"
+	AnnotationLastRetentionIntentSHA256         = "backup.restic.io/last-retention-intent-sha256"
+	AnnotationLastRetentionError                = "backup.restic.io/last-retention-error"
 
 	ManagedByValue = "restic-backup-orchestrator"
 )

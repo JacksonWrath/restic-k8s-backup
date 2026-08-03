@@ -38,6 +38,7 @@ main() {
 
   setup_cluster
   run_backup_validation
+  run_explicit_retention_validation
   run_committed_history_contradiction_validation
 
   # Both tests depend on the baseline repository, but the cleanup-only path

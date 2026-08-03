@@ -89,8 +89,14 @@ func (o *Orchestrator) preparePipelineWork(ctx context.Context, enabledPVCs []co
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("reconstruct source PVC %s for active runner inventory: %w", key, err)
 		}
-		if len(runners) != 1 || !state.ActiveRunner() || activeRunnerJobName(state) != runners[0].description.Name {
-			reservedActive += len(runners)
+		validTerminalRetention := len(runners) == 1 && state.Phase() == pipeline.PhaseRetentionCompleted && state.Artifacts().RepositoryJob == runners[0].description.Name
+		if len(runners) != 1 || (!state.ActiveRunner() && !validTerminalRetention) || activeRunnerJobName(state) != runners[0].description.Name && !validTerminalRetention {
+			for _, runner := range runners {
+				complete := runner.description.Runner != nil && runner.description.Runner.Complete
+				if !complete {
+					reservedActive++
+				}
+			}
 			reason := fmt.Sprintf("reconstructed phase %q does not identify the inventoried active Job", state.Phase())
 			if state.Phase() == pipeline.PhaseNeedsAttention {
 				reason = strings.Join(state.Reasons(), "; ")
@@ -101,7 +107,11 @@ func (o *Orchestrator) preparePipelineWork(ctx context.Context, enabledPVCs []co
 			continue
 		}
 
-		o.logger.Info("reattaching inventoried active runner", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", activeRunnerJobName(state), "phase", state.Phase())
+		jobName := activeRunnerJobName(state)
+		if validTerminalRetention {
+			jobName = state.Artifacts().RepositoryJob
+		}
+		o.logger.Info("reattaching inventoried runner", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName, "phase", state.Phase())
 		work = append(work, pipelineWork{pvc: *pvc, state: state})
 	}
 

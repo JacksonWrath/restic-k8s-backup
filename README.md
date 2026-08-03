@@ -32,7 +32,8 @@ The orchestrator:
   resources;
 - resumes interrupted backup, verification, restore, and cleanup work from
   Kubernetes resources and PVC metadata; and
-- supports declarative restores and explicit managed-resource cleanup.
+- supports declarative restores, explicit retention-only maintenance, and
+  explicit managed-resource cleanup.
 
 It does not back up Kubernetes objects or coordinate application-specific
 freeze/thaw hooks. Snapshots are crash-consistent unless the application and
@@ -145,6 +146,12 @@ settings used for deployment. Review its logs before resuming scheduled work.
 The detailed safety and ordering rules are in
 [docs/DESIGN.md](docs/DESIGN.md), while exact flags are in
 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
+
+To run retention without creating a backup, start the same image as a finite
+one-off workload with
+`--run-retention-maintenance=<namespace>/<pvc>`. This mode may target a
+disabled PVC, resumes one exact actionable ledger before allocating a fresh
+maintenance ID, and preserves the accepted `last-backup-*` fields.
 
 For a manual Restic restore outside the orchestrator, follow the fallback
 walkthrough in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#5-restore-walkthrough).
