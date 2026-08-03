@@ -8,9 +8,11 @@ make complete-cluster recovery select an exact accepted Restic snapshot using
 state that survives with the NFS repositories, rather than relying on source
 PVC annotations or an unqualified Restic `latest` lookup.
 
-The direction was approved on 2026-08-02. Phases 0 through 2 are complete: the
-structured helper and durable publication protocol are implemented without
-switching the normal data-path lifecycle yet.
+The direction was approved on 2026-08-02. Phases 0 through 3 are complete. The
+normal backup path creates an exact typed candidate, performs required
+verification, and advances the repository commit and HEAD before source-PVC
+finalization and cleanup. Retention and recovery selection remain assigned to
+later phases.
 [DESIGN.md](DESIGN.md) is the approved contract, while
 [IMPLEMENTATION.md](IMPLEMENTATION.md) identifies the current rollout boundary.
 
@@ -26,7 +28,7 @@ unapproved questions in
 | 0 | Finalize the behavioral contract and decision gates | Complete |
 | 1 | Introduce collision-free repository identity and record schemas | Complete |
 | 2 | Add structured repository-state runner support | Complete |
-| 3 | Separate candidate backup, verification, and repository commit | Not started |
+| 3 | Separate candidate backup, verification, and repository commit | Complete |
 | 4 | Move retention after acceptance and protect the committed snapshot | Not started |
 | 5 | Register legacy repositories and provide a safe migration path | Not started |
 | 6 | Restore exact committed snapshots after cluster-state loss | Not started |
@@ -39,8 +41,8 @@ land; do not mark a phase complete until all of its acceptance criteria pass.
 
 ## Problem statement
 
-The current implementation stores useful information in Restic, but not enough
-authoritative recovery state:
+The implementation that preceded this plan stored useful information in
+Restic, but not enough authoritative recovery state:
 
 - each backup uses the configured cluster as the Restic host and writes the
   namespace and PVC name as snapshot tags;
@@ -676,6 +678,9 @@ Every phase must preserve these properties:
 
 ## Phase 3: Candidate, verification, and commit sequencing
 
+**Status: Complete.** Review remediation and its final evidence are tracked in
+[PHASE_3_REVIEW_REMEDIATION_PLAN.md](PHASE_3_REVIEW_REMEDIATION_PLAN.md).
+
 ### Scope
 
 - Remove forget/prune from candidate backup execution.
@@ -937,10 +942,10 @@ newer repository-state version or write to a migrated location incorrectly.
 - [x] Central v2/legacy repository locator implemented.
 - [x] Strict record types and canonical serialization implemented.
 - [x] Structured repository-state command and Job contracts implemented.
-- [ ] Candidate backup no longer runs retention.
-- [ ] Verification gates repository commit.
+- [x] Candidate backup no longer runs retention.
+- [x] Verification gates repository commit.
 - [x] Atomic commit/HEAD protocol implemented and fault-tested.
-- [ ] PVC finalization cross-checks repository commit.
+- [x] PVC finalization cross-checks repository commit.
 - [ ] Retention is post-acceptance and HEAD-safe.
 - [ ] Bootstrap and declarative latest restore exact HEAD.
 
@@ -970,3 +975,5 @@ newer repository-state version or write to a migrated location incorrectly.
 | 2026-08-02 | 0 | Finalized dual durability domains, exact public v1 schemas, typed identity/tags, publication/storage assumptions, runner/capacity policy, retention projection/retry, recovery selection, legacy CLI, threat boundary, and downgrade gate | `docs/DESIGN.md` |
 | 2026-08-02 | 1 | Added schema-only repository identity, locators, records, canonical hashing/parsing, typed tags, scope configuration/Jsonnet support, collision and symlink protection; runtime repository behavior remains unchanged | `internal/repository`, `internal/config`, `jsonnet/backup.libsonnet`; `go test ./...`; `go vet ./...`; `go test -race ./...`; `make e2e` |
 | 2026-08-02 | 2 | Implemented the structured repository-state command, exact Job/discovery contracts, version-tagged combined helper/Restic image, atomic initialization/commit/HEAD publication, strict results, helper reconstruction, shared capacity accounting, and crash-boundary tests; normal backup/restore sequencing remains unchanged pending Phases 3 and 4 | `internal/repositorystate`, `internal/restic`, `internal/pipeline`, `internal/kube`, `internal/orchestrator`, `Dockerfile`; `go test ./...`; `go vet ./...`; `go test -race ./...`; image build and Restic 0.18.1 runtime check; `make e2e` |
+| 2026-08-02 | 3 | Separated candidate creation from repository acceptance: backups now use typed v2 identity and return an exact full snapshot ID without retention, required verification gates an atomic repository commit/HEAD update, PVC finalization cross-checks the same source/pipeline/snapshot/commit, reconstruction resumes repository stages without duplicating the candidate, failed or contradictory evidence is preserved fail-closed, and read-only repository inspection uses lock-free Restic reads | `internal/restic`, `internal/repositorystate`, `internal/pipeline`, `internal/kube`, `internal/orchestrator`, `jsonnet/environments/minikube/e2e`; `go test ./...`; `go vet ./...`; `go test -race ./...`; `make e2e` |
+| 2026-08-02 | 3 remediation | Completed the explicit immutable combined runner image, complete repository/PVC acceptance agreement, restored orchestration-level clone-failure coverage, removal of unreachable candidate restore behavior, and integrated contradiction/image checks | [PHASE_3_REVIEW_REMEDIATION_PLAN.md](PHASE_3_REVIEW_REMEDIATION_PLAN.md); Go test/vet/race, Jsonnet render, Bash syntax, ShellCheck 0.11.0, diff check, container smoke, and default E2E all passed |

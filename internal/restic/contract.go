@@ -7,6 +7,7 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -26,6 +27,7 @@ type DiscoveredRunnerContract struct {
 	RepositoryRequest   string
 	JobName             string
 	PipelineID          string
+	RepositoryScope     string
 }
 
 // ValidateDiscoveredRunner checks the stage behavior and immutable PVC,
@@ -85,7 +87,29 @@ func ValidateDiscoveredRunner(runner *kube.RunnerDescription, contract Discovere
 	}
 	issues = append(issues, validateLiteralEnvironment(environment, "TARGET_NS", contract.Namespace)...)
 	issues = append(issues, validateLiteralEnvironment(environment, "TARGET_PVC", contract.SourcePVCName)...)
-	issues = append(issues, validateLiteralEnvironment(environment, "RESTIC_REPOSITORY", stageContract.environment.repositoryMountPath+"/"+contract.Namespace+"-"+contract.SourcePVCName)...)
+	repositoryPath := stageContract.environment.repositoryMountPath + "/" + contract.Namespace + "-" + contract.SourcePVCName
+	if contract.Stage == pipeline.StageBackup || contract.Stage == pipeline.StageVerification {
+		source := repository.Source{Scope: repository.Scope(contract.RepositoryScope), Namespace: contract.Namespace, PVC: contract.SourcePVCName}
+		paths, err := repository.Resolve(stageContract.environment.repositoryMountPath, source, repository.LayoutV2)
+		if err != nil {
+			issues = append(issues, fmt.Sprintf("runner repository identity is invalid: %v", err))
+		} else {
+			repositoryPath = paths.Repository
+		}
+		issues = append(issues, validateLiteralEnvironment(environment, "REPOSITORY_SCOPE", contract.RepositoryScope)...)
+		issues = append(issues, validateLiteralEnvironment(environment, "PIPELINE_ID", contract.PipelineID)...)
+		if contract.Stage == pipeline.StageBackup {
+			tags, err := repository.SnapshotTags(source, contract.PipelineID)
+			if err != nil {
+				issues = append(issues, fmt.Sprintf("candidate snapshot tags are invalid: %v", err))
+			} else {
+				for index, name := range []string{"RESTIC_TAG_IDENTITY", "RESTIC_TAG_SCOPE", "RESTIC_TAG_NAMESPACE", "RESTIC_TAG_PVC", "RESTIC_TAG_PIPELINE"} {
+					issues = append(issues, validateLiteralEnvironment(environment, name, tags[index])...)
+				}
+			}
+		}
+	}
+	issues = append(issues, validateLiteralEnvironment(environment, "RESTIC_REPOSITORY", repositoryPath)...)
 	password, found := environment["RESTIC_PASSWORD"]
 	if !found {
 		issues = append(issues, "runner environment is missing RESTIC_PASSWORD")

@@ -233,6 +233,59 @@ func TestInspectAndRetentionPublishStructuredDurableState(t *testing.T) {
 	}
 }
 
+func TestCommittedResultsCarryCanonicalCommitAndHEADVerificationProof(t *testing.T) {
+	mountRoot := t.TempDir()
+	restic := &fakeRestic{repositoryID: testRepositoryID, snapshots: make(map[string]Snapshot)}
+	if _, err := mustEngine(t, mountRoot, restic, initializeRequest(testPipelineOne), nil).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tags, err := repository.SnapshotTags(testSource(), testPipelineOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restic.snapshots[testSnapshotOne] = Snapshot{ID: testSnapshotOne, Tags: tags}
+	verifiedAt := repository.Timestamp("2026-08-02T13:07:00Z")
+	first := commitRequest(testPipelineOne, testSnapshotOne, ExpectedHEAD{})
+	first.Commit.Verification = repository.CommitVerification{Status: repository.VerificationSucceeded, CompletedAt: &verifiedAt}
+	firstResult, err := mustEngine(t, mountRoot, restic, first, nil).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstResult.BackupPipelineID != testPipelineOne || firstResult.AcceptanceMode != repository.AcceptancePipelinePolicy ||
+		firstResult.SnapshotIdentityVersion != repository.SnapshotIdentityTypedV1 || firstResult.VerificationStatus != repository.VerificationSucceeded ||
+		firstResult.VerificationCompletedAt != string(verifiedAt) || firstResult.LatestSuccessfulVerificationCommitID != testPipelineOne ||
+		firstResult.LatestSuccessfulVerificationCompletedAt != string(verifiedAt) {
+		t.Fatalf("verified commit result omitted canonical proof: %#v", firstResult)
+	}
+
+	tags, err = repository.SnapshotTags(testSource(), testPipelineTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restic.snapshots[testSnapshotTwo] = Snapshot{ID: testSnapshotTwo, Tags: tags}
+	head := readHEAD(t, mustPaths(t, mountRoot).HEAD)
+	second := commitRequest(testPipelineTwo, testSnapshotTwo, ExpectedHEAD{Generation: head.Generation, CommitID: &head.CommitID, CommitSHA256: &head.CommitSHA256})
+	second.Commit.Verification = repository.CommitVerification{Status: repository.VerificationNotRequired}
+	secondResult, err := mustEngine(t, mountRoot, restic, second, nil).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondResult.VerificationStatus != repository.VerificationNotRequired || secondResult.VerificationCompletedAt != "" ||
+		secondResult.LatestSuccessfulVerificationCommitID != testPipelineOne || secondResult.LatestSuccessfulVerificationCompletedAt != string(verifiedAt) {
+		t.Fatalf("not-required commit did not carry forward validated HEAD verification: %#v", secondResult)
+	}
+
+	inspect := initializeRequest(testPipelineTwo)
+	inspect.Operation, inspect.CreatedAt = OperationInspect, nil
+	inspected, err := mustEngine(t, mountRoot, restic, inspect, nil).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspected.BackupPipelineID != secondResult.BackupPipelineID || inspected.LatestSuccessfulVerificationCommitID != testPipelineOne || inspected.LatestSuccessfulVerificationCompletedAt != string(verifiedAt) {
+		t.Fatalf("inspection did not carry selected commit and HEAD proof: %#v", inspected)
+	}
+}
+
 func TestNewRejectsRepositoryPathSymlink(t *testing.T) {
 	mountRoot := t.TempDir()
 	paths := mustPaths(t, mountRoot)

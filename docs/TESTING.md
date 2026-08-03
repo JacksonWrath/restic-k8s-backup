@@ -43,6 +43,18 @@ Test files follow their owning production concerns:
   `explicit_cleanup_test.go`, `inventory_test.go`, `scheduler_test.go`, and
   `state_test.go` cover finite workflow orchestration by concern.
 
+Phase 3 change detectors additionally prove that candidate scripts contain no
+initialization, forget, prune, bootstrap, or raw-`latest` transition; typed
+candidate results require full snapshot/source/pipeline identity; every
+repository-state committed result carries the selected commit and HEAD
+verification proof; each source-PVC/repository mismatch independently records
+`NeedsAttention` without mutation, including exact repository source and
+pre-commit resumption checks; clone creation failures remain covered through
+`reconcileBackup`; repository commit stages reconstruct alongside
+their candidate evidence; and PVC finalization projects the exact repository
+scope, pipeline, commit, snapshot, acceptance, identity-version, and
+verification facts.
+
 Use package-scoped commands while iterating, for example:
 
 ```bash
@@ -53,6 +65,17 @@ go test ./internal/orchestrator
 ```
 
 The repository-wide commands remain the required final local verification.
+
+Lint the complete sourced E2E harness as one Bash program:
+
+```bash
+cd jsonnet/environments/minikube
+shellcheck -x run-e2e.sh
+cd ../../..
+```
+
+Running the files independently loses their shared configuration context and
+produces false unused/unassigned-variable findings.
 
 To render the minikube Tanka environment without applying it:
 
@@ -74,7 +97,7 @@ are covered by the builder and integrated tests.
 
 ## 2. Automated E2E Run
 
-Run the complete suite with:
+Run the current Phase 3-compatible suite with:
 
 ```bash
 make e2e
@@ -88,50 +111,53 @@ settings with the environment variables in
 [`e2e/config.sh`](../jsonnet/environments/minikube/e2e/config.sh). Set
 `E2E_PARALLEL_TESTS=0` to serialize every scenario while debugging.
 
+The legacy standalone, bootstrap, and declarative raw-`latest` restore
+scenarios remain in the harness but are gated by `RUN_RESTORE_TEST=1`. They are
+not part of the default suite while candidate backups write only the v2
+repository and exact HEAD-based recovery remains assigned to Phase 6. Phase 6
+must update those scenarios to resolve and restore the exact committed HEAD
+before re-enabling them by default.
+
 The entrypoint is intentionally small. Files under
 [`jsonnet/environments/minikube/e2e`](../jsonnet/environments/minikube/e2e)
 separate configuration, reusable Kubernetes/wait/debug helpers, cluster
 setup/cleanup, core backup and reconstruction checks, restore checks, NFS
 checks, and suite orchestration.
 
-The suite currently performs these checks:
+The default suite currently performs these checks:
 
 1. Enables the CSI snapshot addons, installs Jsonnet dependencies, applies the
-   fixtures, builds the orchestrator image, loads it into minikube, and deploys
+   fixtures, builds the combined image, proves it contains executable
+   orchestrator and Restic binaries, force-loads it into minikube, and deploys
    the Tanka environment.
 2. Runs a successful snapshot/clone backup with exact-ID restore verification,
    durable source-PVC annotations, namespace-local credentials, and normal
-   ephemeral cleanup.
-3. Reconstructs a partially cleaned, durably finalized pipeline as
+   ephemeral cleanup. While live, it proves inspection, initialization,
+   candidate, verification, and commit Pods all use that exact loaded imageID.
+3. Corrupts the accepted source-PVC pipeline fact, proves the next run records
+   `NeedsAttention`, creates no data-path or commit resource, preserves the
+   inspection evidence and prior successful backup fields, and leaves
+   `HEAD.json` byte-for-byte unchanged.
+4. Reconstructs a partially cleaned, durably finalized pipeline as
    `cleanup-only`, removes its remaining snapshot, and proves that it creates
-   no new runner or derived PVC. This runs concurrently with the standalone
-   restore in step 6 because cleanup-only performs no Restic repository write.
-4. In the isolated `restic-e2e-reconstruction` namespace, resumes a compatible
+   no new runner or derived PVC.
+5. Forces a candidate verification mismatch, expects Restic exit code `42`,
+   records `VerificationFailed`, creates no repository-commit Job, proves HEAD
+   still selects the prior accepted snapshot, and preserves candidate evidence
+   for inspection.
+6. In the isolated `restic-e2e-reconstruction` namespace, resumes a compatible
    pre-existing snapshot and rejects a metadata-correct snapshot whose
    immutable source PVC is wrong, leaving the incompatible resource untouched.
-5. Concurrently with step 4, in the isolated `restic-e2e-inventory` namespace,
+7. Concurrently with step 6, in the isolated `restic-e2e-inventory` namespace,
    reattaches an active Restore Job for a disabled PVC under a one-runner limit.
    A forced Pending observation returns `still-active`, preserves the Job and
    its capacity, and prevents a queued PVC from creating any resource.
-6. Restores `latest:/data` into a standalone PVC root and verifies sentinel
-   hashes and expected paths.
-7. Exercises restore-only bootstrap probes: a missing repository remains
-   uninitialized and records `RepositoryMissing`; an existing repository plus
-   a non-empty PVC records `SafetyLockRejected` and starts no Restore Job.
-8. Exercises bootstrap and explicit restores, verifies data at
-   `/data/configs/...` rather than `/data/data/configs/...`, and proves each
-   durably recorded exact Restic snapshot ID remains discoverable.
-9. Forces a verification mismatch, expects Restic exit code `42`, records
-   `VerificationFailed`, and preserves the snapshot, clone, verification PVC,
-   backup Job, and verification Job for inspection.
-10. Runs explicit NFS cleanup against a compatible managed pair, then proves an
+8. Runs explicit NFS cleanup against a compatible managed pair, then proves an
     incompatibly configured same-named pair is rejected and preserved.
 
-The suite has two bounded parallel groups: steps 3 and 6, followed by steps 4
-and 5. The baseline backup must create the repository first; the remaining
-restore checks delete or annotate `default/mock-app-pvc` and change the shared
-CronJob mode; and explicit NFS cleanup deletes shared infrastructure. Those
-dependencies require the other checks to stay linear on one minikube cluster.
+Steps 6 and 7 form one bounded parallel group. The baseline backup must create
+the repository first, and explicit NFS cleanup deletes shared infrastructure,
+so the remaining checks stay linear on one minikube cluster.
 
 ## 3. Minikube Fixtures
 

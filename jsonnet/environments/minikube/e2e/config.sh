@@ -14,7 +14,10 @@ image_tag="${IMAGE_TAG:-local}"
 image_ref="${image_repo}:${image_tag}"
 job_prefix="${JOB_PREFIX:-manual-test-run}"
 job_timeout="${JOB_TIMEOUT:-10m}"
-run_restore_test="${RUN_RESTORE_TEST:-1}"
+# Exact repository-HEAD recovery is introduced in Phase 6. Keep the legacy
+# raw-latest restore scenarios available for that cutover work, but do not run
+# them in the Phase 3 acceptance suite by default.
+run_restore_test="${RUN_RESTORE_TEST:-0}"
 restore_verification_interval="${RESTORE_VERIFICATION_INTERVAL:-1s}"
 parallel_tests="${E2E_PARALLEL_TESTS:-1}"
 

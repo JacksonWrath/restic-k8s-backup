@@ -128,12 +128,34 @@ func TestReconstructRepositoryStateJobsAsCapacityConsumingEvidence(t *testing.T)
 	}
 }
 
-func TestReconstructRejectsMixedRepositoryAndDataPathStagesBeforeSequencing(t *testing.T) {
+func TestReconstructRequiresCompletedInspectionBeforeDataPath(t *testing.T) {
 	job := observed(ResourceJob, StageRepositoryInspect, "repository-state-job")
 	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
 	state := Reconstruct("data", false, []ObservedResource{job, snapshot})
-	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "mixes repository-state") {
-		t.Fatalf("mixed pre-sequencing state = phase %q reasons %v", state.Phase(), state.Reasons())
+	if state.Phase() != PhaseNeedsAttention || !strings.Contains(strings.Join(state.Reasons(), " "), "terminal-succeeded repository inspection") {
+		t.Fatalf("active inspection with data path = phase %q reasons %v", state.Phase(), state.Reasons())
+	}
+}
+
+func TestReconstructCommitStageAfterSucceededCandidate(t *testing.T) {
+	t.Parallel()
+	inspect := completed(observed(ResourceJob, StageRepositoryInspect, "inspect"), true)
+	snapshot := observed(ResourceSnapshot, StageSnapshot, "snapshot")
+	clone := observed(ResourcePVC, StageClone, "clone")
+	clone.SnapshotName, clone.ClonePVCName = snapshot.Name, clone.Name
+	backup := completed(observed(ResourceJob, StageBackup, "backup"), true)
+	backup.SnapshotName, backup.ClonePVCName = snapshot.Name, clone.Name
+	commit := observed(ResourceJob, StageRepositoryCommit, "commit")
+	commit.ResticSnapshotID = "candidate-id"
+	commit.RepositoryVerificationStatus = "not-required"
+
+	active := Reconstruct("data", false, []ObservedResource{inspect, snapshot, clone, backup, commit})
+	if active.Phase() != PhaseRepositoryCommitActive || !active.ActiveRunner() || active.Artifacts().RepositoryCommitJob != commit.Name {
+		t.Fatalf("active commit = phase %q active=%t artifacts=%#v reasons=%v", active.Phase(), active.ActiveRunner(), active.Artifacts(), active.Reasons())
+	}
+	terminal := Reconstruct("data", false, []ObservedResource{inspect, snapshot, clone, backup, completed(commit, true)})
+	if terminal.Phase() != PhaseRepositoryCommitCompleted || terminal.Outcome() != OutcomeSucceeded {
+		t.Fatalf("completed commit = phase %q outcome=%q reasons=%v", terminal.Phase(), terminal.Outcome(), terminal.Reasons())
 	}
 }
 

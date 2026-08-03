@@ -279,12 +279,14 @@ EOF
 run_orchestrator_failure_validation() {
   local failure_job_name
   failure_job_name="$(new_workload_name verify-fail)"
+  local accepted_snapshot accepted_commit repository_scope
+  accepted_snapshot="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-snapshot}')"
+  accepted_commit="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-commit}')"
+  repository_scope="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-repository-scope}')"
 
   log "Running orchestrator restore verification failure validation"
   delete_restore_validation_resources
   apply_tanka "true" "false"
-  kubectl annotate pvc -n "${namespace}" mock-app-pvc \
-    backup.restic.io/last-restore-validation-timestamp- >/dev/null 2>&1 || true
 
   kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${failure_job_name}"
   wait_for_job_pod "${failure_job_name}"
@@ -329,6 +331,14 @@ run_orchestrator_failure_validation() {
   kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=verify-restore,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
   kubectl get pvc -n "${namespace}" -l 'backup.restic.io/stage=clone,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
   kubectl get volumesnapshot -n "${namespace}" -l 'backup.restic.io/stage=snapshot,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .
+  if kubectl get job -n "${namespace}" -l 'backup.restic.io/stage=repository-commit,backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .; then
+    printf 'Failed verification unexpectedly created a repository commit Job.\n' >&2
+    return 1
+  fi
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-attempt-status}' 'VerificationFailed'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-snapshot}' "${accepted_snapshot}"
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-commit}' "${accepted_commit}"
+  assert_restic_snapshot_discoverable "${accepted_snapshot}" "${accepted_commit}" "${repository_scope}"
 
   log "Orchestrator restore verification failure validation passed"
   delete_restore_validation_resources

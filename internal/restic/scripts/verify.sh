@@ -15,4 +15,6 @@ if ! diff -qr /snapshot /restore-target/data; then
   echo "[RESTORE_VERIFICATION_FAILED] restored data does not match snapshot marker" >&2
   exit "$RESTIC_EXIT_VERIFICATION_MISMATCH"
 fi
-printf '{"version":1,"stage":"verify","outcome":"succeeded","snapshotId":"%s"}\n' "$RESTIC_SNAPSHOT_ID" > /dev/termination-log
+COMPLETED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+printf '{"version":1,"stage":"verify","outcome":"succeeded","snapshotId":"%s","repositoryScope":"%s","namespace":"%s","pvc":"%s","pipelineId":"%s","completedAt":"%s"}\n' \
+  "$RESTIC_SNAPSHOT_ID" "$REPOSITORY_SCOPE" "$TARGET_NS" "$TARGET_PVC" "$PIPELINE_ID" "$COMPLETED_AT" > /dev/termination-log

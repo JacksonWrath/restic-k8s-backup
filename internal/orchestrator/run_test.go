@@ -47,7 +47,7 @@ func TestRunCleanupOnlyDoesNotReconcileRunnerPrerequisites(t *testing.T) {
 
 	fixture := newBackupDiscoveryFixture(t)
 	fixture.source.Labels = map[string]string{backupEnabledLabel: "true"}
-	fixture.source.Annotations = successfulBackupFinalization(fixture.identity.PipelineID, "abc123")
+	fixture.source.Annotations = successfulBackupFinalization(fixture.identity.PipelineID, strings.Repeat("a", 64))
 	typed := fake.NewSimpleClientset(fixture.source)
 	dynamic := newSnapshotDynamicClient(fixture.snapshot)
 	o := &Orchestrator{

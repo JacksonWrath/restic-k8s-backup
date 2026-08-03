@@ -9,6 +9,8 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -83,9 +85,22 @@ func durableFinalizationRecord(pvc *corev1.PersistentVolumeClaim) *pipeline.Fina
 	switch {
 	case record.Operation == pipeline.OperationBackup:
 		if record.Status == pipeline.FinalizationSucceeded {
+			record.BackupStatus = strings.TrimSpace(annotations[lastBackupStatusAnnotation])
 			record.ResticSnapshotID = strings.TrimSpace(annotations[lastBackupSnapshotAnnotation])
+			record.RepositoryScope = strings.TrimSpace(annotations[lastBackupRepositoryScopeAnnotation])
+			record.CommitID = strings.TrimSpace(annotations[lastBackupCommitAnnotation])
+			record.AcceptanceMode = strings.TrimSpace(annotations[lastBackupAcceptanceModeAnnotation])
+			record.SnapshotIdentityVersion = strings.TrimSpace(annotations[lastBackupSnapshotIdentityVersionAnnotation])
+			record.VerificationStatus = strings.TrimSpace(annotations[lastBackupVerificationStatusAnnotation])
+			record.LatestSuccessfulVerificationCompletedAt = strings.TrimSpace(annotations[lastRestoreValidationAt])
+			if record.VerificationStatus == string(repository.VerificationSucceeded) {
+				record.VerificationCompletedAt = record.LatestSuccessfulVerificationCompletedAt
+			}
 			if annotations[lastBackupStatusAnnotation] != attemptSucceeded {
 				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastBackupStatusAnnotation, annotations[lastBackupStatusAnnotation], attemptSucceeded))
+			}
+			if err := repository.ValidateFullResticID("finalized Restic snapshot ID", record.ResticSnapshotID); err != nil {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastBackupSnapshotAnnotation, err))
 			}
 			if strings.TrimSpace(annotations[lastBackupAtAnnotation]) == "" {
 				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("missing %s", lastBackupAtAnnotation))
@@ -94,6 +109,33 @@ func durableFinalizationRecord(pvc *corev1.PersistentVolumeClaim) *pipeline.Fina
 			}
 			if strings.TrimSpace(annotations[lastBackupRunAnnotation]) == "" {
 				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("missing %s", lastBackupRunAnnotation))
+			}
+			if _, err := repository.ParseScope(record.RepositoryScope); err != nil {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastBackupRepositoryScopeAnnotation, err))
+			}
+			if err := repository.ValidateCommitID(record.CommitID); err != nil {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastBackupCommitAnnotation, err))
+			}
+			if record.CommitID != record.PipelineID {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s does not match %s", lastBackupCommitAnnotation, lastAttemptPipelineAnnotation))
+			}
+			if record.AcceptanceMode != string(repository.AcceptancePipelinePolicy) {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastBackupAcceptanceModeAnnotation, record.AcceptanceMode, repository.AcceptancePipelinePolicy))
+			}
+			if record.SnapshotIdentityVersion != string(repository.SnapshotIdentityTypedV1) {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastBackupSnapshotIdentityVersionAnnotation, record.SnapshotIdentityVersion, repository.SnapshotIdentityTypedV1))
+			}
+			if record.VerificationStatus != string(repository.VerificationSucceeded) && record.VerificationStatus != string(repository.VerificationNotRequired) {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %q", lastBackupVerificationStatusAnnotation, record.VerificationStatus))
+			}
+			if record.VerificationStatus == string(repository.VerificationSucceeded) {
+				if err := repository.Timestamp(record.VerificationCompletedAt).Validate(); err != nil {
+					record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastRestoreValidationAt, err))
+				}
+			} else if record.LatestSuccessfulVerificationCompletedAt != "" {
+				if err := repository.Timestamp(record.LatestSuccessfulVerificationCompletedAt).Validate(); err != nil {
+					record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastRestoreValidationAt, err))
+				}
 			}
 		}
 	case pipeline.IsRestoreOperation(record.Operation):
@@ -121,18 +163,19 @@ func durableFinalizationRecord(pvc *corev1.PersistentVolumeClaim) *pipeline.Fina
 func observedResource(description kube.PipelineResourceDescription, namespace string) pipeline.ObservedResource {
 	metadata := description.Metadata
 	resource := pipeline.ObservedResource{
-		Kind:             description.Kind,
-		Name:             description.Name,
-		SourcePVC:        metadata.SourcePVC,
-		PipelineID:       metadata.PipelineID,
-		Operation:        metadata.Operation,
-		Stage:            metadata.Stage,
-		SnapshotName:     metadata.SnapshotName,
-		ClonePVCName:     metadata.ClonePVCName,
-		RestorePVCName:   metadata.RestorePVCName,
-		ResticSnapshotID: metadata.ResticSnapshotID,
-		Deleting:         description.Deleting,
-		ValidationIssues: append([]string(nil), description.ValidationIssues...),
+		Kind:              description.Kind,
+		Name:              description.Name,
+		SourcePVC:         metadata.SourcePVC,
+		PipelineID:        metadata.PipelineID,
+		Operation:         metadata.Operation,
+		Stage:             metadata.Stage,
+		SnapshotName:      metadata.SnapshotName,
+		ClonePVCName:      metadata.ClonePVCName,
+		RestorePVCName:    metadata.RestorePVCName,
+		ResticSnapshotID:  metadata.ResticSnapshotID,
+		RepositoryRequest: metadata.RepositoryRequest,
+		Deleting:          description.Deleting,
+		ValidationIssues:  append([]string(nil), description.ValidationIssues...),
 	}
 
 	switch description.Kind {
@@ -153,10 +196,29 @@ func observedResource(description kube.PipelineResourceDescription, namespace st
 			ResticSnapshotID: runnerSnapshotSelector(metadata),
 			Image:            metadata.RepositoryImage, RepositoryRequest: metadata.RepositoryRequest,
 			JobName: description.Name, PipelineID: metadata.PipelineID,
+			RepositoryScope: metadata.RepositoryScope,
 		})...)
 		if metadata.Stage == pipeline.StageRestore {
 			if err := config.ValidateRestoreSelector(metadata.SnapshotName); err != nil {
 				resource.ValidationIssues = append(resource.ValidationIssues, fmt.Sprintf("restore selector %q is invalid: %v", metadata.SnapshotName, err))
+			}
+		}
+		if metadata.Stage == pipeline.StageRepositoryCommit && metadata.RepositoryRequest != "" {
+			request, err := repositorystate.ParseRequest([]byte(metadata.RepositoryRequest))
+			if err != nil {
+				resource.ValidationIssues = append(resource.ValidationIssues, fmt.Sprintf("parse repository commit request: %v", err))
+			} else if request.Commit == nil {
+				resource.ValidationIssues = append(resource.ValidationIssues, "repository commit request is missing commit")
+			} else {
+				resource.RepositoryScope = string(request.Commit.RepositoryScope)
+				resource.RepositoryCommitID = request.Commit.CommitID
+				resource.RepositoryVerificationStatus = string(request.Commit.Verification.Status)
+				if request.Commit.Verification.CompletedAt != nil {
+					resource.RepositoryVerificationCompletedAt = string(*request.Commit.Verification.CompletedAt)
+				}
+				if resource.ResticSnapshotID != request.Commit.SnapshotID {
+					resource.ValidationIssues = append(resource.ValidationIssues, "repository commit metadata snapshot does not match canonical request")
+				}
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -122,20 +123,19 @@ func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 // RunnerJob identifies the common logical inputs for every typed runner Job.
 // Stage-specific Kubernetes behavior is supplied only by the private contract.
 type RunnerJob struct {
-	Name      string
-	Namespace string
-	Image     string
-	Metadata  kube.Metadata
-	TargetPVC string
+	Name             string
+	Namespace        string
+	Image            string
+	Metadata         kube.Metadata
+	TargetPVC        string
+	RepositoryScope  repository.Scope
+	RepositoryLayout repository.Layout
 }
 
 type BackupJob struct {
 	RunnerJob
-	ClonePVCName     string
-	ResticHost       string
-	KeepDaily        int
-	KeepWeekly       int
-	CheckEmptySafety bool
+	ClonePVCName string
+	ResticHost   string
 }
 
 type VerificationJob struct {
@@ -163,13 +163,23 @@ type RepositoryStateJob struct {
 }
 
 func BuildBackupJob(spec BackupJob) (*batchv1.Job, error) {
-	environment := []corev1.EnvVar{
-		corev1.EnvVar{Name: "RESTIC_HOST", Value: spec.ResticHost},
-		corev1.EnvVar{Name: "KEEP_DAILY", Value: strconv.Itoa(spec.KeepDaily)},
-		corev1.EnvVar{Name: "KEEP_WEEKLY", Value: strconv.Itoa(spec.KeepWeekly)},
+	if spec.RepositoryLayout != repository.LayoutV2 {
+		return nil, fmt.Errorf("candidate backup requires v2 repository layout")
 	}
-	if spec.CheckEmptySafety {
-		environment = append(environment, corev1.EnvVar{Name: "CHECK_EMPTY_SAFETY", Value: "true"})
+	if spec.Metadata.Annotations[kube.AnnotationRepositoryScope] != string(spec.RepositoryScope) {
+		return nil, fmt.Errorf("candidate backup metadata does not match repository scope")
+	}
+	tags, err := repository.SnapshotTags(repository.Source{Scope: spec.RepositoryScope, Namespace: spec.Namespace, PVC: spec.TargetPVC}, spec.Metadata.Labels[kube.LabelPipelineID])
+	if err != nil {
+		return nil, fmt.Errorf("build typed candidate identity: %w", err)
+	}
+	environment := []corev1.EnvVar{
+		{Name: "RESTIC_HOST", Value: spec.ResticHost},
+		{Name: "RESTIC_TAG_IDENTITY", Value: tags[0]},
+		{Name: "RESTIC_TAG_SCOPE", Value: tags[1]},
+		{Name: "RESTIC_TAG_NAMESPACE", Value: tags[2]},
+		{Name: "RESTIC_TAG_PVC", Value: tags[3]},
+		{Name: "RESTIC_TAG_PIPELINE", Value: tags[4]},
 	}
 	return renderRunnerJob(spec.RunnerJob, pipeline.StageBackup, environment, map[role]string{
 		roleClone: spec.ClonePVCName, roleNFS: kube.NFSClaimName,
@@ -177,8 +187,17 @@ func BuildBackupJob(spec BackupJob) (*batchv1.Job, error) {
 }
 
 func BuildVerificationJob(spec VerificationJob) (*batchv1.Job, error) {
-	if spec.ResticSnapshotID == "" {
-		return nil, fmt.Errorf("verification runner requires an exact Restic snapshot ID")
+	if err := repository.ValidateFullResticID("verification Restic snapshot ID", spec.ResticSnapshotID); err != nil {
+		return nil, err
+	}
+	if spec.RepositoryLayout != repository.LayoutV2 {
+		return nil, fmt.Errorf("candidate verification requires v2 repository layout")
+	}
+	if spec.Metadata.Annotations[kube.AnnotationRepositoryScope] != string(spec.RepositoryScope) {
+		return nil, fmt.Errorf("candidate verification metadata does not match repository scope")
+	}
+	if _, err := repository.SnapshotTags(repository.Source{Scope: spec.RepositoryScope, Namespace: spec.Namespace, PVC: spec.TargetPVC}, spec.Metadata.Labels[kube.LabelPipelineID]); err != nil {
+		return nil, fmt.Errorf("validate typed candidate identity: %w", err)
 	}
 	environment := []corev1.EnvVar{{Name: "RESTIC_SNAPSHOT_ID", Value: spec.ResticSnapshotID}}
 	if spec.MutateSnapshot {
@@ -264,24 +283,42 @@ func cloneStrings(values map[string]string) map[string]string {
 
 var semanticImageTag = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$`)
 
-func validateRepositoryStateImage(image string) error {
+const LocalRunnerImage = "homelab/backup-orchestrator:local"
+
+// ValidateRunnerImage requires the combined project runner image to be pinned
+// to an immutable semantic-version tag or digest. The local tag exists only
+// for the minikube development harness.
+func ValidateRunnerImage(image string) error {
+	if image != strings.TrimSpace(image) || strings.ContainsAny(image, " \t\r\n") {
+		return fmt.Errorf("combined runner image reference is malformed")
+	}
 	if strings.Contains(image, "@sha256:") {
 		parts := strings.Split(image, "@sha256:")
 		if len(parts) == 2 && parts[0] != "" && lowerHex64(parts[1]) {
 			return nil
 		}
-		return fmt.Errorf("repository-state image digest is malformed")
+		return fmt.Errorf("combined runner image digest is malformed")
 	}
 	lastSlash := strings.LastIndex(image, "/")
 	lastColon := strings.LastIndex(image, ":")
 	if lastColon <= lastSlash || lastColon == len(image)-1 {
-		return fmt.Errorf("repository-state image must use an immutable semantic-version tag or digest")
+		return fmt.Errorf("combined runner image must use an immutable semantic-version tag or digest")
 	}
 	tag := image[lastColon+1:]
-	if tag != "local" && !semanticImageTag.MatchString(tag) {
-		return fmt.Errorf("repository-state image tag %q is not an immutable semantic version", tag)
+	if tag == "local" {
+		if image != LocalRunnerImage {
+			return fmt.Errorf("the local tag is reserved for the minikube combined runner image %s", LocalRunnerImage)
+		}
+		return nil
+	}
+	if !semanticImageTag.MatchString(tag) {
+		return fmt.Errorf("combined runner image tag %q is not an immutable semantic version", tag)
 	}
 	return nil
+}
+
+func validateRepositoryStateImage(image string) error {
+	return ValidateRunnerImage(image)
 }
 
 func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.EnvVar, claims map[role]string, mutateSnapshot bool) (*batchv1.Job, error) {
@@ -348,10 +385,23 @@ func repositoryStateAnnotations(annotations map[string]string, enabled bool) map
 }
 
 func commonEnvironment(spec RunnerJob, contract environmentContract) []corev1.EnvVar {
+	repositoryPath := contract.repositoryMountPath + "/" + spec.Namespace + "-" + spec.TargetPVC
+	if spec.RepositoryLayout != "" || spec.RepositoryScope != "" {
+		paths, err := repository.Resolve(contract.repositoryMountPath, repository.Source{
+			Scope: spec.RepositoryScope, Namespace: spec.Namespace, PVC: spec.TargetPVC,
+		}, spec.RepositoryLayout)
+		if err != nil {
+			// Stage builders validate these values before rendering. Keeping the
+			// renderer total avoids introducing an untyped path fallback.
+			repositoryPath = ""
+		} else {
+			repositoryPath = paths.Repository
+		}
+	}
 	environment := []corev1.EnvVar{
 		{Name: "TARGET_NS", Value: spec.Namespace},
 		{Name: "TARGET_PVC", Value: spec.TargetPVC},
-		{Name: "RESTIC_REPOSITORY", Value: contract.repositoryMountPath + "/" + spec.Namespace + "-" + spec.TargetPVC},
+		{Name: "RESTIC_REPOSITORY", Value: repositoryPath},
 		{
 			Name: "RESTIC_PASSWORD",
 			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
@@ -359,6 +409,12 @@ func commonEnvironment(spec RunnerJob, contract environmentContract) []corev1.En
 				Key:                  contract.credentialKey,
 			}},
 		},
+	}
+	if spec.RepositoryLayout == repository.LayoutV2 {
+		environment = append(environment,
+			corev1.EnvVar{Name: "REPOSITORY_SCOPE", Value: string(spec.RepositoryScope)},
+			corev1.EnvVar{Name: "PIPELINE_ID", Value: spec.Metadata.Labels[kube.LabelPipelineID]},
+		)
 	}
 	return append(environment, protocolEnvironment()...)
 }

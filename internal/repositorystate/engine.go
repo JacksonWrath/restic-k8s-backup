@@ -87,9 +87,13 @@ func (e *Engine) Run(ctx context.Context) (Result, error) {
 		return Result{
 			Version: ResultVersion, Stage: e.config.Request.Operation.Stage(),
 			Outcome: pipeline.OutcomeNeedsAttention, RepositoryStatus: StatusContradictory,
+			RepositoryScope: e.config.Request.RepositoryScope, Namespace: e.config.Request.Namespace, PVC: e.config.Request.PVC,
 			Detail: boundedDetail(err.Error()),
 		}, err
 	}
+	result.RepositoryScope = e.config.Request.RepositoryScope
+	result.Namespace = e.config.Request.Namespace
+	result.PVC = e.config.Request.PVC
 	return result, nil
 }
 
@@ -108,10 +112,7 @@ func (e *Engine) inspect(ctx context.Context) (Result, error) {
 		result.Outcome = pipeline.OutcomeNoOp
 	case StatusInitialized:
 	case StatusCommitted:
-		result.CommitID = state.head.CommitID
-		result.SnapshotID = state.head.SnapshotID
-		result.HEADGeneration = state.head.Generation
-		result.CommitSHA256 = state.head.CommitSHA256
+		addCommittedProof(&result, state.head, state.commit)
 	case StatusLegacyRegistrationRequired, StatusRepositoryStateMissing:
 		result.Outcome = pipeline.OutcomeNeedsAttention
 	default:
@@ -465,7 +466,7 @@ func (e *Engine) commit(ctx context.Context) (Result, error) {
 		if err := e.releaseLock(); err != nil {
 			return Result{}, err
 		}
-		return committedResult(state.repositoryID, state.head), nil
+		return committedResult(state.repositoryID, state.head, state.commit), nil
 	}
 	if err := matchExpectedHEAD(state, *e.config.Request.ExpectedHEAD); err != nil {
 		return Result{}, err
@@ -543,15 +544,36 @@ func (e *Engine) commit(ctx context.Context) (Result, error) {
 	if err := e.releaseLock(); err != nil {
 		return Result{}, err
 	}
-	return committedResult(state.repositoryID, head), nil
+	return committedResult(state.repositoryID, head, requestCommit), nil
 }
 
-func committedResult(repositoryID string, head repository.HEAD) Result {
-	return Result{
+func committedResult(repositoryID string, head repository.HEAD, commit repository.Commit) Result {
+	result := Result{
 		Version: ResultVersion, Stage: pipeline.StageRepositoryCommit,
 		Outcome: pipeline.OutcomeSucceeded, RepositoryStatus: StatusCommitted,
-		RepositoryID: repositoryID, CommitID: head.CommitID, SnapshotID: head.SnapshotID,
-		HEADGeneration: head.Generation, CommitSHA256: head.CommitSHA256,
+		RepositoryID: repositoryID,
+	}
+	addCommittedProof(&result, head, commit)
+	return result
+}
+
+func addCommittedProof(result *Result, head repository.HEAD, commit repository.Commit) {
+	result.CommitID = head.CommitID
+	result.SnapshotID = head.SnapshotID
+	result.HEADGeneration = head.Generation
+	result.CommitSHA256 = head.CommitSHA256
+	if commit.BackupPipelineID != nil {
+		result.BackupPipelineID = *commit.BackupPipelineID
+	}
+	result.AcceptanceMode = commit.AcceptanceMode
+	result.SnapshotIdentityVersion = commit.SnapshotIdentityVersion
+	result.VerificationStatus = commit.Verification.Status
+	if commit.Verification.CompletedAt != nil {
+		result.VerificationCompletedAt = string(*commit.Verification.CompletedAt)
+	}
+	if head.LatestSuccessfulVerification != nil {
+		result.LatestSuccessfulVerificationCommitID = head.LatestSuccessfulVerification.CommitID
+		result.LatestSuccessfulVerificationCompletedAt = string(head.LatestSuccessfulVerification.CompletedAt)
 	}
 }
 
@@ -606,13 +628,15 @@ func (e *Engine) retention(ctx context.Context) (Result, error) {
 	if err := e.releaseLock(); err != nil {
 		return Result{}, err
 	}
-	return Result{
+	result := Result{
 		Version: ResultVersion, Stage: pipeline.StageRetention,
 		Outcome: pipeline.OutcomeSucceeded, RepositoryStatus: StatusRetentionPlanned,
 		RepositoryID: state.repositoryID, CommitID: state.head.CommitID,
 		SnapshotID: state.head.SnapshotID, HEADGeneration: state.head.Generation,
 		CommitSHA256: state.head.CommitSHA256, MaintenanceStatus: string(repository.MaintenancePlanned),
-	}, nil
+	}
+	addCommittedProof(&result, state.head, state.commit)
+	return result, nil
 }
 
 func (e *Engine) publishIdempotent(path string, expected []byte) error {

@@ -34,7 +34,7 @@ func (r ExecRestic) Initialize(ctx context.Context, repositoryPath string) error
 }
 
 func (r ExecRestic) RepositoryID(ctx context.Context, repositoryPath string) (string, error) {
-	output, err := r.run(ctx, repositoryPath, "cat", "config")
+	output, err := r.run(ctx, repositoryPath, "cat", "config", "--no-lock")
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +51,7 @@ func (r ExecRestic) RepositoryID(ctx context.Context, repositoryPath string) (st
 }
 
 func (r ExecRestic) Snapshots(ctx context.Context, repositoryPath string, snapshotID string) ([]Snapshot, error) {
-	arguments := []string{"snapshots", "--json"}
+	arguments := []string{"snapshots", "--json", "--no-lock"}
 	if snapshotID != "" {
 		arguments = append(arguments, snapshotID)
 	}

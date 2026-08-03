@@ -12,6 +12,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -264,7 +265,7 @@ func TestDurablyFinalizedBackupResumesCleanupAfterEachDeletionFailure(t *testing
 		t.Run("failure deleting "+target.name, func(t *testing.T) {
 			fixture := newVerificationDiscoveryFixture(t)
 			fixture.verificationJob.Status.Succeeded = 1
-			fixture.source.Annotations = successfulBackupFinalization(fixture.identity.PipelineID, "restic-snapshot-id")
+			fixture.source.Annotations = successfulBackupFinalization(fixture.identity.PipelineID, strings.Repeat("a", 64))
 
 			typed := fake.NewSimpleClientset(
 				fixture.source, fixture.clone, fixture.backupJob,
@@ -388,10 +389,12 @@ type backupDiscoveryFixture struct {
 	identity  pipeline.Identity
 }
 
+const backupTestPipelineID = "20260802t120000.000000000z-0123456789abcdef"
+
 func newBackupDiscoveryFixture(t *testing.T) *backupDiscoveryFixture {
 	t.Helper()
 	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: "pipeline-1", Operation: pipeline.OperationBackup}
+	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: backupTestPipelineID, Operation: pipeline.OperationBackup}
 	builder := kube.MetadataBuilder{}
 	snapshotName := "snapshot"
 	cloneName := "clone"
@@ -415,7 +418,7 @@ func newBackupDiscoveryFixture(t *testing.T) *backupDiscoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backupJob := buildDiscoveryRunner(t, identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName}, "")
+	backupJob := buildDiscoveryRunner(t, identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName, RepositoryScope: "homelab-primary"}, "")
 	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
 	if err != nil {
 		t.Fatal(err)
@@ -433,11 +436,12 @@ func newVerificationDiscoveryFixture(t *testing.T) *verificationDiscoveryFixture
 	t.Helper()
 	backup := newBackupDiscoveryFixture(t)
 	backup.backupJob.Status.Succeeded = 1
-	resticSnapshotID := "restic-snapshot-id"
+	resticSnapshotID := strings.Repeat("a", 64)
 	verificationPVCName := "verify-pvc"
 	relationships := kube.Relationships{
 		SnapshotName: backup.snapshot.GetName(), ClonePVCName: backup.clone.Name,
 		RestorePVCName: verificationPVCName, ResticSnapshotID: resticSnapshotID,
+		RepositoryScope: "homelab-primary",
 	}
 	verificationPVC, err := kube.BuildDerivedPVC(kube.DerivedPVCSpec{
 		Name: verificationPVCName, SourcePVC: backup.source, Purpose: kube.DerivedPVCVerificationTarget,
@@ -475,11 +479,14 @@ func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeli
 		Name: "job-" + string(stage), Namespace: "apps", Image: "restic:old-but-compatible",
 		Metadata: kube.MetadataBuilder{}.Build(identity, stage, relationships), TargetPVC: identity.SourcePVC,
 	}
+	if stage == pipeline.StageBackup || stage == pipeline.StageVerification {
+		common.RepositoryScope, common.RepositoryLayout = "homelab-primary", repository.LayoutV2
+	}
 	var job *batchv1.Job
 	var err error
 	switch stage {
 	case pipeline.StageBackup:
-		job, err = restic.BuildBackupJob(restic.BackupJob{RunnerJob: common, ClonePVCName: relationships.ClonePVCName, ResticHost: "cluster", KeepDaily: 7, KeepWeekly: 4})
+		job, err = restic.BuildBackupJob(restic.BackupJob{RunnerJob: common, ClonePVCName: relationships.ClonePVCName, ResticHost: "cluster"})
 	case pipeline.StageVerification:
 		job, err = restic.BuildVerificationJob(restic.VerificationJob{RunnerJob: common, ClonePVCName: relationships.ClonePVCName, VerificationPVCName: relationships.RestorePVCName, ResticSnapshotID: selector})
 	case pipeline.StageRestore:
@@ -541,14 +548,19 @@ func newSnapshotDynamicClient(snapshots ...*unstructured.Unstructured) *dynamicf
 
 func successfulBackupFinalization(pipelineID, snapshotID string) map[string]string {
 	return map[string]string{
-		lastAttemptAtAnnotation:        "2026-07-26T12:00:00Z",
-		lastAttemptStatusAnnotation:    attemptSucceeded,
-		lastAttemptOperationAnnotation: string(pipeline.OperationBackup),
-		lastAttemptPipelineAnnotation:  pipelineID,
-		lastBackupRunAnnotation:        "orchestrator-run",
-		lastBackupAtAnnotation:         "2026-07-26T12:00:00Z",
-		lastBackupStatusAnnotation:     attemptSucceeded,
-		lastBackupSnapshotAnnotation:   snapshotID,
+		lastAttemptAtAnnotation:                     "2026-07-26T12:00:00Z",
+		lastAttemptStatusAnnotation:                 attemptSucceeded,
+		lastAttemptOperationAnnotation:              string(pipeline.OperationBackup),
+		lastAttemptPipelineAnnotation:               pipelineID,
+		lastBackupRunAnnotation:                     "orchestrator-run",
+		lastBackupAtAnnotation:                      "2026-07-26T12:00:00Z",
+		lastBackupStatusAnnotation:                  attemptSucceeded,
+		lastBackupSnapshotAnnotation:                snapshotID,
+		lastBackupRepositoryScopeAnnotation:         "homelab-primary",
+		lastBackupCommitAnnotation:                  pipelineID,
+		lastBackupAcceptanceModeAnnotation:          "pipeline-policy",
+		lastBackupSnapshotIdentityVersionAnnotation: "typed-v1",
+		lastBackupVerificationStatusAnnotation:      "not-required",
 	}
 }
 

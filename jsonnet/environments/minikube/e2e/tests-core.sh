@@ -2,7 +2,16 @@
 
 assert_restic_snapshot_discoverable() {
   local snapshot_id="$1"
+  local commit_id="${2:-}"
+  local repository_scope="${3:-}"
   local inspection_job="restic-snapshot-inspection-${RANDOM}"
+
+  if [[ -z "${commit_id}" ]]; then
+    commit_id="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-commit}')"
+  fi
+  if [[ -z "${repository_scope}" ]]; then
+    repository_scope="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-repository-scope}')"
+  fi
 
   kubectl apply -f - <<EOF
 apiVersion: batch/v1
@@ -25,9 +34,13 @@ spec:
           image: restic/restic:0.18.1
           env:
             - name: RESTIC_REPOSITORY
-              value: /mnt/restic-nfs/default-mock-app-pvc
+              value: /mnt/restic-nfs/restic-k8s-backup/v2/${repository_scope}/default/mock-app-pvc/repository
+            - name: REPOSITORY_METADATA
+              value: /mnt/restic-nfs/restic-k8s-backup/v2/${repository_scope}/default/mock-app-pvc/metadata
             - name: RESTIC_SNAPSHOT_ID
               value: "${snapshot_id}"
+            - name: REPOSITORY_COMMIT_ID
+              value: "${commit_id}"
             - name: RESTIC_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -42,6 +55,14 @@ spec:
               set -eu
               restic -r "\${RESTIC_REPOSITORY}" snapshots "\${RESTIC_SNAPSHOT_ID}" --json |
                 grep -F "\"id\":\"\${RESTIC_SNAPSHOT_ID}\"" >/dev/null
+              test -f "\${REPOSITORY_METADATA}/repository.json"
+              test -f "\${REPOSITORY_METADATA}/commits/\${REPOSITORY_COMMIT_ID}.json"
+              test -f "\${REPOSITORY_METADATA}/HEAD.json"
+              grep -F "\"repositoryScope\":\"${repository_scope}\"" "\${REPOSITORY_METADATA}/repository.json" >/dev/null
+              grep -F "\"commitId\":\"\${REPOSITORY_COMMIT_ID}\"" "\${REPOSITORY_METADATA}/HEAD.json" >/dev/null
+              grep -F "\"snapshotId\":\"\${RESTIC_SNAPSHOT_ID}\"" "\${REPOSITORY_METADATA}/HEAD.json" >/dev/null
+              grep -F "\"backupPipelineId\":\"\${REPOSITORY_COMMIT_ID}\"" "\${REPOSITORY_METADATA}/commits/\${REPOSITORY_COMMIT_ID}.json" >/dev/null
+              grep -F "\"snapshotId\":\"\${RESTIC_SNAPSHOT_ID}\"" "\${REPOSITORY_METADATA}/commits/\${REPOSITORY_COMMIT_ID}.json" >/dev/null
       volumes:
         - name: nfs-volume
           persistentVolumeClaim:
@@ -56,6 +77,62 @@ EOF
   kubectl delete job -n "${namespace}" "${inspection_job}" --ignore-not-found
 }
 
+assert_combined_runner_stages() {
+  local orchestrator_job="$1"
+  local orchestrator_pod expected_image_id
+  orchestrator_pod="$(kubectl get pods -n "${namespace}" -l "job-name=${orchestrator_job}" -o jsonpath='{.items[0].metadata.name}')"
+  local image_wait=0
+  expected_image_id=""
+  while [[ -z "${expected_image_id}" && "${image_wait}" -lt 60 ]]; do
+    expected_image_id="$(kubectl get pod -n "${namespace}" "${orchestrator_pod}" -o jsonpath='{.status.containerStatuses[?(@.name=="backup-orchestrator")].imageID}' 2>/dev/null || true)"
+    [[ -n "${expected_image_id}" ]] && break
+    sleep 1
+    image_wait=$((image_wait + 1))
+  done
+  if [[ -z "${expected_image_id}" ]]; then
+    printf 'Could not resolve the loaded combined image ID from orchestrator Pod %s.\n' "${orchestrator_pod}" >&2
+    return 1
+  fi
+
+  local stages=(repository-inspect repository-initialize backup verify repository-commit)
+  local elapsed=0
+  local observed_count=0
+  local observed_stages=""
+  local stage pod_name pod_image pod_image_id
+  while (( elapsed < 240 )); do
+    for stage in "${stages[@]}"; do
+      [[ " ${observed_stages} " == *" ${stage} "* ]] && continue
+      pod_name="$(kubectl get pods -n "${namespace}" -l "backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=${stage}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+      [[ -z "${pod_name}" ]] && continue
+      pod_image="$(kubectl get pod -n "${namespace}" "${pod_name}" -o jsonpath='{.spec.containers[0].image}')"
+      pod_image_id="$(kubectl get pod -n "${namespace}" "${pod_name}" -o jsonpath='{.status.containerStatuses[0].imageID}')"
+      if [[ "${pod_image}" != "${image_ref}" ]]; then
+        printf 'Runner stage %s uses image %s, expected combined image %s.\n' "${stage}" "${pod_image}" "${image_ref}" >&2
+        return 1
+      fi
+      [[ -z "${pod_image_id}" ]] && continue
+      if [[ "${pod_image_id}" != "${expected_image_id}" ]]; then
+        printf 'Runner stage %s imageID %s does not match loaded combined imageID %s.\n' "${stage}" "${pod_image_id}" "${expected_image_id}" >&2
+        return 1
+      fi
+      observed_stages="${observed_stages} ${stage}"
+      observed_count=$((observed_count + 1))
+    done
+    if (( observed_count == ${#stages[@]} )); then
+      log "All Phase 3 runner stages used the loaded combined image ${expected_image_id}"
+      return 0
+    fi
+    if kubectl get job -n "${namespace}" "${orchestrator_job}" -o jsonpath='{.status.conditions[*].type}' | grep -Eq 'Complete|Failed'; then
+      break
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  printf 'Did not observe every combined-image runner stage; observed:%s\n' "${observed_stages}" >&2
+  dump_labelled_resource_debug "pods" 'backup.restic.io/source-pvc=mock-app-pvc'
+  return 1
+}
+
 run_backup_validation() {
   log "Resetting previous run markers"
   kubectl annotate pvc -n "${namespace}" mock-app-pvc \
@@ -67,6 +144,7 @@ run_backup_validation() {
   log "Creating one-off backup job ${job_name}"
   kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${job_name}"
   wait_for_job_pod "${job_name}"
+  assert_combined_runner_stages "${job_name}"
   if ! wait_for_job_condition "${job_name}" "complete"; then
     dump_labelled_resource_debug "jobs" 'backup.restic.io/source-pvc=mock-app-pvc'
     dump_labelled_resource_debug "pods" 'backup.restic.io/source-pvc=mock-app-pvc'
@@ -83,11 +161,26 @@ run_backup_validation() {
   wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-status}' 'Succeeded'
   local backup_snapshot_id
   backup_snapshot_id="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-snapshot}')"
-  if [[ -z "${backup_snapshot_id}" ]]; then
-    printf 'Expected last-backup-snapshot annotation to contain the exact Restic snapshot ID.\n' >&2
+  if [[ ! "${backup_snapshot_id}" =~ ^[0-9a-f]{64}$ ]]; then
+    printf 'Expected last-backup-snapshot annotation to contain a full Restic snapshot ID, got: %s\n' "${backup_snapshot_id}" >&2
     return 1
   fi
-  assert_restic_snapshot_discoverable "${backup_snapshot_id}"
+  local backup_commit_id backup_pipeline_id repository_scope
+  backup_commit_id="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-commit}')"
+  backup_pipeline_id="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-attempt-pipeline-id}')"
+  repository_scope="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-repository-scope}')"
+  if [[ "${backup_commit_id}" != "${backup_pipeline_id}" ]]; then
+    printf 'Expected repository commit %s to match backup pipeline %s.\n' "${backup_commit_id}" "${backup_pipeline_id}" >&2
+    return 1
+  fi
+  if [[ "${repository_scope}" != "minikube" ]]; then
+    printf 'Expected repository scope minikube, got: %s\n' "${repository_scope}" >&2
+    return 1
+  fi
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-acceptance-mode}' 'pipeline-policy'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-snapshot-identity-version}' 'typed-v1'
+  wait_for_jsonpath "pvc/mock-app-pvc -n ${namespace}" '{.metadata.annotations.backup\.restic\.io/last-backup-verification-status}' 'succeeded'
+  assert_restic_snapshot_discoverable "${backup_snapshot_id}" "${backup_commit_id}" "${repository_scope}"
   wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/managed-by}' 'restic-backup-orchestrator'
   wait_for_jsonpath "secret/backup-restic-credentials -n ${namespace}" '{.metadata.labels.backup\.restic\.io/stage}' 'credentials'
   local validation_timestamp
@@ -96,6 +189,72 @@ run_backup_validation() {
     printf 'Expected restore verification timestamp annotation to be set.\n' >&2
     return 1
   fi
+}
+
+run_committed_history_contradiction_validation() {
+  local prior_pipeline prior_attempt_at prior_projection head_path head_before head_after contradiction_job contradiction_pipeline
+  prior_pipeline="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-attempt-pipeline-id}')"
+  prior_attempt_at="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-attempt-timestamp}')"
+  prior_projection="$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-status}|{.metadata.annotations.backup\.restic\.io/last-backup-repository-scope}|{.metadata.annotations.backup\.restic\.io/last-backup-commit}|{.metadata.annotations.backup\.restic\.io/last-backup-snapshot}|{.metadata.annotations.backup\.restic\.io/last-backup-acceptance-mode}|{.metadata.annotations.backup\.restic\.io/last-backup-snapshot-identity-version}|{.metadata.annotations.backup\.restic\.io/last-backup-verification-status}|{.metadata.annotations.backup\.restic\.io/last-restore-validation-timestamp}')"
+  head_path="/tmp/restic-nfs-test/restic-k8s-backup/v2/minikube/default/mock-app-pvc/metadata/HEAD.json"
+  head_before="$(minikube ssh --profile="${profile}" "sudo sha256sum ${head_path}" | awk '{print $1}')"
+  contradiction_pipeline="20260802t235959.000000000z-deadbeefdeadbeef"
+
+  log "Running committed repository/source-PVC contradiction validation"
+  kubectl annotate pvc -n "${namespace}" mock-app-pvc \
+    "backup.restic.io/last-attempt-pipeline-id=${contradiction_pipeline}" --overwrite >/dev/null
+  # The contradiction is expected to fail. Use the harness's existing
+  # Never/backoffLimit=0 failure template so Kubernetes does not restart the
+  # finite CLI and repeatedly re-project the same NeedsAttention result.
+  apply_tanka "true" "false"
+  contradiction_job="$(new_workload_name committed-contradiction)"
+  kubectl create job -n "${namespace}" --from=cronjob/backup-orchestrator "${contradiction_job}"
+  wait_for_job_pod "${contradiction_job}"
+  if ! wait_for_job_condition "${contradiction_job}" "failed"; then
+    return 1
+  fi
+  local contradiction_logs
+  contradiction_logs="$(kubectl logs -n "${namespace}" "job/${contradiction_job}" -c backup-orchestrator)"
+  if ! grep -q 'NeedsAttention\|accepted history disagree' <<<"${contradiction_logs}"; then
+    printf 'Committed-history contradiction was not reported as NeedsAttention.\n%s\n' "${contradiction_logs}" >&2
+    return 1
+  fi
+  local kind stage
+  for kind in volumesnapshot pvc; do
+    if kubectl get "${kind}" -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc' -o name | grep -q .; then
+      printf 'Committed-history contradiction created data-path resource kind %s.\n' "${kind}" >&2
+      return 1
+    fi
+  done
+  for stage in backup verify repository-initialize repository-commit; do
+    if kubectl get jobs -n "${namespace}" -l "backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=${stage}" -o name | grep -q .; then
+      printf 'Committed-history contradiction created forbidden runner stage %s.\n' "${stage}" >&2
+      return 1
+    fi
+  done
+  kubectl get jobs -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=repository-inspect' -o name | grep -q .
+  if [[ "$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-attempt-status}')" != "NeedsAttention" ]]; then
+    printf 'Committed-history contradiction did not persist NeedsAttention.\n' >&2
+    return 1
+  fi
+  if [[ "$(kubectl get pvc/mock-app-pvc -n "${namespace}" -o jsonpath='{.metadata.annotations.backup\.restic\.io/last-backup-status}|{.metadata.annotations.backup\.restic\.io/last-backup-repository-scope}|{.metadata.annotations.backup\.restic\.io/last-backup-commit}|{.metadata.annotations.backup\.restic\.io/last-backup-snapshot}|{.metadata.annotations.backup\.restic\.io/last-backup-acceptance-mode}|{.metadata.annotations.backup\.restic\.io/last-backup-snapshot-identity-version}|{.metadata.annotations.backup\.restic\.io/last-backup-verification-status}|{.metadata.annotations.backup\.restic\.io/last-restore-validation-timestamp}')" != "${prior_projection}" ]]; then
+    printf 'Committed-history contradiction overwrote prior accepted backup fields.\n' >&2
+    return 1
+  fi
+  head_after="$(minikube ssh --profile="${profile}" "sudo sha256sum ${head_path}" | awk '{print $1}')"
+  if [[ -z "${head_before}" || "${head_after}" != "${head_before}" ]]; then
+    printf 'Committed-history contradiction changed HEAD: before=%s after=%s.\n' "${head_before}" "${head_after}" >&2
+    return 1
+  fi
+
+  kubectl delete job -n "${namespace}" -l 'backup.restic.io/source-pvc=mock-app-pvc,backup.restic.io/stage=repository-inspect' --ignore-not-found
+  kubectl annotate pvc -n "${namespace}" mock-app-pvc \
+    "backup.restic.io/last-attempt-operation=backup" \
+    "backup.restic.io/last-attempt-status=Succeeded" \
+    "backup.restic.io/last-attempt-pipeline-id=${prior_pipeline}" \
+    "backup.restic.io/last-attempt-timestamp=${prior_attempt_at}" --overwrite >/dev/null
+  apply_tanka "false" "false"
+  log "Committed repository/source-PVC contradiction validation passed"
 }
 
 run_finalized_cleanup_reconstruction() {
@@ -166,11 +325,11 @@ EOF
 run_reconstruction_spec_validation() {
   local test_namespace="${reconstruction_namespace}"
   local source_pvc="r3-source-pvc"
-  local compatible_pipeline="r3-compatible"
+  local compatible_pipeline="20260802t000000.000000000z-0000000000000001"
   local compatible_snapshot="r3-compatible-snapshot"
   local compatible_pod
   compatible_pod="$(new_workload_name r3-compatible)"
-  local incompatible_pipeline="r3-incompatible"
+  local incompatible_pipeline="20260802t000000.000000000z-0000000000000002"
   local incompatible_snapshot="r3-incompatible-snapshot"
   local incompatible_source="r3-other-pvc"
   local incompatible_pod
@@ -220,7 +379,7 @@ spec:
     persistentVolumeClaimName: ${source_pvc}
 EOF
   wait_for_jsonpath "volumesnapshot/${compatible_snapshot} -n ${test_namespace}" '{.status.readyToUse}' 'true'
-  apply_orchestrator_pod "${compatible_pod}" "${test_namespace}" "restic/restic:0.18.1" 3
+  apply_orchestrator_pod "${compatible_pod}" "${test_namespace}" "${image_ref}" 3
   wait_for_pod_phase "${compatible_pod}" Succeeded "${test_namespace}"
   local compatible_logs
   compatible_logs="$(kubectl logs -n "${test_namespace}" "pod/${compatible_pod}" -c backup-orchestrator)"
@@ -272,7 +431,7 @@ spec:
     persistentVolumeClaimName: ${incompatible_source}
 EOF
   wait_for_jsonpath "volumesnapshot/${incompatible_snapshot} -n ${test_namespace}" '{.status.readyToUse}' 'true'
-  apply_orchestrator_pod "${incompatible_pod}" "${test_namespace}" "restic/restic:0.18.1" 3
+  apply_orchestrator_pod "${incompatible_pod}" "${test_namespace}" "${image_ref}" 3
   wait_for_pod_phase "${incompatible_pod}" Failed "${test_namespace}"
   local incompatible_logs
   incompatible_logs="$(kubectl logs -n "${test_namespace}" "pod/${incompatible_pod}" -c backup-orchestrator)"
@@ -324,7 +483,7 @@ spec:
 EOF
   kubectl wait -n "${test_namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s "pvc/${active_pvc}"
 
-  apply_orchestrator_pod "${seeder_pod}" "${test_namespace}" "invalid.example/r6-pending:never" 1
+  apply_orchestrator_pod "${seeder_pod}" "${test_namespace}" "invalid.example/r6-pending:v1.0.0" 1
 
   local elapsed=0
   while [[ -z "${runner_job}" && "${elapsed}" -lt 90 ]]; do
@@ -368,7 +527,7 @@ spec:
 EOF
   kubectl wait -n "${test_namespace}" --for=jsonpath='{.status.phase}'=Bound --timeout=180s "pvc/${queued_pvc}"
 
-  apply_orchestrator_pod "${observer_pod}" "${test_namespace}" "restic/restic:0.18.1" 1 5s
+  apply_orchestrator_pod "${observer_pod}" "${test_namespace}" "${image_ref}" 1 5s
 
   elapsed=0
   while ! kubectl logs -n "${test_namespace}" "pod/${observer_pod}" 2>/dev/null | grep -q 'reattaching inventoried active runner'; do

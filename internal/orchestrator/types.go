@@ -9,28 +9,33 @@ import (
 )
 
 const (
-	backupEnabledLabel             = kube.LabelBackupEnabled
-	managedByLabel                 = kube.LabelManagedBy
-	managedByValue                 = kube.ManagedByValue
-	sourcePVCLabel                 = kube.LabelSourcePVC
-	stageLabel                     = kube.LabelStage
-	lastBackupRunAnnotation        = kube.AnnotationLastBackupRun
-	lastBackupAtAnnotation         = kube.AnnotationLastBackupAt
-	lastBackupStatusAnnotation     = kube.AnnotationLastBackupStatus
-	lastRestoreValidationAt        = kube.AnnotationLastRestoreValidation
-	snapshotClassAnnotation        = kube.AnnotationSnapshotClass
-	keepDailyAnnotation            = kube.AnnotationKeepDaily
-	keepWeeklyAnnotation           = kube.AnnotationKeepWeekly
-	restoreTriggerAnnotation       = kube.AnnotationRestoreTrigger
-	lastRestoreTimestampAnnotation = kube.AnnotationLastRestoreTimestamp
-	lastRestoreSnapshotAnnotation  = kube.AnnotationLastRestoreSnapshot
-	lastRestoreStatusAnnotation    = kube.AnnotationLastRestoreStatus
-	lastRestoreOperationAnnotation = kube.AnnotationLastRestoreOperation
-	lastBackupSnapshotAnnotation   = kube.AnnotationLastBackupSnapshot
-	lastAttemptAtAnnotation        = kube.AnnotationLastAttemptTimestamp
-	lastAttemptStatusAnnotation    = kube.AnnotationLastAttemptStatus
-	lastAttemptOperationAnnotation = kube.AnnotationLastAttemptOperation
-	lastAttemptPipelineAnnotation  = kube.AnnotationLastAttemptPipelineID
+	backupEnabledLabel                          = kube.LabelBackupEnabled
+	managedByLabel                              = kube.LabelManagedBy
+	managedByValue                              = kube.ManagedByValue
+	sourcePVCLabel                              = kube.LabelSourcePVC
+	stageLabel                                  = kube.LabelStage
+	lastBackupRunAnnotation                     = kube.AnnotationLastBackupRun
+	lastBackupAtAnnotation                      = kube.AnnotationLastBackupAt
+	lastBackupStatusAnnotation                  = kube.AnnotationLastBackupStatus
+	lastRestoreValidationAt                     = kube.AnnotationLastRestoreValidation
+	snapshotClassAnnotation                     = kube.AnnotationSnapshotClass
+	keepDailyAnnotation                         = kube.AnnotationKeepDaily
+	keepWeeklyAnnotation                        = kube.AnnotationKeepWeekly
+	restoreTriggerAnnotation                    = kube.AnnotationRestoreTrigger
+	lastRestoreTimestampAnnotation              = kube.AnnotationLastRestoreTimestamp
+	lastRestoreSnapshotAnnotation               = kube.AnnotationLastRestoreSnapshot
+	lastRestoreStatusAnnotation                 = kube.AnnotationLastRestoreStatus
+	lastRestoreOperationAnnotation              = kube.AnnotationLastRestoreOperation
+	lastBackupSnapshotAnnotation                = kube.AnnotationLastBackupSnapshot
+	lastBackupRepositoryScopeAnnotation         = kube.AnnotationLastBackupRepositoryScope
+	lastBackupCommitAnnotation                  = kube.AnnotationLastBackupCommit
+	lastBackupAcceptanceModeAnnotation          = kube.AnnotationLastBackupAcceptanceMode
+	lastBackupSnapshotIdentityVersionAnnotation = kube.AnnotationLastBackupSnapshotIdentityVersion
+	lastBackupVerificationStatusAnnotation      = kube.AnnotationLastBackupVerificationStatus
+	lastAttemptAtAnnotation                     = kube.AnnotationLastAttemptTimestamp
+	lastAttemptStatusAnnotation                 = kube.AnnotationLastAttemptStatus
+	lastAttemptOperationAnnotation              = kube.AnnotationLastAttemptOperation
+	lastAttemptPipelineAnnotation               = kube.AnnotationLastAttemptPipelineID
 )
 
 type PVCSettings struct {

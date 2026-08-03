@@ -38,11 +38,17 @@ main() {
 
   setup_cluster
   run_backup_validation
+  run_committed_history_contradiction_validation
 
   # Both tests depend on the baseline repository, but the cleanup-only path
   # mutates only a synthetic VolumeSnapshot while the standalone restore reads
   # the repository into its own target PVC.
   run_shared_read_only_validations
+
+  # Candidate verification is part of repository acceptance, not restore
+  # selection. Run it before isolated namespaces mount and release the shared
+  # hostPath-backed repository simulation.
+  run_orchestrator_failure_validation
 
   # These scenarios use separate namespaces, source PVCs, runner Jobs, copied
   # credentials, and managed NFS pairs. They are the safe concurrency group.
@@ -57,7 +63,6 @@ main() {
     run_restore_only_probe_validation
     run_auto_restore_validation
     run_manual_restore_trigger_validation
-    run_orchestrator_failure_validation
   fi
 
   # Explicit cleanup deletes the shared managed NFS pair, so it must be last.

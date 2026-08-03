@@ -89,8 +89,9 @@ local defaults = {
   // The container image used for the backup orchestrator controller.
   image: 'homelab/backup-orchestrator:latest',
 
-  // The container image used for the restic runner Jobs performing backup, forget/prune, and restore/verification.
-  resticImage: 'restic/restic:0.18.1',
+  // Required immutable combined project runner image used by backup,
+  // verification, restore, and repository-state Jobs.
+  resticImage: '',
 
   // The cluster/host identifier tagged on restic snapshots to distinguish backup origins.
   clusterName: 'kubernetes',

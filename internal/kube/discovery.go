@@ -39,6 +39,7 @@ type PipelineMetadataDescription struct {
 	ResticSnapshotID  string
 	RepositoryRequest string
 	RepositoryImage   string
+	RepositoryScope   string
 }
 
 type ObjectReferenceDescription struct {
@@ -309,6 +310,7 @@ func describePipelineMetadata(object metav1.Object) (PipelineMetadataDescription
 		RestorePVCName: restorePVCName, ResticSnapshotID: resticSnapshotID,
 		RepositoryRequest: annotations[AnnotationRepositoryStateInput],
 		RepositoryImage:   annotations[AnnotationRepositoryStateImage],
+		RepositoryScope:   annotations[AnnotationRepositoryScope],
 	}, issues
 }
 

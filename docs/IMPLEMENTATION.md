@@ -14,8 +14,8 @@ as current behavior.
 
 The approved repository-durable recovery rollout is tracked in
 [REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
-Its phase table distinguishes the implemented schema/helper foundation from
-later data-path lifecycle changes.
+Its phase table distinguishes the implemented schema, helper, and candidate
+acceptance lifecycle from later retention, migration, and recovery changes.
 
 ---
 
@@ -64,13 +64,16 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--nfs-csi-driver`: Name of the NFS CSI driver installed on the cluster (defaults to `nfs.csi.k8s.io`).
 - `--default-snapshot-class`: Default VolumeSnapshotClass to use for provisioning snapshots (defaults to `rook-ceph-block`).
 - `--restic-secret-name` and `--restic-secret-key`: Secret name and key containing the repository password.
-- `--restic-image`: Version-pinned Docker image used for the restic runner jobs (default `restic/restic:0.18.1`).
+- `--restic-image`: Required combined project runner image used for backup,
+  verification, restore, bootstrap-probe, and repository-state Jobs. Normal
+  runner-creating modes require an immutable semantic-version tag or digest;
+  `homelab/backup-orchestrator:local` is reserved for the minikube harness.
 - `--cluster-name`: Host/cluster identifier tagged on snapshots.
 - `--repository-scope`: Stable lowercase DNS-1123 backup-domain identifier for
   repository recovery. It defaults to `cluster-name` only when that value is a
   valid scope. Repository-state helpers use the value in their canonical
-  identity, while normal data-path runners have not switched repository paths
-  or recovery selection yet.
+  identity. Candidate backup and verification runners use that scope and the
+  v2 repository path; restore recovery selection remains a later rollout phase.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
 - `--max-concurrent-jobs`: Maximum active backup, verification, restore, bootstrap-probe, repository inspection, initialization, commit, and retention Jobs. Jobs discovered before PVC filtering during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
@@ -79,7 +82,7 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--cleanup-timeout`: Positive Go duration bounding the entire explicit managed-resource cleanup command (default `10m`). A deadline or cancellation stops later dependent phases, preserves resources whose safe deletion cannot be proven, and returns an actionable error; cleanup never force-deletes finalizers or unrelated Pods.
 - `--log-level`: Logs filtering (e.g. `debug`, `info`, `warn`, `error`).
 
-Configuration is validated before Kubernetes clients are created. Global and per-PVC retention values must be non-negative, and the resolved daily/weekly policy cannot be all zero because the pinned Restic command requires at least one retention policy. `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs are not required by dry-run or explicit cleanup mode. Invalid PVC annotations are rejected before a new snapshot or other pipeline resource is created.
+Configuration is validated before Kubernetes clients are created. Global and per-PVC retention values must be non-negative, and the resolved daily/weekly policy cannot be all zero because the pinned Restic command requires at least one retention policy. `--max-concurrent-jobs` must be at least one, duration and log-level values must be valid, and settings used only to create runner Jobs, including the combined image, are not required by dry-run or explicit cleanup mode. Floating, malformed, or missing runner images fail before any Kubernetes client or namespace prerequisite is created. Invalid PVC annotations are rejected before a new snapshot or other pipeline resource is created.
 
 Repository scope validation is unconditional because it is part of the public
 repository identity contract. Scope and namespace use lowercase DNS-1123
@@ -88,17 +91,20 @@ labels (maximum 63 bytes), PVC uses a lowercase DNS-1123 subdomain (maximum
 lowercase Restic IDs. The Jsonnet `repositoryScope` field renders the matching
 CLI flag and follows the same cluster-name default.
 
-### Structured repository-state rollout boundary
+### Repository acceptance rollout boundary
 
 The repository-state helper and its Kubernetes Job contracts are implemented,
-but the normal backup/restore lifecycle has not switched to them yet. The
+and the normal backup lifecycle now sequences inspection, initialization,
+candidate creation, optional verification, and repository commit through them. The
 `repository-state` subcommand accepts one canonical JSON request from a fixed
 environment variable, resolves the repository only through
 `internal/repository`, invokes Restic directly from Go, and writes a strict
 structured termination result. Supported operations are inspection, v2
-initialization, accepted-snapshot commit, and retention planning. Existing
-normal backup Jobs still use the legacy flat repository path and their prior
-initialization/retention behavior until Phases 3 and 4 sequence the new stages.
+initialization, accepted-snapshot commit, and retention planning. Candidate
+backup Jobs use the collision-free v2 path and typed snapshot tags, return a
+full exact snapshot ID plus typed source identity, and never initialize,
+forget, or prune. Retention planning is present, but destructive post-acceptance
+retention remains disabled until Phase 4.
 
 Mutating helper operations use an atomic create-only writer-lock directory.
 Immutable intent, identity, commit, and maintenance records are published with
@@ -109,14 +115,18 @@ and typed tags. An unresolved or unreadable lock fails closed and is never
 broken by age. A restart can observe old or new HEAD; orphan commits remain
 audit evidence and are never selected by filename or time.
 
+Inspection mounts repository storage read-only. Its Restic config and snapshot
+queries therefore use explicit `--no-lock` reads; initialization and commit
+remain read-write operations governed by the repository metadata writer lock.
+
 The centralized locator calculates new v2 paths as
 `restic-k8s-backup/v2/<scope>/<namespace>/<pvc>` and registered legacy paths as
 the calculated flat `<namespace>-<pvc>` repository plus v2 metadata. It never
 accepts a path from a record. Existing path components can be checked for
 symlinks before filesystem access, and scope-wide legacy inventory reports all
-logical identities sharing a flat physical path. Switching the data-path
-lifecycle to these records belongs to later sequencing phases; current
-bootstrap recovery behavior is unchanged.
+logical identities sharing a flat physical path. Candidate backup and
+verification use the v2 locator. Bootstrap and declarative restore selection
+have not yet switched to repository HEAD; Phase 6 owns that recovery cutover.
 
 ### Pipeline Vocabulary
 
@@ -151,8 +161,10 @@ render from it, while discovery validates an existing Job against the same
 contract before reattachment. Repository-state discovery additionally
 requires the exact immutable image, canonical request annotation/environment,
 fixed command and mount, Job-name input, Job-controller UID downward-API
-field, and credential reference. Data-path image defaults and retention values
-remain mutable compatibility choices for pre-Phase-3 resumption.
+field, and credential reference. Data-path discovery does not compare an
+existing runner's image with the newly configured image during resumption; the
+candidate script, v2 locator, typed identity inputs, and exact selector remain
+the immutable stage contract.
 
 ### Upgrade boundary for legacy pipeline resources
 
@@ -216,33 +228,39 @@ phase reporting, but do not implement separate deletion semantics.
 ### Password Secret
 Restic requires an encryption password to access repositories. You must provision an Opaque source `Secret` containing the repository password in the orchestrator namespace prior to deployment. Before creating Jobs, the orchestrator ensures an owned `backup-restic-credentials` Secret in every target namespace and updates its `password` key when the source value changes. A same-named unmanaged Secret or an incompatible immutable managed Secret is left untouched and fails the run. Runner Jobs populate `RESTIC_PASSWORD` with `SecretKeyRef`, so the password is absent from the Job specification. Normal workflow cleanup retains the target Secret; only `--cleanup-managed-resources` may delete it after ownership validation, and it never deletes the source Secret.
 
-### Restic image upgrades
+### Combined runner image upgrades
 
-The default runner image is pinned to `restic/restic:0.18.1`. To upgrade,
-review the upstream Restic release notes and repository compatibility, set the
-new version in the environment's `resticImage` field, render and review the
-manifests, and run the Go checks plus the minikube smoke scenario. Change the
-library and CLI defaults only after that version is accepted for all new
-deployments; floating tags such as `latest` are not supported defaults.
+There is no Restic-only default. Every deployment that can create Jobs must
+provide the project-owned combined image through `resticImage`/
+`--restic-image`; the same exact value is passed to data and repository-state
+runners. The image built by `Dockerfile` contains both
+`/usr/local/bin/backup-orchestrator` and Restic 0.18.1. It must use an immutable
+semantic-version tag or digest. The sole `:local` exception is
+`homelab/backup-orchestrator:local` in the minikube development harness.
 
-The project image now also bundles Restic 0.18.1 for repository-state Jobs and
-for the minikube data runners. Its Restic source image, Go builder image, and
-Alpine runtime image use explicit version tags in `Dockerfile`; maintaining
-base-image digests is intentionally not required. Repository-state Job builders
-accept only an image digest or immutable semantic-version tag (`local` is
-reserved for the minikube harness), and discovery requires the exact image
-recorded with the canonical request.
+To upgrade, review the bundled Restic release's compatibility, publish a new
+combined image, set its immutable tag or digest in the environment, render and
+review the manifests, and run the Go checks plus minikube E2E suite. Floating
+tags such as `latest` are rejected before Kubernetes clients are created.
 
 ### Automatic Initialization
-When a backup Job is created, it checks whether a restic repository already exists under the corresponding subfolder on the NFS target. If missing, it initializes the repository (`restic init`) before backing up data.
+Before creating a snapshot or candidate Job, a read-only repository-inspection
+Job classifies the exact v2 locator. A truly absent v2 repository is initialized
+only by a repository-initialize Job using the create-only initialization-intent
+protocol. Candidate Jobs refuse to initialize repositories themselves.
 
 ### Periodic Restore Verification
 When `RESTORE_VERIFICATION_INTERVAL` is configured and a PVC's `backup.restic.io/last-restore-validation-timestamp` annotation is missing or older than the configured interval, the orchestrator extends the normal backup flow:
 1. Keep the snapshot and clone PVC alive after the backup job succeeds.
 2. Create a second temporary PVC with the same shape as the source PVC.
 3. Capture the exact Restic snapshot ID from the backup result, then launch a verification Job that restores that ID into the temporary PVC and runs `diff -qr` against the snapshot clone.
-4. After comparison succeeds, persist backup and verification success metadata on the source PVC, including the exact snapshot identity.
-5. Only after durable finalization succeeds, delete the backup Job, verification Job, clone PVC, verification PVC, and VolumeSnapshot.
+4. After comparison succeeds, create a repository-commit Job whose canonical
+   request names the candidate, verification facts, and exact prior HEAD.
+5. After the helper atomically advances and reads back HEAD, persist the same
+   scope, pipeline, commit, snapshot, acceptance mode, identity version, and
+   verification status on the source PVC.
+6. Only after durable finalization succeeds, delete repository-state and data
+   Jobs, the clone and verification PVCs, and the VolumeSnapshot.
 
 If verification fails, the orchestrator records `VerificationFailed` as the
 latest attempt and preserves the complete pipeline evidence group: backup and
@@ -260,18 +278,29 @@ arbitrarily long interruption; failed verification evidence remains until
 explicit managed-resource cleanup.
 
 ### Safety Check and Auto-Restoration
-To prevent data loss on cluster recreate:
-1. During a normal run, when a targeted PVC lacks backup annotations, the snapshot-and-clone backup preflight checks whether a Restic repository exists and whether the source clone is empty (ignoring `lost+found`). A bootstrap outcome is not a successful backup.
-2. Bootstrap restore and normal backup remain distinct operations with distinct durable outcomes.
-3. If the repository exists:
-   - If the PVC is empty, the orchestrator records a bootstrap-required backup attempt and starts a distinct bootstrap Restore Job. The Job resolves `latest` to an exact Restic snapshot ID, and the orchestrator records that restore identity durably before deleting the Job.
-   - If the PVC is not empty, the orchestrator fails with a safety-lock outcome, preventing overwrites.
-4. In `--restore-only` mode, an untriggered state-less PVC first runs a separate `bootstrap-probe` Job against the live target. This probe consumes capacity but never initializes or backs up a repository:
+During the Phase 3 rollout, a committed v2 repository with no exactly matching
+source-PVC accepted-history annotations fails closed before snapshot or
+candidate creation. Exact HEAD-based empty-volume recovery is implemented in
+Phase 6. The existing legacy restore-only probe remains available but does not
+authorize a v2 candidate:
+1. A bootstrap outcome is never a successful backup; bootstrap restore and
+   normal backup remain distinct operations with distinct durable outcomes.
+2. Normal mode starts no candidate when a committed v2 HEAD and its selected
+   commit disagree with the source PVC's complete accepted projection. The
+   check covers attempt operation/status/pipeline, backup status, scope,
+   repository source namespace/PVC, commit, full snapshot ID, acceptance mode,
+   snapshot identity version, verification status, and the latest successful
+   verification timestamp. It records `NeedsAttention`, reports every mismatch, preserves prior
+   `last-backup-*` fields and repository-inspection evidence, and creates no
+   data-path or commit resource.
+3. In `--restore-only` mode, an untriggered state-less PVC still runs the
+   pre-Phase-6 `bootstrap-probe` Job against the live target. This probe consumes
+   capacity but never initializes or backs up a repository:
    - Missing repository: record `RepositoryMissing`, clean the probe, and skip without backup success.
    - Existing repository and empty PVC: record bootstrap eligibility, clean the probe, and start a new `bootstrap-restore` pipeline.
    - Existing repository and non-empty PVC: record `SafetyLockRejected`, clean the probe, and start no Restore Job.
    - Probe failure: durably record failure and do not restore.
-5. A validated explicit restore trigger is intentional and starts a `restore` operation directly in either normal or restore-only mode.
+4. A validated explicit restore trigger is intentional and starts a `restore` operation directly in either normal or restore-only mode.
 
 ---
 

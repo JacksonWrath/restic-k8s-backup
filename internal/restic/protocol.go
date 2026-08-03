@@ -26,19 +26,31 @@ const (
 )
 
 type RunnerResult struct {
-	Version           int                    `json:"version"`
-	Stage             pipeline.Stage         `json:"stage"`
-	Outcome           pipeline.Outcome       `json:"outcome"`
-	ExitCode          ExitCode               `json:"-"`
-	SnapshotID        string                 `json:"snapshotId,omitempty"`
-	ProbeStatus       BootstrapProbeStatus   `json:"probeStatus,omitempty"`
-	Detail            string                 `json:"detail,omitempty"`
-	RepositoryStatus  repositorystate.Status `json:"repositoryStatus,omitempty"`
-	RepositoryID      string                 `json:"repositoryId,omitempty"`
-	CommitID          string                 `json:"commitId,omitempty"`
-	HEADGeneration    uint64                 `json:"headGeneration,omitempty"`
-	CommitSHA256      string                 `json:"commitSha256,omitempty"`
-	MaintenanceStatus string                 `json:"maintenanceStatus,omitempty"`
+	Version                                 int                                `json:"version"`
+	Stage                                   pipeline.Stage                     `json:"stage"`
+	Outcome                                 pipeline.Outcome                   `json:"outcome"`
+	ExitCode                                ExitCode                           `json:"-"`
+	SnapshotID                              string                             `json:"snapshotId,omitempty"`
+	RepositoryScope                         string                             `json:"repositoryScope,omitempty"`
+	Namespace                               string                             `json:"namespace,omitempty"`
+	PVC                                     string                             `json:"pvc,omitempty"`
+	PipelineID                              string                             `json:"pipelineId,omitempty"`
+	CompletedAt                             string                             `json:"completedAt,omitempty"`
+	ProbeStatus                             BootstrapProbeStatus               `json:"probeStatus,omitempty"`
+	Detail                                  string                             `json:"detail,omitempty"`
+	RepositoryStatus                        repositorystate.Status             `json:"repositoryStatus,omitempty"`
+	RepositoryID                            string                             `json:"repositoryId,omitempty"`
+	CommitID                                string                             `json:"commitId,omitempty"`
+	HEADGeneration                          uint64                             `json:"headGeneration,omitempty"`
+	CommitSHA256                            string                             `json:"commitSha256,omitempty"`
+	BackupPipelineID                        string                             `json:"backupPipelineId,omitempty"`
+	AcceptanceMode                          repository.AcceptanceMode          `json:"acceptanceMode,omitempty"`
+	SnapshotIdentityVersion                 repository.SnapshotIdentityVersion `json:"snapshotIdentityVersion,omitempty"`
+	VerificationStatus                      repository.VerificationStatus      `json:"verificationStatus,omitempty"`
+	VerificationCompletedAt                 string                             `json:"verificationCompletedAt,omitempty"`
+	LatestSuccessfulVerificationCommitID    string                             `json:"latestSuccessfulVerificationCommitId,omitempty"`
+	LatestSuccessfulVerificationCompletedAt string                             `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
+	MaintenanceStatus                       string                             `json:"maintenanceStatus,omitempty"`
 }
 
 type BootstrapProbeStatus string
@@ -116,6 +128,20 @@ func ResultFromTermination(stage pipeline.Stage, code ExitCode, message string) 
 	}
 	if contract.requiresSnapshotResult && result.SnapshotID == "" {
 		return RunnerResult{}, fmt.Errorf("runner result for stage %q is missing the exact Restic snapshot ID", stage)
+	}
+	if stage == pipeline.StageBackup || stage == pipeline.StageVerification {
+		if err := repository.ValidateFullResticID("candidate Restic snapshot ID", result.SnapshotID); err != nil {
+			return RunnerResult{}, err
+		}
+		if err := (repository.Source{Scope: repository.Scope(result.RepositoryScope), Namespace: result.Namespace, PVC: result.PVC}).Validate(); err != nil {
+			return RunnerResult{}, fmt.Errorf("invalid candidate snapshot identity: %w", err)
+		}
+		if err := repository.ValidatePipelineID(result.PipelineID); err != nil {
+			return RunnerResult{}, fmt.Errorf("invalid candidate snapshot pipeline identity: %w", err)
+		}
+		if err := repository.Timestamp(result.CompletedAt).Validate(); err != nil {
+			return RunnerResult{}, fmt.Errorf("invalid candidate stage completion time: %w", err)
+		}
 	}
 	return result, nil
 }
@@ -238,6 +264,9 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 }
 
 func validateCommittedRepositoryResult(result RunnerResult) error {
+	if err := (repository.Source{Scope: repository.Scope(result.RepositoryScope), Namespace: result.Namespace, PVC: result.PVC}).Validate(); err != nil {
+		return fmt.Errorf("invalid committed repository source: %w", err)
+	}
 	if err := repository.ValidateFullResticID("Restic repository ID", result.RepositoryID); err != nil {
 		return err
 	}
@@ -250,11 +279,52 @@ func validateCommittedRepositoryResult(result RunnerResult) error {
 	if result.HEADGeneration == 0 || !lowerHex64(result.CommitSHA256) {
 		return fmt.Errorf("committed repository result requires HEAD generation and canonical commit SHA-256")
 	}
+	if result.BackupPipelineID != result.CommitID {
+		return fmt.Errorf("normal committed repository result backup pipeline ID %q must equal commit ID %q", result.BackupPipelineID, result.CommitID)
+	}
+	if err := repository.ValidatePipelineID(result.BackupPipelineID); err != nil {
+		return fmt.Errorf("invalid normal commit backup pipeline ID: %w", err)
+	}
+	if result.AcceptanceMode != repository.AcceptancePipelinePolicy {
+		return fmt.Errorf("committed repository result requires acceptance mode %q", repository.AcceptancePipelinePolicy)
+	}
+	if result.SnapshotIdentityVersion != repository.SnapshotIdentityTypedV1 {
+		return fmt.Errorf("committed repository result requires snapshot identity version %q", repository.SnapshotIdentityTypedV1)
+	}
+	switch result.VerificationStatus {
+	case repository.VerificationSucceeded:
+		if err := repository.Timestamp(result.VerificationCompletedAt).Validate(); err != nil {
+			return fmt.Errorf("succeeded verification requires canonical completion time: %w", err)
+		}
+		if result.LatestSuccessfulVerificationCommitID != result.CommitID || result.LatestSuccessfulVerificationCompletedAt != result.VerificationCompletedAt {
+			return fmt.Errorf("succeeded verification disagrees with HEAD latest successful verification")
+		}
+	case repository.VerificationNotRequired:
+		if result.VerificationCompletedAt != "" {
+			return fmt.Errorf("not-required verification must not contain a current-commit completion time")
+		}
+	default:
+		return fmt.Errorf("normal committed repository result has unsupported verification status %q", result.VerificationStatus)
+	}
+	latestCommit, latestCompleted := result.LatestSuccessfulVerificationCommitID, result.LatestSuccessfulVerificationCompletedAt
+	if (latestCommit == "") != (latestCompleted == "") {
+		return fmt.Errorf("HEAD latest successful verification commit and completion time must both be present or absent")
+	}
+	if latestCommit != "" {
+		if err := repository.ValidateCommitID(latestCommit); err != nil {
+			return fmt.Errorf("invalid HEAD latest successful verification commit: %w", err)
+		}
+		if err := repository.Timestamp(latestCompleted).Validate(); err != nil {
+			return fmt.Errorf("invalid HEAD latest successful verification completion time: %w", err)
+		}
+	}
 	return nil
 }
 
 func hasRepositoryProof(result RunnerResult) bool {
-	return result.RepositoryID != "" || result.CommitID != "" || result.SnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" || result.MaintenanceStatus != ""
+	return result.RepositoryID != "" || result.CommitID != "" || result.SnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" ||
+		result.BackupPipelineID != "" || result.AcceptanceMode != "" || result.SnapshotIdentityVersion != "" || result.VerificationStatus != "" ||
+		result.VerificationCompletedAt != "" || result.LatestSuccessfulVerificationCommitID != "" || result.LatestSuccessfulVerificationCompletedAt != "" || result.MaintenanceStatus != ""
 }
 
 func lowerHex64(value string) bool {

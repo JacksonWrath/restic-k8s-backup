@@ -82,8 +82,10 @@ spec: ...
 
 Import [jsonnet/backup.libsonnet](jsonnet/backup.libsonnet), call
 `backupOrchestrator(config)`, and configure it for your environment. The NFS
-server and export path are required; review the default controller namespace
-and snapshot class. Render and review the result with Tanka before applying it.
+server, export path, and `resticImage` are required; the image must be the
+project's combined orchestrator/Restic image pinned by semantic-version tag or
+digest. Review the default controller namespace and snapshot class. Render and
+review the result with Tanka before applying it.
 
 See [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for every CLI option and
 the [minikube environment](jsonnet/environments/minikube) for a complete local
@@ -106,7 +108,7 @@ Common Jsonnet settings are:
 | `maxConcurrentJobs` | `3` | Maximum active Restic runners |
 | `restoreVerificationInterval` | disabled | Go duration such as `168h` |
 | `restoreOnly` | `false` | Process restores and bootstrap probes without regular backups |
-| `resticImage` | `restic/restic:0.18.1` | Version-pinned runner image |
+| `resticImage` | required | Immutable combined project runner image used by every runner stage |
 
 The library contains the complete defaults and rendering contract. CLI flags,
 environment variables, validation, and resource mechanics are documented in

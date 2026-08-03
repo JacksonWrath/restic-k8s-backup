@@ -25,6 +25,7 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 		"cleaning up completed pipeline resources",
 		"namespace", namespace,
 		"backupJob", artifacts.BackupJob,
+		"repositoryCommitJob", artifacts.RepositoryCommitJob,
 		"verificationJob", artifacts.VerificationJob,
 		"clonePVC", artifacts.ClonePVC,
 		"verificationRestorePVC", artifacts.VerificationPVC,
@@ -42,6 +43,26 @@ func (o *Orchestrator) cleanupCompletedResources(ctx context.Context, namespace 
 	cloneOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageClone)
 	verificationPVCOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageVerificationVolume)
 	snapshotOwnership := kube.PipelineOwnership(state.Identity(), pipeline.StageSnapshot)
+
+	for _, runner := range []struct {
+		stage pipeline.Stage
+		name  string
+	}{
+		{pipeline.StageRepositoryCommit, artifacts.RepositoryCommitJob},
+		{pipeline.StageRepositoryInit, artifacts.RepositoryInitJob},
+		{pipeline.StageRepositoryInspect, artifacts.RepositoryInspectJob},
+	} {
+		if runner.name == "" {
+			continue
+		}
+		if opts.PreserveVerificationArtifacts {
+			o.logger.Warn("preserving repository-state Job supporting failed verification", "namespace", namespace, "job", runner.name)
+			continue
+		}
+		if err := o.kubeClient.DeleteRunner(cleanupCtx, namespace, runner.name, kube.PipelineOwnership(state.Identity(), runner.stage)); err != nil {
+			return fmt.Errorf("delete %s Job %s: %w", runner.stage, runner.name, err)
+		}
+	}
 
 	if artifacts.VerificationJob != "" {
 		if opts.PreserveVerificationArtifacts {

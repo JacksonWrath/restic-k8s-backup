@@ -22,6 +22,7 @@ func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 	common := RunnerJob{
 		Name: "runner", Namespace: "apps", Image: "restic:test", TargetPVC: "data",
 	}
+	fullSnapshotID := strings.Repeat("a", 64)
 	tests := []struct {
 		stage     pipeline.Stage
 		container string
@@ -35,13 +36,15 @@ func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 			path, claim string
 			readOnly    bool
 		}{"clone-data": {path: "/data", claim: "clone", readOnly: true}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
-			return BuildBackupJob(BackupJob{RunnerJob: job, ClonePVCName: "clone", ResticHost: "cluster", KeepDaily: 7, KeepWeekly: 4})
+			job.RepositoryScope, job.RepositoryLayout = "homelab-primary", repository.LayoutV2
+			return BuildBackupJob(BackupJob{RunnerJob: job, ClonePVCName: "clone", ResticHost: "cluster"})
 		}},
 		{stage: pipeline.StageVerification, container: "verify-restore", mounts: map[string]struct {
 			path, claim string
 			readOnly    bool
 		}{"clone-data": {path: "/snapshot", claim: "clone", readOnly: true}, "restore-data": {path: "/restore-target", claim: "verify"}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
-			return BuildVerificationJob(VerificationJob{RunnerJob: job, ClonePVCName: "clone", VerificationPVCName: "verify", ResticSnapshotID: "abc123"})
+			job.RepositoryScope, job.RepositoryLayout = "homelab-primary", repository.LayoutV2
+			return BuildVerificationJob(VerificationJob{RunnerJob: job, ClonePVCName: "clone", VerificationPVCName: "verify", ResticSnapshotID: fullSnapshotID})
 		}},
 		{stage: pipeline.StageRestore, container: "restic", mounts: map[string]struct {
 			path, claim string
@@ -61,7 +64,10 @@ func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 		t.Run(string(test.stage), func(t *testing.T) {
 			t.Parallel()
 			runner := common
-			runner.Metadata = kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test.stage)}}
+			runner.Metadata = kube.Metadata{Labels: map[string]string{kube.LabelStage: string(test.stage), kube.LabelPipelineID: repositoryJobPipelineID}}
+			if test.stage == pipeline.StageBackup || test.stage == pipeline.StageVerification {
+				runner.Metadata.Annotations = map[string]string{kube.AnnotationRepositoryScope: "homelab-primary"}
+			}
 			job, err := test.build(runner)
 			if err != nil {
 				t.Fatalf("typed runner builder returned error: %v", err)
@@ -171,18 +177,28 @@ func TestRepositoryStateBuildersApplyCanonicalImmutableContract(t *testing.T) {
 	}
 }
 
-func TestRepositoryStateBuilderRejectsFloatingImage(t *testing.T) {
+func TestRepositoryStateBuilderRejectsUnsupportedImagePins(t *testing.T) {
 	request := repositoryStateRequests(t)[0]
 	metadata := kube.MetadataBuilder{}.Build(
 		pipeline.Identity{SourcePVC: request.PVC, PipelineID: request.PipelineID, Operation: pipeline.OperationBackup},
 		request.Operation.Stage(), kube.Relationships{},
 	)
-	_, err := BuildRepositoryStateJob(RepositoryStateJob{RunnerJob: RunnerJob{
-		Name: "repository-state-job", Namespace: request.Namespace, Image: "example.test/runner:latest",
-		Metadata: metadata, TargetPVC: request.PVC,
-	}, Request: request})
-	if err == nil || !strings.Contains(err.Error(), "immutable semantic version") {
-		t.Fatalf("BuildRepositoryStateJob() error = %v, want floating-image rejection", err)
+	for _, test := range []struct {
+		name, image, want string
+	}{
+		{name: "floating", image: "example.test/runner:latest", want: "immutable semantic version"},
+		{name: "reserved local", image: "example.test/runner:local", want: "reserved for the minikube"},
+		{name: "malformed whitespace", image: "example.test/bad image:v1.2.3", want: "malformed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := BuildRepositoryStateJob(RepositoryStateJob{RunnerJob: RunnerJob{
+				Name: "repository-state-job", Namespace: request.Namespace, Image: test.image,
+				Metadata: metadata, TargetPVC: request.PVC,
+			}, Request: request})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("BuildRepositoryStateJob() error = %v, want %q", err, test.want)
+			}
+		})
 	}
 }
 
@@ -263,9 +279,14 @@ func TestEmbeddedScriptsUseEnvironmentForDynamicValues(t *testing.T) {
 	t.Parallel()
 
 	backup := Script(pipeline.StageBackup)
-	for _, variable := range []string{"$RESTIC_HOST", "$TARGET_NS", "$TARGET_PVC", "$KEEP_DAILY", "$KEEP_WEEKLY"} {
+	for _, variable := range []string{"$RESTIC_HOST", "$TARGET_NS", "$TARGET_PVC", "$RESTIC_TAG_IDENTITY", "$RESTIC_TAG_SCOPE", "$RESTIC_TAG_NAMESPACE", "$RESTIC_TAG_PVC", "$RESTIC_TAG_PIPELINE"} {
 		if !strings.Contains(backup, variable) {
 			t.Errorf("backup script does not reference %s", variable)
+		}
+	}
+	for _, forbidden := range []string{"restic forget", "restic prune", "restic init"} {
+		if strings.Contains(backup, forbidden) {
+			t.Errorf("candidate backup script contains pre-acceptance mutation %q", forbidden)
 		}
 	}
 	if strings.Contains(backup, "RESTORE_ONLY") {

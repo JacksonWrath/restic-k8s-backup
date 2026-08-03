@@ -12,21 +12,22 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, settings PVCSettings, identity pipeline.Identity, snapshotName, cloneName, jobName string, checkEmptySafety bool) error {
+func (o *Orchestrator) runResticJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotName, cloneName, jobName string) error {
 	o.logger.Info("creating restic backup Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
 	if o.config.DryRun {
 		return nil
 	}
 
-	metadata := o.metadataFor(identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName})
+	metadata := o.metadataFor(identity, pipeline.StageBackup, kube.Relationships{SnapshotName: snapshotName, ClonePVCName: cloneName, RepositoryScope: o.config.RepositoryScope})
 	job, err := restic.BuildBackupJob(restic.BackupJob{
-		RunnerJob:    restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
+		RunnerJob:    restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name, RepositoryScope: repository.Scope(o.config.RepositoryScope), RepositoryLayout: repository.LayoutV2},
 		ClonePVCName: cloneName, ResticHost: o.config.ClusterName,
-		KeepDaily: settings.KeepDaily, KeepWeekly: settings.KeepWeekly, CheckEmptySafety: checkEmptySafety,
 	})
 	if err != nil {
 		return fmt.Errorf("build backup Job %s: %w", jobName, err)
@@ -69,9 +70,10 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		ClonePVCName:     cloneName,
 		RestorePVCName:   restorePVCName,
 		ResticSnapshotID: resticSnapshotID,
+		RepositoryScope:  o.config.RepositoryScope,
 	})
 	job, err := restic.BuildVerificationJob(restic.VerificationJob{
-		RunnerJob:    restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
+		RunnerJob:    restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name, RepositoryScope: repository.Scope(o.config.RepositoryScope), RepositoryLayout: repository.LayoutV2},
 		ClonePVCName: cloneName, VerificationPVCName: restorePVCName, ResticSnapshotID: resticSnapshotID,
 		MutateSnapshot: o.config.TestHooks.MutateVerificationSnapshot,
 	})
@@ -83,6 +85,39 @@ func (o *Orchestrator) runRestoreVerificationJob(ctx context.Context, pvc *corev
 		return fmt.Errorf("create verification Job %s: %w", jobName, err)
 	}
 	return nil
+}
+
+func (o *Orchestrator) runRepositoryStateJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, request repositorystate.Request, snapshotID, jobName string) error {
+	stage := request.Operation.Stage()
+	o.logger.Info("creating repository-state Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName, "stage", stage)
+	if o.config.DryRun {
+		return nil
+	}
+	metadata := o.metadataFor(identity, stage, kube.Relationships{
+		ResticSnapshotID: snapshotID, RepositoryScope: o.config.RepositoryScope,
+	})
+	job, err := restic.BuildRepositoryStateJob(restic.RepositoryStateJob{
+		RunnerJob: restic.RunnerJob{
+			Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
+			Metadata: metadata, TargetPVC: pvc.Name,
+		},
+		Request: request,
+	})
+	if err != nil {
+		return fmt.Errorf("build repository-state Job %s: %w", jobName, err)
+	}
+	if err := o.kubeClient.CreateOrValidateJob(ctx, job); err != nil {
+		return fmt.Errorf("create repository-state Job %s: %w", jobName, err)
+	}
+	return nil
+}
+
+func (o *Orchestrator) repositoryRequest(identity pipeline.Identity, namespace string, operation repositorystate.Operation) repositorystate.Request {
+	return repositorystate.Request{
+		Version: repositorystate.RequestVersion, Operation: operation,
+		RepositoryScope: repository.Scope(o.config.RepositoryScope), Namespace: namespace,
+		PVC: identity.SourcePVC, Layout: repository.LayoutV2, PipelineID: identity.PipelineID,
+	}
 }
 
 var podPendingTimeout = 5 * time.Minute
@@ -293,7 +328,7 @@ func (o *Orchestrator) readRunnerResult(ctx context.Context, namespace, jobName,
 		if stage == pipeline.StageBootstrapProbe {
 			return restic.RunnerResult{Version: restic.ProtocolVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, ExitCode: restic.ExitCodeSuccess, ProbeStatus: restic.BootstrapProbeEligible}, nil
 		}
-		return restic.RunnerResult{Version: restic.ProtocolVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, ExitCode: restic.ExitCodeSuccess, SnapshotID: "dry-run-snapshot"}, nil
+		return restic.RunnerResult{Version: restic.ProtocolVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, ExitCode: restic.ExitCodeSuccess, SnapshotID: strings.Repeat("0", 64), CompletedAt: o.now().UTC().Format(time.RFC3339Nano)}, nil
 	}
 	termination, err := o.kubeClient.JobContainerTermination(ctx, namespace, jobName, containerName)
 	if err != nil {

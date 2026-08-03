@@ -1,6 +1,7 @@
 package restic
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -29,18 +30,65 @@ func TestResultFromExitCode(t *testing.T) {
 	}
 }
 
+func TestResultFromTerminationRejectsInconsistentCommittedProof(t *testing.T) {
+	t.Parallel()
+	commitID := "20260802t120000.000000000z-0123456789abcdef"
+	completedAt := "2026-08-02T12:05:00Z"
+	base := RunnerResult{
+		Version: ProtocolVersion, Stage: pipeline.StageRepositoryInspect, Outcome: pipeline.OutcomeSucceeded,
+		RepositoryStatus: repositorystate.StatusCommitted, RepositoryID: strings.Repeat("a", 64),
+		RepositoryScope: "homelab-primary", Namespace: "apps", PVC: "data", SnapshotID: strings.Repeat("b", 64),
+		CommitID: commitID, HEADGeneration: 1, CommitSHA256: strings.Repeat("c", 64), BackupPipelineID: commitID,
+		AcceptanceMode: "pipeline-policy", SnapshotIdentityVersion: "typed-v1", VerificationStatus: "succeeded",
+		VerificationCompletedAt: completedAt, LatestSuccessfulVerificationCommitID: commitID,
+		LatestSuccessfulVerificationCompletedAt: completedAt,
+	}
+	tests := []struct {
+		name   string
+		mutate func(*RunnerResult)
+	}{
+		{name: "pipeline differs from commit", mutate: func(result *RunnerResult) { result.BackupPipelineID = "20260802t130000.000000000z-fedcba9876543210" }},
+		{name: "succeeded missing completion", mutate: func(result *RunnerResult) { result.VerificationCompletedAt = "" }},
+		{name: "not required has current completion", mutate: func(result *RunnerResult) { result.VerificationStatus = "not-required" }},
+		{name: "latest verification commit disagrees", mutate: func(result *RunnerResult) {
+			result.LatestSuccessfulVerificationCommitID = "20260802t130000.000000000z-fedcba9876543210"
+		}},
+		{name: "latest verification timestamp disagrees", mutate: func(result *RunnerResult) { result.LatestSuccessfulVerificationCompletedAt = "2026-08-02T12:06:00Z" }},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			result := base
+			test.mutate(&result)
+			message, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ResultFromTermination(pipeline.StageRepositoryInspect, ExitCodeSuccess, string(message)); err == nil {
+				t.Fatalf("inconsistent committed proof was accepted: %s", message)
+			}
+		})
+	}
+}
+
 func TestResultFromTerminationRequiresExactSnapshotIdentity(t *testing.T) {
 	t.Parallel()
 
 	for _, stage := range []pipeline.Stage{pipeline.StageBackup, pipeline.StageVerification, pipeline.StageRestore} {
 		stage := stage
 		t.Run(string(stage), func(t *testing.T) {
-			message := `{"version":1,"stage":"` + string(stage) + `","outcome":"succeeded","snapshotId":"abc123"}`
+			snapshotID := "abc123"
+			identity := ""
+			if stage == pipeline.StageBackup || stage == pipeline.StageVerification {
+				snapshotID = strings.Repeat("a", 64)
+				identity = `,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"data","pipelineId":"20260802t120000.000000000z-0123456789abcdef","completedAt":"2026-08-02T12:05:00Z"`
+			}
+			message := `{"version":1,"stage":"` + string(stage) + `","outcome":"succeeded","snapshotId":"` + snapshotID + `"` + identity + `}`
 			result, err := ResultFromTermination(stage, ExitCodeSuccess, message)
 			if err != nil {
 				t.Fatalf("ResultFromTermination returned error: %v", err)
 			}
-			if result.SnapshotID != "abc123" || result.Outcome != pipeline.OutcomeSucceeded {
+			if result.SnapshotID != snapshotID || result.Outcome != pipeline.OutcomeSucceeded {
 				t.Fatalf("unexpected runner result: %#v", result)
 			}
 
@@ -114,6 +162,7 @@ func TestResultFromTerminationValidatesRepositoryStateResults(t *testing.T) {
 	snapshotID := strings.Repeat("b", 64)
 	commitID := "20260802t120000.000000000z-0123456789abcdef"
 	hash := strings.Repeat("c", 64)
+	proof := `,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"data","backupPipelineId":"` + commitID + `","acceptanceMode":"pipeline-policy","snapshotIdentityVersion":"typed-v1","verificationStatus":"not-required"`
 	tests := []struct {
 		name, message string
 		stage         pipeline.Stage
@@ -130,11 +179,11 @@ func TestResultFromTerminationValidatesRepositoryStateResults(t *testing.T) {
 		},
 		{
 			name: "committed", stage: pipeline.StageRepositoryCommit, code: ExitCodeSuccess, status: repositorystate.StatusCommitted,
-			message: `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"}`,
+			message: `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `}`,
 		},
 		{
 			name: "retention planned", stage: pipeline.StageRetention, code: ExitCodeSuccess, status: repositorystate.StatusRetentionPlanned,
-			message: `{"version":1,"stage":"retention","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-planned","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `","maintenanceStatus":"planned"}`,
+			message: `{"version":1,"stage":"retention","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"retention-planned","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":2,"commitSha256":"` + hash + `"` + proof + `,"maintenanceStatus":"planned"}`,
 		},
 		{
 			name: "legacy registration required", stage: pipeline.StageRepositoryInspect, code: ExitCodeFailure, status: repositorystate.StatusLegacyRegistrationRequired,
@@ -165,7 +214,8 @@ func TestResultFromTerminationRejectsMalformedRepositoryStateProof(t *testing.T)
 	repositoryID := strings.Repeat("a", 64)
 	snapshotID := strings.Repeat("b", 64)
 	commitID := "20260802t120000.000000000z-0123456789abcdef"
-	base := `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":1,"commitSha256":"%s"%s}`
+	proof := `,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"data","backupPipelineId":"` + commitID + `","acceptanceMode":"pipeline-policy","snapshotIdentityVersion":"typed-v1","verificationStatus":"not-required"`
+	base := `{"version":1,"stage":"repository-commit","outcome":"succeeded","snapshotId":"` + snapshotID + `","repositoryStatus":"committed","repositoryId":"` + repositoryID + `","commitId":"` + commitID + `","headGeneration":1,"commitSha256":"%s"` + proof + `%s}`
 	for name, message := range map[string]string{
 		"non-hex hash":      strings.Replace(base, "%s", strings.Repeat("z", 64), 1),
 		"unexpected detail": strings.Replace(strings.Replace(base, "%s", strings.Repeat("c", 64), 1), "%s", `,"detail":"not allowed"`, 1),

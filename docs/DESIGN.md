@@ -526,7 +526,10 @@ The orchestrator operates within the principle of least privilege, governed by a
 - Before scheduling runners, the orchestrator creates or rotates an owned `backup-restic-credentials` Secret in each target namespace. Same-named unmanaged or incompatible immutable Secrets are rejected and left untouched.
 - Backup, verification, and restore Jobs populate `RESTIC_PASSWORD` from that target Secret with `SecretKeyRef`; the literal password is not present in Job specifications.
 - Target credential Secrets persist across normal runs and are deleted only by explicit managed-resource cleanup after ownership validation.
-- The default Restic runner image is version-pinned. Upgrades require an explicit manifest/default change followed by unit, vet, and minikube smoke verification.
+- Job-creating modes require an explicitly configured, immutable combined runner
+  image containing both the orchestrator helper and Restic. Upgrades require an
+  explicit manifest change followed by unit, vet, and minikube smoke
+  verification.
 
 ### RBAC Privileges Required
 The Go Orchestrator ServiceAccount requires the following permissions:

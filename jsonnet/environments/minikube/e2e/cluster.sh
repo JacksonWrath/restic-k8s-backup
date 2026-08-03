@@ -94,8 +94,13 @@ setup_cluster() {
   log "Building ${image_ref}"
   docker build -t "${image_ref}" "${repo_root}"
 
+	log "Checking combined runner image binaries"
+	docker run --rm --entrypoint /bin/sh "${image_ref}" -c \
+		'test -x /usr/local/bin/backup-orchestrator && command -v restic >/dev/null'
+
   log "Loading image into minikube"
-  minikube image load --profile="${profile}" "${image_ref}"
+  minikube image rm --profile="${profile}" "${image_ref}" >/dev/null 2>&1 || true
+  minikube image load --profile="${profile}" --overwrite=true "${image_ref}"
 
   log "Deploying orchestrator via Tanka"
   apply_tanka "false" "false"

@@ -26,6 +26,7 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 		"--default-keep-daily=10",
 		"--max-concurrent-jobs=2",
 		"--repository-scope= homelab-primary ",
+		"--restic-image= example.test/backup-orchestrator:v1.2.3 ",
 		"--restore-only",
 	}, mapLookup(env))
 	if err != nil {
@@ -50,8 +51,8 @@ func TestLoadUsesArgumentsAndEnvironmentWithoutGlobalFlags(t *testing.T) {
 	if cfg.RestoreVerifyInterval != 24*time.Hour || !cfg.TestHooks.MutateVerificationSnapshot || cfg.TestHooks.RunnerPendingTimeout != 5*time.Second {
 		t.Fatalf("unexpected verification configuration: interval=%s hooks=%+v", cfg.RestoreVerifyInterval, cfg.TestHooks)
 	}
-	if cfg.ResticImage != DefaultResticImage || strings.HasSuffix(cfg.ResticImage, ":latest") {
-		t.Fatalf("default Restic image = %q, want pinned %q", cfg.ResticImage, DefaultResticImage)
+	if cfg.ResticImage != "example.test/backup-orchestrator:v1.2.3" {
+		t.Fatalf("combined runner image = %q", cfg.ResticImage)
 	}
 	if cfg.CleanupTimeout != DefaultCleanupTimeout {
 		t.Fatalf("default cleanup timeout = %s, want %s", cfg.CleanupTimeout, DefaultCleanupTimeout)
@@ -143,7 +144,7 @@ func TestLoadDefaultsRepositoryScopeToValidClusterName(t *testing.T) {
 func TestLoadValidatesModeRequiredSettings(t *testing.T) {
 	t.Parallel()
 
-	if _, err := Load(nil, nil); err == nil || !strings.Contains(err.Error(), "--nfs-server is required") || !strings.Contains(err.Error(), "--nfs-path is required") {
+	if _, err := Load(nil, nil); err == nil || !strings.Contains(err.Error(), "--nfs-server is required") || !strings.Contains(err.Error(), "--nfs-path is required") || !strings.Contains(err.Error(), "--restic-image is required") {
 		t.Fatalf("normal mode error = %v, want missing NFS settings", err)
 	}
 	if _, err := Load([]string{"--dry-run"}, nil); err != nil {
@@ -151,6 +152,32 @@ func TestLoadValidatesModeRequiredSettings(t *testing.T) {
 	}
 	if _, err := Load([]string{"--cleanup-managed-resources"}, nil); err != nil {
 		t.Fatalf("cleanup mode should not require settings used only to create Jobs: %v", err)
+	}
+}
+
+func TestLoadValidatesCombinedRunnerImage(t *testing.T) {
+	t.Parallel()
+	base := []string{"--nfs-server=nfs.internal", "--nfs-path=/exports/restic"}
+	for _, image := range []string{
+		"example.test/backup-orchestrator:v1.2.3",
+		"example.test/backup-orchestrator@sha256:" + strings.Repeat("a", 64),
+		"homelab/backup-orchestrator:local",
+	} {
+		args := append(append([]string(nil), base...), "--restic-image="+image)
+		if _, err := Load(args, nil); err != nil {
+			t.Errorf("immutable combined runner image %q rejected: %v", image, err)
+		}
+	}
+	for _, image := range []string{
+		"example.test/backup-orchestrator:latest",
+		"example.test/backup-orchestrator:dev",
+		"example.test/backup-orchestrator:local",
+		"example.test/backup-orchestrator",
+	} {
+		args := append(append([]string(nil), base...), "--restic-image="+image)
+		if _, err := Load(args, nil); err == nil || !strings.Contains(err.Error(), "--restic-image") {
+			t.Errorf("floating or reserved runner image %q error = %v", image, err)
+		}
 	}
 }
 

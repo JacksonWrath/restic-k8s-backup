@@ -46,6 +46,7 @@ const (
 	FinalizationBootstrapRequired  FinalizationStatus = "BootstrapRequired"
 	FinalizationSafetyLockRejected FinalizationStatus = "SafetyLockRejected"
 	FinalizationRepositoryMissing  FinalizationStatus = "RepositoryMissing"
+	FinalizationNeedsAttention     FinalizationStatus = "NeedsAttention"
 )
 
 // FinalizationRecord is the typed subset of source-PVC annotations used to
@@ -53,11 +54,19 @@ const (
 // with the annotation-owning adapter; reconstruction validates the record
 // against the resource group before trusting it.
 type FinalizationRecord struct {
-	PipelineID       string
-	Operation        Operation
-	Status           FinalizationStatus
-	ResticSnapshotID string
-	ValidationIssues []string
+	PipelineID                              string
+	Operation                               Operation
+	Status                                  FinalizationStatus
+	BackupStatus                            string
+	ResticSnapshotID                        string
+	RepositoryScope                         string
+	CommitID                                string
+	AcceptanceMode                          string
+	SnapshotIdentityVersion                 string
+	VerificationStatus                      string
+	VerificationCompletedAt                 string
+	LatestSuccessfulVerificationCompletedAt string
+	ValidationIssues                        []string
 }
 
 type ResourceKind string
@@ -71,36 +80,47 @@ const (
 // ObservedResource is the metadata needed to reconstruct state. Kubernetes
 // object details stay behind the kube facade and command adapter.
 type ObservedResource struct {
-	Kind             ResourceKind
-	Name             string
-	SourcePVC        string
-	PipelineID       string
-	Operation        Operation
-	Stage            Stage
-	SnapshotName     string
-	ClonePVCName     string
-	RestorePVCName   string
-	ResticSnapshotID string
-	JobComplete      bool
-	JobSucceeded     bool
-	Deleting         bool
-	ValidationIssues []string
+	Kind                              ResourceKind
+	Name                              string
+	SourcePVC                         string
+	PipelineID                        string
+	Operation                         Operation
+	Stage                             Stage
+	SnapshotName                      string
+	ClonePVCName                      string
+	RestorePVCName                    string
+	ResticSnapshotID                  string
+	RepositoryRequest                 string
+	RepositoryScope                   string
+	RepositoryCommitID                string
+	RepositoryVerificationStatus      string
+	RepositoryVerificationCompletedAt string
+	JobComplete                       bool
+	JobSucceeded                      bool
+	Deleting                          bool
+	ValidationIssues                  []string
 }
 
 // Artifacts is a copy of the exact resource and result identities carried by a
 // pipeline state. Empty fields mean that the corresponding artifact has not
 // been observed or created.
 type Artifacts struct {
-	Snapshot          string
-	ClonePVC          string
-	BackupJob         string
-	VerificationPVC   string
-	VerificationJob   string
-	RestoreJob        string
-	BootstrapProbeJob string
-	RepositoryJob     string
-	RestoreSelector   string
-	ResticSnapshotID  string
+	Snapshot                 string
+	ClonePVC                 string
+	BackupJob                string
+	VerificationPVC          string
+	VerificationJob          string
+	RestoreJob               string
+	BootstrapProbeJob        string
+	RepositoryJob            string
+	RepositoryInspectJob     string
+	RepositoryInitJob        string
+	RepositoryCommitJob      string
+	RepositoryInspectRequest string
+	RepositoryInitRequest    string
+	RepositoryCommitRequest  string
+	RestoreSelector          string
+	ResticSnapshotID         string
 }
 
 // State is one concrete, immutable-by-convention view of a validated pipeline.
@@ -151,7 +171,7 @@ func (s State) Artifacts() Artifacts { return s.artifacts }
 func (s State) FinalizationStatus() FinalizationStatus { return s.finalization }
 
 func (s State) PreserveEvidence() bool {
-	return s.phase == PhaseCleanupOnly && s.finalization == FinalizationVerificationFailed
+	return s.phase == PhaseCleanupOnly && (s.finalization == FinalizationVerificationFailed || s.finalization == FinalizationNeedsAttention)
 }
 
 func (s State) Reasons() []string { return append([]string(nil), s.reasons...) }
@@ -218,6 +238,35 @@ func (s State) RestoreJobCreated(selector, name string) State {
 func (s State) BootstrapProbeJobCreated(name string) State {
 	s.phase = PhaseBootstrapProbeActive
 	s.artifacts.BootstrapProbeJob = name
+	return s
+}
+
+func (s State) RepositoryJobCreated(stage Stage, name, request string) State {
+	active, _ := repositoryPhases(stage)
+	s.phase = active
+	s.outcome = OutcomeUnknown
+	s.artifacts.RepositoryJob = name
+	s.artifacts.setRepositoryArtifact(stage, name, request)
+	return s
+}
+
+// RepositoryReadyForData advances only after the orchestrator has read and
+// validated terminal inspection/initialization results. It preserves any
+// already reconstructed data-path phase.
+func (s State) RepositoryReadyForData() State {
+	if s.phase != PhaseRepositoryInspectCompleted && s.phase != PhaseRepositoryInitCompleted {
+		return s
+	}
+	s.phase, s.outcome = PhaseReady, OutcomeUnknown
+	if s.artifacts.Snapshot != "" {
+		s.phase = PhaseSnapshotReady
+	}
+	if s.artifacts.ClonePVC != "" {
+		s.phase = PhaseCloneReady
+	}
+	if s.artifacts.BackupJob != "" {
+		s.phase = PhaseBackupJobActive
+	}
 	return s
 }
 
@@ -405,10 +454,7 @@ func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource
 			repositoryStages++
 		}
 	}
-	if repositoryStages > 0 {
-		if repositoryStages != len(byStage) {
-			return NeedsAttention(sourcePVC, append(reasons, "pipeline mixes repository-state and data-path resources before sequencing is enabled")...)
-		}
+	if repositoryStages == len(byStage) && repositoryStages == 1 {
 		return reconstructRepositoryHelper(identity, byStage, reasons)
 	}
 	operation := identity.Operation
@@ -425,7 +471,7 @@ func reconstructGroup(sourcePVC, pipelineID string, resources []ObservedResource
 }
 
 func validateFinalizedBackupSubset(byStage map[Stage]ObservedResource, finalization FinalizationRecord) []string {
-	reasons := validateSubsetStages(byStage, StageSnapshot, StageClone, StageBackup, StageVerificationVolume, StageVerification)
+	reasons := validateSubsetStages(byStage, StageRepositoryInspect, StageRepositoryInit, StageSnapshot, StageClone, StageBackup, StageVerificationVolume, StageVerification, StageRepositoryCommit)
 	reasons = append(reasons, validateSubsetRelationships(byStage)...)
 
 	if finalization.Status == FinalizationVerificationFailed {
@@ -435,7 +481,7 @@ func validateFinalizedBackupSubset(byStage map[Stage]ObservedResource, finalizat
 		}
 		return reasons
 	}
-	if finalization.Status != FinalizationSucceeded {
+	if finalization.Status != FinalizationSucceeded && finalization.Status != FinalizationNeedsAttention {
 		if resource, found := byStage[StageVerificationVolume]; found {
 			reasons = append(reasons, fmt.Sprintf("durable status %q cannot finalize verification PVC %s", finalization.Status, resource.Name))
 		}
@@ -444,7 +490,6 @@ func validateFinalizedBackupSubset(byStage map[Stage]ObservedResource, finalizat
 		}
 	}
 
-	wantSucceeded := finalization.Status == FinalizationSucceeded
 	for stage, resource := range byStage {
 		if resource.Kind != ResourceJob {
 			continue
@@ -453,9 +498,18 @@ func validateFinalizedBackupSubset(byStage map[Stage]ObservedResource, finalizat
 			reasons = append(reasons, fmt.Sprintf("durably finalized pipeline still has active %q Job %s", stage, resource.Name))
 			continue
 		}
-		if stage == StageVerification && !wantSucceeded {
-			reasons = append(reasons, fmt.Sprintf("durable status %q cannot finalize a verification Job", finalization.Status))
-		} else if resource.JobSucceeded != wantSucceeded {
+		wantSucceeded := false
+		switch stage {
+		case StageRepositoryInspect, StageRepositoryInit:
+			wantSucceeded = true
+		case StageBackup:
+			wantSucceeded = finalization.Status == FinalizationSucceeded || finalization.Status == FinalizationVerificationFailed || finalization.Status == FinalizationNeedsAttention
+		case StageVerification:
+			wantSucceeded = finalization.Status == FinalizationSucceeded || finalization.Status == FinalizationNeedsAttention
+		case StageRepositoryCommit:
+			wantSucceeded = finalization.Status == FinalizationSucceeded
+		}
+		if resource.JobSucceeded != wantSucceeded {
 			reasons = append(reasons, fmt.Sprintf("Job %s success=%t conflicts with durable status %q", resource.Name, resource.JobSucceeded, finalization.Status))
 		}
 	}
@@ -466,6 +520,17 @@ func validateFinalizedBackupSubset(byStage map[Stage]ObservedResource, finalizat
 		for _, resource := range byStage {
 			if resource.ResticSnapshotID != "" && resource.ResticSnapshotID != finalization.ResticSnapshotID {
 				reasons = append(reasons, fmt.Sprintf("%s %s references Restic snapshot %q, durable result records %q", resource.Kind, resource.Name, resource.ResticSnapshotID, finalization.ResticSnapshotID))
+			}
+		}
+		commitJob, found := byStage[StageRepositoryCommit]
+		if found && (!commitJob.JobComplete || !commitJob.JobSucceeded) {
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s is not terminal-succeeded", commitJob.Name))
+		}
+		if found {
+			if commitJob.RepositoryScope != finalization.RepositoryScope || commitJob.RepositoryCommitID != finalization.CommitID ||
+				commitJob.ResticSnapshotID != finalization.ResticSnapshotID || commitJob.RepositoryVerificationStatus != finalization.VerificationStatus ||
+				commitJob.RepositoryVerificationCompletedAt != finalization.VerificationCompletedAt {
+				reasons = append(reasons, "repository commit request contradicts durable source-PVC finalization")
 			}
 		}
 	}
@@ -574,6 +639,7 @@ func artifactsFromObserved(byStage map[Stage]ObservedResource) Artifacts {
 	for _, stage := range []Stage{StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRetention} {
 		if resource, found := byStage[stage]; found {
 			artifacts.RepositoryJob = resource.Name
+			artifacts.setRepositoryArtifact(stage, resource.Name, resource.RepositoryRequest)
 		}
 	}
 	for _, resource := range byStage {
@@ -584,10 +650,21 @@ func artifactsFromObserved(byStage map[Stage]ObservedResource) Artifacts {
 	return artifacts
 }
 
+func (a *Artifacts) setRepositoryArtifact(stage Stage, name, request string) {
+	switch stage {
+	case StageRepositoryInspect:
+		a.RepositoryInspectJob, a.RepositoryInspectRequest = name, request
+	case StageRepositoryInit:
+		a.RepositoryInitJob, a.RepositoryInitRequest = name, request
+	case StageRepositoryCommit:
+		a.RepositoryCommitJob, a.RepositoryCommitRequest = name, request
+	}
+}
+
 func validFinalizationStatus(operation Operation, status FinalizationStatus) bool {
 	switch operation {
 	case OperationBackup:
-		return status == FinalizationSucceeded || status == FinalizationFailed || status == FinalizationVerificationFailed || status == FinalizationBootstrapRequired || status == FinalizationSafetyLockRejected
+		return status == FinalizationSucceeded || status == FinalizationFailed || status == FinalizationVerificationFailed || status == FinalizationBootstrapRequired || status == FinalizationSafetyLockRejected || status == FinalizationNeedsAttention
 	case OperationRestore, OperationBootstrapRestore:
 		return status == FinalizationSucceeded || status == FinalizationFailed
 	case OperationBootstrapProbe:
@@ -729,8 +806,23 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 	backupJob, hasBackupJob := byStage[StageBackup]
 	verificationPVC, hasVerificationPVC := byStage[StageVerificationVolume]
 	verificationJob, hasVerificationJob := byStage[StageVerification]
+	inspectJob, hasInspectJob := byStage[StageRepositoryInspect]
+	initJob, hasInitJob := byStage[StageRepositoryInit]
+	commitJob, hasCommitJob := byStage[StageRepositoryCommit]
+	if _, found := byStage[StageRetention]; found {
+		reasons = append(reasons, "backup pipeline contains retention before Phase 4 sequencing")
+	}
+	if hasInitJob && (!hasInspectJob || !inspectJob.JobComplete || !inspectJob.JobSucceeded) {
+		reasons = append(reasons, fmt.Sprintf("repository initialization Job %s requires a terminal-succeeded inspection Job", initJob.Name))
+	}
+	if (hasSnapshot || hasClone || hasBackupJob || hasVerificationPVC || hasVerificationJob || hasCommitJob) && hasInspectJob && (!inspectJob.JobComplete || !inspectJob.JobSucceeded) {
+		reasons = append(reasons, "data-path resources require terminal-succeeded repository inspection")
+	}
+	if (hasSnapshot || hasClone || hasBackupJob || hasVerificationPVC || hasVerificationJob || hasCommitJob) && hasInitJob && (!initJob.JobComplete || !initJob.JobSucceeded) {
+		reasons = append(reasons, "data-path resources require terminal-succeeded repository initialization")
+	}
 
-	if !hasSnapshot {
+	if !hasSnapshot && (hasClone || hasBackupJob || hasVerificationPVC || hasVerificationJob || hasCommitJob) {
 		reasons = append(reasons, "backup pipeline is missing its VolumeSnapshot")
 	}
 	if hasSnapshot && snapshot.SnapshotName != snapshot.Name {
@@ -769,13 +861,44 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 			reasons = append(reasons, fmt.Sprintf("verification Job %s references Restic snapshot %q, expected %q", verificationJob.Name, verificationJob.ResticSnapshotID, verificationPVC.ResticSnapshotID))
 		}
 	}
+	if hasCommitJob {
+		if !hasInspectJob {
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s has no pipeline inspection evidence", commitJob.Name))
+		}
+		if !hasBackupJob || !backupJob.JobComplete || !backupJob.JobSucceeded {
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s requires a succeeded candidate backup Job", commitJob.Name))
+		}
+		if hasVerificationJob && (!verificationJob.JobComplete || !verificationJob.JobSucceeded) {
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s cannot follow failed or active verification", commitJob.Name))
+		}
+		switch commitJob.RepositoryVerificationStatus {
+		case "succeeded":
+			if !hasVerificationPVC || !hasVerificationJob || !verificationJob.JobComplete || !verificationJob.JobSucceeded {
+				reasons = append(reasons, fmt.Sprintf("verified repository commit Job %s requires complete succeeded verification evidence", commitJob.Name))
+			}
+		case "not-required":
+			if hasVerificationPVC || hasVerificationJob {
+				reasons = append(reasons, fmt.Sprintf("not-required repository commit Job %s contradicts verification resources", commitJob.Name))
+			}
+		default:
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s has unsupported verification status %q", commitJob.Name, commitJob.RepositoryVerificationStatus))
+		}
+		if commitJob.ResticSnapshotID == "" {
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s is missing its exact candidate snapshot relationship", commitJob.Name))
+		} else if hasVerificationPVC && commitJob.ResticSnapshotID != verificationPVC.ResticSnapshotID {
+			reasons = append(reasons, fmt.Sprintf("repository commit Job %s references Restic snapshot %q, expected %q", commitJob.Name, commitJob.ResticSnapshotID, verificationPVC.ResticSnapshotID))
+		}
+	}
 
 	switch {
+	case hasCommitJob:
 	case hasVerificationJob:
 	case hasVerificationPVC:
 	case hasBackupJob:
 	case hasClone:
 	case hasSnapshot:
+	case hasInitJob:
+	case hasInspectJob:
 	default:
 		reasons = append(reasons, "backup pipeline contains no recognized resources")
 	}
@@ -783,32 +906,60 @@ func reconstructBackup(identity Identity, byStage map[Stage]ObservedResource, re
 		return NeedsAttention(identity.SourcePVC, reasons...)
 	}
 
+	artifacts := artifactsFromObserved(byStage)
+	if !hasSnapshot {
+		if hasInitJob {
+			phase, outcome := PhaseRepositoryInitActive, OutcomeUnknown
+			if initJob.JobComplete {
+				phase, outcome = PhaseRepositoryInitCompleted, runnerOutcome(initJob.JobSucceeded)
+			}
+			artifacts.RepositoryJob = initJob.Name
+			return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
+		}
+		if hasInspectJob {
+			phase, outcome := PhaseRepositoryInspectActive, OutcomeUnknown
+			if inspectJob.JobComplete {
+				phase, outcome = PhaseRepositoryInspectCompleted, runnerOutcome(inspectJob.JobSucceeded)
+			}
+			artifacts.RepositoryJob = inspectJob.Name
+			return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
+		}
+	}
+
 	phase, outcome := PhaseSnapshotReady, OutcomeUnknown
 	if !hasClone {
-		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
 	}
 	phase = PhaseCloneReady
 	if !hasBackupJob {
-		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
 	}
 	phase = PhaseBackupJobActive
 	if backupJob.JobComplete {
 		phase = PhaseBackupJobCompleted
 		outcome = runnerOutcome(backupJob.JobSucceeded)
 	}
+	if hasCommitJob {
+		phase, outcome = PhaseRepositoryCommitActive, OutcomeUnknown
+		if commitJob.JobComplete {
+			phase, outcome = PhaseRepositoryCommitCompleted, runnerOutcome(commitJob.JobSucceeded)
+		}
+		artifacts.RepositoryJob = commitJob.Name
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
+	}
 	if !hasVerificationPVC {
-		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
 	}
 	phase, outcome = PhaseVerificationVolumeReady, OutcomeUnknown
 	if !hasVerificationJob {
-		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
 	}
 	phase = PhaseVerificationJobActive
 	if verificationJob.JobComplete {
 		phase = PhaseVerificationJobCompleted
 		outcome = runnerOutcome(verificationJob.JobSucceeded)
 	}
-	return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifactsFromObserved(byStage)}
+	return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
 }
 
 func runnerOutcome(succeeded bool) Outcome {

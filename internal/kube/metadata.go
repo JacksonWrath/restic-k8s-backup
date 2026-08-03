@@ -33,26 +33,32 @@ const (
 	AnnotationClonePVCName         = "backup.restic.io/clone-pvc-name-full"
 	AnnotationRestorePVCName       = "backup.restic.io/restore-pvc-name-full"
 	AnnotationResticSnapshotID     = "backup.restic.io/restic-snapshot-id-full"
+	AnnotationRepositoryScope      = "backup.restic.io/repository-scope"
 	AnnotationRepositoryStateInput = "backup.restic.io/repository-state-input"
 	AnnotationRepositoryStateImage = "backup.restic.io/repository-state-image"
 
-	AnnotationLastBackupRun         = "backup.restic.io/last-backup-run"
-	AnnotationLastBackupAt          = "backup.restic.io/last-backup-timestamp"
-	AnnotationLastBackupStatus      = "backup.restic.io/last-backup-status"
-	AnnotationLastRestoreValidation = "backup.restic.io/last-restore-validation-timestamp"
-	AnnotationSnapshotClass         = "backup.restic.io/snapshot-class"
-	AnnotationKeepDaily             = "backup.restic.io/retention-keep-daily"
-	AnnotationKeepWeekly            = "backup.restic.io/retention-keep-weekly"
-	AnnotationRestoreTrigger        = "backup.restic.io/restore-trigger"
-	AnnotationLastRestoreTimestamp  = "backup.restic.io/last-restore-timestamp"
-	AnnotationLastRestoreSnapshot   = "backup.restic.io/last-restore-snapshot"
-	AnnotationLastRestoreStatus     = "backup.restic.io/last-restore-status"
-	AnnotationLastRestoreOperation  = "backup.restic.io/last-restore-operation"
-	AnnotationLastBackupSnapshot    = "backup.restic.io/last-backup-snapshot"
-	AnnotationLastAttemptTimestamp  = "backup.restic.io/last-attempt-timestamp"
-	AnnotationLastAttemptStatus     = "backup.restic.io/last-attempt-status"
-	AnnotationLastAttemptOperation  = "backup.restic.io/last-attempt-operation"
-	AnnotationLastAttemptPipelineID = "backup.restic.io/last-attempt-pipeline-id"
+	AnnotationLastBackupRun                     = "backup.restic.io/last-backup-run"
+	AnnotationLastBackupAt                      = "backup.restic.io/last-backup-timestamp"
+	AnnotationLastBackupStatus                  = "backup.restic.io/last-backup-status"
+	AnnotationLastRestoreValidation             = "backup.restic.io/last-restore-validation-timestamp"
+	AnnotationSnapshotClass                     = "backup.restic.io/snapshot-class"
+	AnnotationKeepDaily                         = "backup.restic.io/retention-keep-daily"
+	AnnotationKeepWeekly                        = "backup.restic.io/retention-keep-weekly"
+	AnnotationRestoreTrigger                    = "backup.restic.io/restore-trigger"
+	AnnotationLastRestoreTimestamp              = "backup.restic.io/last-restore-timestamp"
+	AnnotationLastRestoreSnapshot               = "backup.restic.io/last-restore-snapshot"
+	AnnotationLastRestoreStatus                 = "backup.restic.io/last-restore-status"
+	AnnotationLastRestoreOperation              = "backup.restic.io/last-restore-operation"
+	AnnotationLastBackupSnapshot                = "backup.restic.io/last-backup-snapshot"
+	AnnotationLastBackupRepositoryScope         = "backup.restic.io/last-backup-repository-scope"
+	AnnotationLastBackupCommit                  = "backup.restic.io/last-backup-commit"
+	AnnotationLastBackupAcceptanceMode          = "backup.restic.io/last-backup-acceptance-mode"
+	AnnotationLastBackupSnapshotIdentityVersion = "backup.restic.io/last-backup-snapshot-identity-version"
+	AnnotationLastBackupVerificationStatus      = "backup.restic.io/last-backup-verification-status"
+	AnnotationLastAttemptTimestamp              = "backup.restic.io/last-attempt-timestamp"
+	AnnotationLastAttemptStatus                 = "backup.restic.io/last-attempt-status"
+	AnnotationLastAttemptOperation              = "backup.restic.io/last-attempt-operation"
+	AnnotationLastAttemptPipelineID             = "backup.restic.io/last-attempt-pipeline-id"
 
 	ManagedByValue = "restic-backup-orchestrator"
 )
@@ -62,6 +68,7 @@ type Relationships struct {
 	ClonePVCName     string
 	RestorePVCName   string
 	ResticSnapshotID string
+	RepositoryScope  string
 }
 
 type Metadata struct {
@@ -96,6 +103,9 @@ func (b MetadataBuilder) Build(identity pipeline.Identity, stage pipeline.Stage,
 	addRelationship(labels, annotations, LabelClonePVCName, AnnotationClonePVCName, related.ClonePVCName)
 	addRelationship(labels, annotations, LabelRestorePVCName, AnnotationRestorePVCName, related.RestorePVCName)
 	addRelationship(labels, annotations, LabelResticSnapshotID, AnnotationResticSnapshotID, related.ResticSnapshotID)
+	if related.RepositoryScope != "" {
+		annotations[AnnotationRepositoryScope] = related.RepositoryScope
+	}
 	return Metadata{Labels: labels, Annotations: annotations}
 }
 
