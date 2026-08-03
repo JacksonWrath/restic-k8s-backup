@@ -144,10 +144,10 @@ used to decide which resources belong to an installation after redeployment.
 
 ## 7. Repository layout and snapshot tags
 
-Each PVC has one Restic repository:
+Each PVC has one Restic repository within the NFS-backed PVC:
 
 ```text
-<nfs-root>/restic-k8s-backup/<cluster-name>/<namespace>/<pvc>/
+<cluster-name>/<namespace>/<pvc>/
 ```
 
 The path components are validated Kubernetes-compatible names. Repository
@@ -157,7 +157,6 @@ annotations or repository contents.
 Every snapshot created by the application begins with these tags:
 
 ```text
-restic-k8s-backup
 cluster:<cluster-name>
 namespace:<namespace>
 pvc:<pvc-name>
@@ -543,7 +542,7 @@ Local tests must cover:
 - Label-authorized explicit cleanup and repository-data preservation.
 - Concurrency and independent PVC failure isolation.
 
-The integrated Kubernetes suite must run against a disposable dedicated
+The integrated Kubernetes suite must run against a disposable dedicated minikube
 cluster. It verifies the supported product workflow from clean prerequisites;
 it does not require production code to repair arbitrary pollution left by an
 earlier test run. A broken integrated environment is recreated rather than
