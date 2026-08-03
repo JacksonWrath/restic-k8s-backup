@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
@@ -45,9 +44,13 @@ func (o *Orchestrator) runBootstrapProbeJob(ctx context.Context, pvc *corev1.Per
 		return nil
 	}
 
-	metadata := o.metadataFor(identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: pvc.Name})
+	metadata := o.metadataFor(identity, pipeline.StageBootstrapProbe, kube.Relationships{RestorePVCName: pvc.Name, RepositoryScope: o.config.RepositoryScope})
 	job, err := restic.BuildBootstrapProbeJob(restic.BootstrapProbeJob{
-		RunnerJob: restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
+		RunnerJob: restic.RunnerJob{
+			Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage,
+			Metadata: metadata, TargetPVC: pvc.Name,
+			RepositoryScope: repository.Scope(o.config.RepositoryScope), RepositoryLayout: repository.LayoutV2,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("build bootstrap probe Job %s: %w", jobName, err)
@@ -230,19 +233,39 @@ func (o *Orchestrator) describeJobFailure(ctx context.Context, namespace, jobNam
 	return failure.String()
 }
 
-func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotID, jobName string) error {
-	if err := config.ValidateRestoreSelector(snapshotID); err != nil {
-		return fmt.Errorf("invalid %s value %q: %w", restoreTriggerAnnotation, snapshotID, err)
+func (o *Orchestrator) runRestoreJob(ctx context.Context, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, durable repositorystate.RestoreRequest, jobName string) error {
+	if err := repository.ValidateFullResticID("resolved restore snapshot ID", durable.SnapshotID); err != nil {
+		return err
+	}
+	if o.config.DryRun {
+		o.logger.Info("would create restic restore Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName, "snapshotID", durable.SnapshotID)
+		return nil
+	}
+	current, err := o.kubeClient.GetPVC(ctx, pvc.Namespace, pvc.Name)
+	if err != nil {
+		return fmt.Errorf("read restore target PVC before Job creation: %w", err)
+	}
+	if err := o.validatePendingRestoreRequest(current, identity, durable); err != nil {
+		return err
+	}
+	if err := o.kubeClient.AssertPVCNotMountedByActivePod(ctx, pvc.Namespace, pvc.Name); err != nil {
+		return fmt.Errorf("restore target-use safety check for PVC %s: %w", pvc.Name, err)
 	}
 	o.logger.Info("creating restic restore Job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", jobName)
 	if o.config.DryRun {
 		return nil
 	}
 
-	metadata := o.metadataFor(identity, pipeline.StageRestore, kube.Relationships{SnapshotName: snapshotID})
+	canonical, err := repositorystate.MarshalRestoreRequest(durable)
+	if err != nil {
+		return err
+	}
+	metadata := o.metadataFor(identity, pipeline.StageRestore, kube.Relationships{SnapshotName: durable.SnapshotID, RepositoryScope: o.config.RepositoryScope})
 	job, err := restic.BuildRestoreJob(restic.RestoreJob{
-		RunnerJob:        restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name},
-		ResticSnapshotID: snapshotID,
+		RunnerJob:        restic.RunnerJob{Name: jobName, Namespace: pvc.Namespace, Image: o.config.ResticImage, Metadata: metadata, TargetPVC: pvc.Name, RepositoryScope: repository.Scope(o.config.RepositoryScope), RepositoryLayout: repository.LayoutV2},
+		ResticSnapshotID: durable.SnapshotID,
+		Bootstrap:        identity.Operation == pipeline.OperationBootstrapRestore,
+		CanonicalRequest: string(canonical),
 	})
 	if err != nil {
 		return fmt.Errorf("build restore Job %s: %w", jobName, err)
@@ -268,18 +291,63 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 			return fmt.Errorf("restore requested for PVC %s while backup pipeline is in phase %q", pvc.Name, state.Phase())
 		}
 		if state.Identity().PipelineID == "" {
-			var err error
-			state, err = o.newPipelineState(pvc.Name, request.operation)
-			if err != nil {
-				return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+			requestID := strings.TrimSpace(pvc.Annotations[restoreRequestIDAnnotation])
+			if requestID == "" {
+				var err error
+				state, err = o.newPipelineState(pvc.Name, request.operation)
+				if err != nil {
+					return fmt.Errorf("create restore pipeline identity for PVC %s: %w", pvc.Name, err)
+				}
+			} else {
+				if err := repository.ValidatePipelineID(requestID); err != nil {
+					return fmt.Errorf("invalid %s: %w", restoreRequestIDAnnotation, err)
+				}
+				var err error
+				state, err = pipeline.Ready(pipeline.Identity{PipelineID: requestID, SourcePVC: pvc.Name, Operation: request.operation})
+				if err != nil {
+					return err
+				}
 			}
 		}
-		snapshotID := request.selector
-		restoreJobName := o.resourceName("restore-job", state.Identity())
-		if err := o.runRestoreJob(ctx, pvc, state.Identity(), snapshotID, restoreJobName); err != nil {
+		durable, err := o.resolveRestoreRequest(ctx, pvc, state, request.selector)
+		if err != nil {
+			var selection *restoreSelectionOutcome
+			if errors.As(err, &selection) && selection.noOp {
+				return nil
+			}
 			return err
 		}
-		state = state.RestoreJobCreated(snapshotID, restoreJobName)
+		if !o.config.DryRun {
+			pvc, err = o.kubeClient.GetPVC(ctx, pvc.Namespace, pvc.Name)
+			if err != nil {
+				return fmt.Errorf("read canonical restore request before Job creation: %w", err)
+			}
+		}
+		restoreJobName := o.resourceName("restore-job", state.Identity())
+		if err := o.runRestoreJob(ctx, pvc, state.Identity(), durable, restoreJobName); err != nil {
+			return err
+		}
+		state = state.RestoreJobCreated(durable.SnapshotID, restoreJobName)
+		if o.config.DryRun {
+			return nil
+		}
+	}
+
+	if state.Phase() == pipeline.PhaseRestoreJobActive || state.Phase() == pipeline.PhaseRestoreJobCompleted {
+		durable, err := repositorystate.ParseRestoreRequest([]byte(pvc.Annotations[restoreRequestAnnotation]))
+		if err != nil {
+			return fmt.Errorf("parse pending restore request before observing Restore Job: %w", err)
+		}
+		if err := o.validatePendingRestoreRequest(pvc, state.Identity(), durable); err != nil {
+			return err
+		}
+		canonical, err := repositorystate.MarshalRestoreRequest(durable)
+		if err != nil {
+			return err
+		}
+		if state.Artifacts().RestoreRequest != "" && state.Artifacts().RestoreRequest != string(canonical) {
+			return fmt.Errorf("Restore Job canonical request disagrees with the pending PVC request")
+		}
 	}
 
 	if state.Phase() == pipeline.PhaseRestoreJobActive {
@@ -299,19 +367,33 @@ func (o *Orchestrator) reconcileRestore(ctx context.Context, pvc *corev1.Persist
 			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.Artifacts().RestoreJob)
 			o.logger.Error("restore Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.Artifacts().RestoreJob, "detail", failureDetail)
 
-			if err := o.persistRestoreAttempt(ctx, pvc, state, result, false); err != nil {
-				return fmt.Errorf("persist restore failure before cleanup: %w", err)
+			if err := o.persistRestoreFailure(ctx, pvc, state, result, failureDetail); err != nil {
+				return fmt.Errorf("persist restore failure: %w", err)
 			}
-
-			restoreErr := fmt.Errorf("restore job %s failed for PVC %s: %s", state.Artifacts().RestoreJob, pvc.Name, failureDetail)
-			if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.Artifacts().RestoreJob); err != nil {
-				return errors.Join(restoreErr, fmt.Errorf("clean up failed restore Job %s: %w", state.Artifacts().RestoreJob, err))
-			}
-			return restoreErr
+			return fmt.Errorf("restore job %s failed for PVC %s: %s; preserving possibly partial restore evidence", state.Artifacts().RestoreJob, pvc.Name, failureDetail)
 		}
-
-		if err := o.persistRestoreAttempt(ctx, pvc, state, result, true); err != nil {
+		durable, err := repositorystate.ParseRestoreRequest([]byte(pvc.Annotations[restoreRequestAnnotation]))
+		if err != nil {
+			return fmt.Errorf("parse pending restore request before validation: %w", err)
+		}
+		if result.SnapshotID != durable.SnapshotID {
+			return fmt.Errorf("restore Job returned snapshot %q, expected durable request snapshot %q", result.SnapshotID, durable.SnapshotID)
+		}
+		validationResult, err := o.validateRestoreRequest(ctx, pvc, state, durable)
+		if err != nil {
+			if validationResult.RepositoryStatus != "" {
+				if persistErr := o.persistRestoreFailure(ctx, pvc, state, validationResult, err.Error()); persistErr != nil {
+					return errors.Join(err, fmt.Errorf("persist restore validation failure: %w", persistErr))
+				}
+			}
+			return err
+		}
+		if err := o.persistValidatedRestoreAttempt(ctx, pvc, state, durable); err != nil {
 			return fmt.Errorf("failed to stamp restore success annotations: %w", err)
+		}
+		validationJobName := o.resourceName("repository-restore-validate", state.Identity())
+		if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryRestoreValidate, validationJobName); err != nil {
+			return fmt.Errorf("clean up restore validation Job %s: %w", validationJobName, err)
 		}
 
 		o.logger.Info("restore Job completed successfully, cleaning up job", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.Artifacts().RestoreJob)

@@ -26,45 +26,48 @@ const (
 )
 
 type RunnerResult struct {
-	Version                                 int                                `json:"version"`
-	Stage                                   pipeline.Stage                     `json:"stage"`
-	Outcome                                 pipeline.Outcome                   `json:"outcome"`
-	ExitCode                                ExitCode                           `json:"-"`
-	SnapshotID                              string                             `json:"snapshotId,omitempty"`
-	RepositoryScope                         string                             `json:"repositoryScope,omitempty"`
-	Namespace                               string                             `json:"namespace,omitempty"`
-	PVC                                     string                             `json:"pvc,omitempty"`
-	PipelineID                              string                             `json:"pipelineId,omitempty"`
-	CompletedAt                             string                             `json:"completedAt,omitempty"`
-	ProbeStatus                             BootstrapProbeStatus               `json:"probeStatus,omitempty"`
-	Detail                                  string                             `json:"detail,omitempty"`
-	RepositoryStatus                        repositorystate.Status             `json:"repositoryStatus,omitempty"`
-	RepositoryID                            string                             `json:"repositoryId,omitempty"`
-	CommitID                                string                             `json:"commitId,omitempty"`
-	HEADGeneration                          uint64                             `json:"headGeneration,omitempty"`
-	CommitSHA256                            string                             `json:"commitSha256,omitempty"`
-	BackupPipelineID                        string                             `json:"backupPipelineId,omitempty"`
-	AcceptanceMode                          repository.AcceptanceMode          `json:"acceptanceMode,omitempty"`
-	SnapshotIdentityVersion                 repository.SnapshotIdentityVersion `json:"snapshotIdentityVersion,omitempty"`
-	VerificationStatus                      repository.VerificationStatus      `json:"verificationStatus,omitempty"`
-	VerificationCompletedAt                 string                             `json:"verificationCompletedAt,omitempty"`
-	LatestSuccessfulVerificationCommitID    string                             `json:"latestSuccessfulVerificationCommitId,omitempty"`
-	LatestSuccessfulVerificationCompletedAt string                             `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
-	MaintenanceState                        repositorystate.MaintenanceState   `json:"maintenanceState,omitempty"`
-	MaintenanceID                           repository.MaintenanceID           `json:"maintenanceId,omitempty"`
-	MaintenanceAttempt                      int                                `json:"maintenanceAttempt,omitempty"`
-	RetentionStartedAt                      string                             `json:"retentionStartedAt,omitempty"`
-	RetentionPolicy                         *repository.RetentionPolicy        `json:"retentionPolicy,omitempty"`
-	IntentSHA256                            string                             `json:"intentSha256,omitempty"`
-	RetentionResultSHA256                   string                             `json:"retentionResultSha256,omitempty"`
-	PriorAttemptResultSHA256                string                             `json:"priorAttemptResultSha256,omitempty"`
-	RetentionStatus                         repository.RetentionResultStatus   `json:"retentionStatus,omitempty"`
-	RetentionCompletedAt                    string                             `json:"retentionCompletedAt,omitempty"`
-	RetentionError                          string                             `json:"retentionError,omitempty"`
-	PostHEADGeneration                      uint64                             `json:"postHeadGeneration,omitempty"`
-	PostCommitSHA256                        string                             `json:"postCommitSha256,omitempty"`
-	PostSnapshotID                          string                             `json:"postSnapshotId,omitempty"`
-	HEADSnapshotRediscovered                *bool                              `json:"headSnapshotRediscovered,omitempty"`
+	Version                                 int                                 `json:"version"`
+	Stage                                   pipeline.Stage                      `json:"stage"`
+	Outcome                                 pipeline.Outcome                    `json:"outcome"`
+	ExitCode                                ExitCode                            `json:"-"`
+	SnapshotID                              string                              `json:"snapshotId,omitempty"`
+	HEADSnapshotID                          string                              `json:"headSnapshotId,omitempty"`
+	RestoreSelectorKind                     repositorystate.RestoreSelectorKind `json:"restoreSelectorKind,omitempty"`
+	RequestedSelector                       string                              `json:"requestedSelector,omitempty"`
+	RepositoryScope                         string                              `json:"repositoryScope,omitempty"`
+	Namespace                               string                              `json:"namespace,omitempty"`
+	PVC                                     string                              `json:"pvc,omitempty"`
+	PipelineID                              string                              `json:"pipelineId,omitempty"`
+	CompletedAt                             string                              `json:"completedAt,omitempty"`
+	ProbeStatus                             BootstrapProbeStatus                `json:"probeStatus,omitempty"`
+	Detail                                  string                              `json:"detail,omitempty"`
+	RepositoryStatus                        repositorystate.Status              `json:"repositoryStatus,omitempty"`
+	RepositoryID                            string                              `json:"repositoryId,omitempty"`
+	CommitID                                string                              `json:"commitId,omitempty"`
+	HEADGeneration                          uint64                              `json:"headGeneration,omitempty"`
+	CommitSHA256                            string                              `json:"commitSha256,omitempty"`
+	BackupPipelineID                        string                              `json:"backupPipelineId,omitempty"`
+	AcceptanceMode                          repository.AcceptanceMode           `json:"acceptanceMode,omitempty"`
+	SnapshotIdentityVersion                 repository.SnapshotIdentityVersion  `json:"snapshotIdentityVersion,omitempty"`
+	VerificationStatus                      repository.VerificationStatus       `json:"verificationStatus,omitempty"`
+	VerificationCompletedAt                 string                              `json:"verificationCompletedAt,omitempty"`
+	LatestSuccessfulVerificationCommitID    string                              `json:"latestSuccessfulVerificationCommitId,omitempty"`
+	LatestSuccessfulVerificationCompletedAt string                              `json:"latestSuccessfulVerificationCompletedAt,omitempty"`
+	MaintenanceState                        repositorystate.MaintenanceState    `json:"maintenanceState,omitempty"`
+	MaintenanceID                           repository.MaintenanceID            `json:"maintenanceId,omitempty"`
+	MaintenanceAttempt                      int                                 `json:"maintenanceAttempt,omitempty"`
+	RetentionStartedAt                      string                              `json:"retentionStartedAt,omitempty"`
+	RetentionPolicy                         *repository.RetentionPolicy         `json:"retentionPolicy,omitempty"`
+	IntentSHA256                            string                              `json:"intentSha256,omitempty"`
+	RetentionResultSHA256                   string                              `json:"retentionResultSha256,omitempty"`
+	PriorAttemptResultSHA256                string                              `json:"priorAttemptResultSha256,omitempty"`
+	RetentionStatus                         repository.RetentionResultStatus    `json:"retentionStatus,omitempty"`
+	RetentionCompletedAt                    string                              `json:"retentionCompletedAt,omitempty"`
+	RetentionError                          string                              `json:"retentionError,omitempty"`
+	PostHEADGeneration                      uint64                              `json:"postHeadGeneration,omitempty"`
+	PostCommitSHA256                        string                              `json:"postCommitSha256,omitempty"`
+	PostSnapshotID                          string                              `json:"postSnapshotId,omitempty"`
+	HEADSnapshotRediscovered                *bool                               `json:"headSnapshotRediscovered,omitempty"`
 }
 
 type BootstrapProbeStatus string
@@ -133,6 +136,22 @@ func ResultFromTermination(stage pipeline.Stage, code ExitCode, message string) 
 	}
 	if contract.repositoryState {
 		if err := validateRepositoryStateResult(code, result); err != nil {
+			return RunnerResult{}, err
+		}
+		return result, nil
+	}
+	if stage == pipeline.StageRestore {
+		if code == ExitCodeSuccess {
+			if result.Outcome != pipeline.OutcomeSucceeded {
+				return RunnerResult{}, fmt.Errorf("restore runner success conflicts with outcome %q", result.Outcome)
+			}
+		} else if result.Outcome != pipeline.OutcomeFailed && result.Outcome != pipeline.OutcomeNeedsAttention {
+			return RunnerResult{}, fmt.Errorf("restore runner failure conflicts with outcome %q", result.Outcome)
+		}
+		if result.SnapshotID == "" {
+			return RunnerResult{}, fmt.Errorf("runner result for stage %q is missing the exact Restic snapshot ID", stage)
+		}
+		if err := repository.ValidateFullResticID("restore result snapshot ID", result.SnapshotID); err != nil {
 			return RunnerResult{}, err
 		}
 		return result, nil
@@ -221,7 +240,7 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 	success := code == ExitCodeSuccess
 	switch result.RepositoryStatus {
 	case repositorystate.StatusRepositoryMissing:
-		if result.Stage != pipeline.StageRepositoryInspect || !success || result.Outcome != pipeline.OutcomeNoOp {
+		if (result.Stage != pipeline.StageRepositoryInspect && result.Stage != pipeline.StageRepositoryRestoreResolve && result.Stage != pipeline.StageRepositoryRestoreValidate) || !success || result.Outcome != pipeline.OutcomeNoOp {
 			return fmt.Errorf("repository-missing result conflicts with stage, exit code, or outcome")
 		}
 		if hasRepositoryProof(result) || result.Detail != "" {
@@ -303,11 +322,34 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 			return err
 		}
 	case repositorystate.StatusRepositoryStateMissing:
-		if result.Stage != pipeline.StageRepositoryInspect || success || result.Outcome != pipeline.OutcomeNeedsAttention {
+		if (result.Stage != pipeline.StageRepositoryInspect && result.Stage != pipeline.StageRepositoryRestoreResolve && result.Stage != pipeline.StageRepositoryRestoreValidate) || success || result.Outcome != pipeline.OutcomeNeedsAttention {
 			return fmt.Errorf("repository attention result conflicts with stage, exit code, or outcome")
 		}
 		if hasRepositoryProof(result) || result.Detail != "" {
 			return fmt.Errorf("repository attention result contains unexpected repository proof")
+		}
+	case repositorystate.StatusRestoreResolved, repositorystate.StatusRestoreValidated:
+		wantStage := pipeline.StageRepositoryRestoreResolve
+		if result.RepositoryStatus == repositorystate.StatusRestoreValidated {
+			wantStage = pipeline.StageRepositoryRestoreValidate
+		}
+		if !success || result.Outcome != pipeline.OutcomeSucceeded || result.Stage != wantStage || result.Detail != "" {
+			return fmt.Errorf("restore proof result conflicts with stage, exit code, outcome, or detail")
+		}
+		if err := validateRestoreRepositoryProof(result); err != nil {
+			return err
+		}
+	case repositorystate.StatusRestoreSnapshotMissing, repositorystate.StatusRestoreSelectorAmbiguous, repositorystate.StatusRestoreValidationFailed:
+		if success || result.Outcome != pipeline.OutcomeNeedsAttention || strings.TrimSpace(result.Detail) == "" ||
+			(result.RepositoryStatus == repositorystate.StatusRestoreValidationFailed && result.Stage != pipeline.StageRepositoryRestoreValidate) ||
+			(result.RepositoryStatus != repositorystate.StatusRestoreValidationFailed && result.Stage != pipeline.StageRepositoryRestoreResolve) {
+			return fmt.Errorf("restore attention result conflicts with stage, exit code, outcome, or detail")
+		}
+		if err := validateRestoreSelectorKind(result.RestoreSelectorKind, result.RequestedSelector); err != nil {
+			return err
+		}
+		if hasRepositoryProof(result) {
+			return fmt.Errorf("restore attention result contains unexpected repository proof")
 		}
 	case repositorystate.StatusContradictory, repositorystate.StatusRetentionContradictory:
 		if success || result.Outcome != pipeline.OutcomeNeedsAttention || strings.TrimSpace(result.Detail) == "" {
@@ -320,6 +362,57 @@ func validateRepositoryStateResult(code ExitCode, result RunnerResult) error {
 		return fmt.Errorf("unsupported repository-state result status %q", result.RepositoryStatus)
 	}
 	return nil
+}
+
+func validateRestoreRepositoryProof(result RunnerResult) error {
+	if err := (repository.Source{Scope: repository.Scope(result.RepositoryScope), Namespace: result.Namespace, PVC: result.PVC}).Validate(); err != nil {
+		return fmt.Errorf("invalid restore repository source: %w", err)
+	}
+	if err := repository.ValidateFullResticID("restore repository ID", result.RepositoryID); err != nil {
+		return err
+	}
+	if result.HEADGeneration == 0 || !lowerHex64(result.CommitSHA256) {
+		return fmt.Errorf("restore proof requires HEAD generation and canonical commit SHA-256")
+	}
+	if err := repository.ValidateCommitID(result.CommitID); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("restore HEAD snapshot ID", result.HEADSnapshotID); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("restore selected snapshot ID", result.SnapshotID); err != nil {
+		return err
+	}
+	if err := validateRestoreSelectorKind(result.RestoreSelectorKind, result.RequestedSelector); err != nil {
+		return err
+	}
+	if result.RestoreSelectorKind == repositorystate.RestoreSelectorHEAD && result.HEADSnapshotID != result.SnapshotID {
+		return fmt.Errorf("HEAD restore proof must select the HEAD snapshot")
+	}
+	if result.RestoreSelectorKind == repositorystate.RestoreSelectorExplicitSnapshot && !strings.HasPrefix(result.SnapshotID, result.RequestedSelector) {
+		return fmt.Errorf("explicit restore proof does not match the original hexadecimal selector")
+	}
+	if result.PipelineID != "" || result.CompletedAt != "" || result.BackupPipelineID != "" || result.AcceptanceMode != "" || result.SnapshotIdentityVersion != "" ||
+		result.VerificationStatus != "" || result.VerificationCompletedAt != "" || result.LatestSuccessfulVerificationCommitID != "" ||
+		result.LatestSuccessfulVerificationCompletedAt != "" || hasMaintenanceProof(result) {
+		return fmt.Errorf("restore proof contains unrelated backup or maintenance fields")
+	}
+	return nil
+}
+
+func validateRestoreSelectorKind(kind repositorystate.RestoreSelectorKind, selector string) error {
+	if kind == repositorystate.RestoreSelectorHEAD && selector == "latest" {
+		return nil
+	}
+	if kind == repositorystate.RestoreSelectorExplicitSnapshot && selector != "" && len(selector) <= 64 {
+		for _, character := range selector {
+			if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+				return fmt.Errorf("restore selector is not lowercase hexadecimal")
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("restore selector kind and original selector are invalid")
 }
 
 func validateRetentionExecutionInput(result RunnerResult) error {
@@ -397,7 +490,7 @@ func validateCommittedRepositoryResult(result RunnerResult) error {
 }
 
 func hasRepositoryProof(result RunnerResult) bool {
-	return result.RepositoryID != "" || result.CommitID != "" || result.SnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" ||
+	return result.RepositoryID != "" || result.CommitID != "" || result.SnapshotID != "" || result.HEADSnapshotID != "" || result.HEADGeneration != 0 || result.CommitSHA256 != "" ||
 		result.BackupPipelineID != "" || result.AcceptanceMode != "" || result.SnapshotIdentityVersion != "" || result.VerificationStatus != "" ||
 		result.VerificationCompletedAt != "" || result.LatestSuccessfulVerificationCommitID != "" || result.LatestSuccessfulVerificationCompletedAt != "" || hasMaintenanceProof(result)
 }

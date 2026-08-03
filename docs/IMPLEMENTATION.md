@@ -78,10 +78,13 @@ The orchestrator accepts command-line parameters to customize the execution cont
 - `--repository-scope`: Stable lowercase DNS-1123 backup-domain identifier for
   repository recovery. It defaults to `cluster-name` only when that value is a
   valid scope. Repository-state helpers use the value in their canonical
-  identity. Candidate backup and verification runners use that scope and the
-  v2 repository path; restore recovery selection remains a later rollout phase.
+  identity. Candidate backup, verification, bootstrap-probe, and restore
+  runners use that scope and the v2 repository path.
 - `--default-keep-daily` and `--default-keep-weekly`: Retention settings for forgotten snapshots.
-- `--max-concurrent-jobs`: Maximum active backup, verification, restore, bootstrap-probe, repository inspection, initialization, commit, and retention Jobs. Jobs discovered before PVC filtering during restart count toward the same capacity.
+- `--max-concurrent-jobs`: Maximum active backup, verification, restore,
+  bootstrap-probe, repository inspection, initialization, commit,
+  restore-resolution, restore-validation, and retention Jobs. Jobs discovered
+  before PVC filtering during restart count toward the same capacity.
 - `--dry-run`: Enables dry-run mode where tasks are logged but no changes are made to the cluster.
 - `--restore-only`: Skips regular backups, processes explicit restore triggers, and runs non-backup bootstrap eligibility probes for untriggered state-less PVCs.
 - `--cleanup-managed-resources`: Runs explicit cleanup in the configured namespace scope and exits. It inventories and preflights the full scope, then deletes owned runners/Pods, derived PVCs, VolumeSnapshots, non-NFS PVs, and target-namespace runner credential Secrets in dependency order. Stable managed NFS infrastructure is last and is removed only after validating both sides of the PV/PVC pair and proving that no active Pod may still mount the claim. Inspection failures, active mounts, and same-named unmanaged resources are left untouched. The operator-owned source password Secret is never removed.
@@ -152,15 +155,25 @@ The centralized locator calculates only
 record. It derives retention ledger paths from a validated maintenance ID and
 attempt, and checks existing path components for symlinks before filesystem
 access. Old flat and obsolete pre-release repositories are unsupported and
-fail closed; there is no registration or migration path. Candidate backup and
-verification use the v2 locator. Bootstrap and declarative restore selection
-have not yet switched to repository HEAD or the durable restore-request
-contract; Phase 5 owns that recovery cutover.
+fail closed; there is no registration or migration path. Candidate backup,
+verification, bootstrap probing, and restore runners use the v2 locator.
 
-Phase 5 adds distinct read-only `repository-restore-resolve` and
-`repository-restore-validate` stages around the Restore Job. They do not exist
-in the current pipeline vocabulary yet; both will use strict structured helper
-requests/results, exact UID-bound reconstruction, and shared runner capacity.
+Phase 5 introduces distinct read-only `repository-restore-resolve` and
+`repository-restore-validate` stages around the Restore Job. They use strict
+structured helper requests/results, exact UID-bound reconstruction, and shared
+runner capacity. Resolve converts `latest` or a typed hexadecimal selector into
+one full ID and a canonical source-PVC restore request before a target-mounted
+Restore Job is created; validate repeats that proof before success projection.
+The restore runner receives only that full ID and never resolves raw Restic
+`latest` or a prefix itself.
+
+Phase 5 remains in progress. The helper schemas, exact-ID runner cutover,
+canonical request publication, target-use checks, post-restore validation,
+failure preservation, and successful restore projection are implemented. The
+complete normal/restore-only repository-and-target classification, durable
+later revalidation of a non-HEAD successful-restore baseline, and default
+integrated recovery scenarios remain open acceptance work. Until those close,
+this is not a complete cluster-loss recovery implementation.
 
 ### Retention remediation boundary
 
@@ -188,7 +201,10 @@ forget while still running prune.
 The metadata and state packages use exact typed values:
 
 - Operations: `backup`, `restore`, `bootstrap-restore`, `bootstrap-probe`, and `retention-maintenance`.
-- Stages: `snapshot`, `clone`, `backup`, `verify-restore`, `verify`, `restore`, `bootstrap-probe`, `repository-inspect`, `repository-initialize`, `repository-commit`, `retention`, `nfs`, and `credentials`.
+- Stages: `snapshot`, `clone`, `backup`, `verify-restore`, `verify`, `restore`,
+  `bootstrap-probe`, `repository-inspect`, `repository-initialize`,
+  `repository-commit`, `repository-restore-resolve`,
+  `repository-restore-validate`, `retention`, `nfs`, and `credentials`.
 - Runner observations: `terminal-succeeded`, `terminal-failed`, `still-active`, and `observation-failed`.
 
 Verification stages belong to a `backup` operation. A matching durable finalization record closes remaining resources into `cleanup-only`; that state can delete validated evidence but cannot create another runner.
@@ -333,23 +349,21 @@ arbitrarily long interruption; failed verification evidence remains until
 explicit managed-resource cleanup.
 
 ### Safety Check and Auto-Restoration
-Before the exact-HEAD recovery phase, a committed v2 repository with no exactly matching
-source-PVC accepted-history annotations fails closed before snapshot or
-candidate creation. Exact HEAD-based empty-volume recovery is assigned to
-Phase 5. The existing pre-cutover restore-only probe remains available but does not
-authorize a v2 candidate:
+
+During the in-progress exact-HEAD recovery phase, a committed v2 repository
+with no exactly matching source-PVC accepted history or successful-restore
+baseline starts the bootstrap safety path instead of a candidate backup. The
+current boundary is:
 1. A bootstrap outcome is never a successful backup; bootstrap restore and
    normal backup remain distinct operations with distinct durable outcomes.
-2. Normal mode starts no candidate when a committed v2 HEAD and its selected
-   commit disagree with the source PVC's complete accepted projection. The
-   check covers attempt operation/status/pipeline, backup status, scope,
-   repository source namespace/PVC, commit, full snapshot ID, acceptance mode,
-   snapshot identity version, verification status, and the latest successful
-   verification timestamp. It records `NeedsAttention`, reports every mismatch, preserves prior
-   `last-backup-*` fields and repository-inspection evidence, and creates no
-   data-path or commit resource.
-3. In `--restore-only` mode, an untriggered state-less PVC still runs the
-   pre-Phase-5 `bootstrap-probe` Job against the live target. This probe consumes
+2. Normal mode permits a candidate only when the committed repository proof
+   matches either the complete accepted-backup projection or a successful
+   restore baseline. A recreated PVC with no durable finalization enters the
+   bootstrap probe path. Contradictory existing durable history records
+   `NeedsAttention`, preserves prior `last-backup-*` fields and evidence, and
+   creates no data-path or commit resource.
+3. In `--restore-only` mode, an untriggered state-less PVC still runs a
+   `bootstrap-probe` Job against the live target. This probe consumes
    capacity but never initializes or backs up a repository:
    - Missing repository: record `RepositoryMissing`, clean the probe, and skip without backup success.
    - Existing repository and empty PVC: record bootstrap eligibility, clean the probe, and start a new `bootstrap-restore` pipeline.
@@ -357,14 +371,14 @@ authorize a v2 candidate:
    - Probe failure: durably record failure and do not restore.
 4. A validated explicit restore trigger is intentional and starts a `restore` operation directly in either normal or restore-only mode.
 
-The current pre-Phase-5 restore runner still resolves `latest` or a hexadecimal
-prefix inside its shell process, and the current failure path finalizes and
-cleans a failed Restore Job. Those behaviors are an explicit rollout gap, not
-the finished contract. Phase 5 replaces them with a source-PVC canonical
-restore request containing an exact full snapshot and repository/HEAD proof,
-exclusive target-Pod validation, exact post-restore revalidation, a durable
-post-restore source baseline, and preservation of failed or possibly partial
-restore evidence until a fresh operator request authorizes another attempt.
+The restore runner no longer resolves `latest` or a hexadecimal prefix inside
+its shell process. A source-PVC canonical restore request contains the exact
+full snapshot and repository/HEAD proof; Restore Job creation rechecks
+exclusive target use, bootstrap execution rechecks emptiness, post-restore
+validation repeats the repository proof, and failed or possibly partial
+evidence is preserved until explicit cleanup and a fresh request ID authorize
+another attempt. The remaining classification and integrated-test gaps above
+still prevent Phase 5 from being marked complete.
 
 ---
 

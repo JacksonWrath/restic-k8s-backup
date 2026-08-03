@@ -103,13 +103,13 @@ func contractForStage(stage pipeline.Stage) (runnerStageContract, bool) {
 			{role: roleRestoreTarget, volumeName: "target-data", mountPath: "/data", volumeReadOnly: true, mountReadOnly: true},
 			nfs,
 		}
-	case pipeline.StageRepositoryInspect, pipeline.StageRepositoryInit, pipeline.StageRepositoryCommit, pipeline.StageRetention:
+	case pipeline.StageRepositoryInspect, pipeline.StageRepositoryRestoreResolve, pipeline.StageRepositoryRestoreValidate, pipeline.StageRepositoryInit, pipeline.StageRepositoryCommit, pipeline.StageRetention:
 		common.repositoryState = true
 		common.containerName = "repository-state"
 		common.command = []string{"/usr/local/bin/backup-orchestrator"}
 		common.args = []string{"repository-state"}
 		metadataMount := nfs
-		if stage == pipeline.StageRepositoryInspect {
+		if stage == pipeline.StageRepositoryInspect || stage == pipeline.StageRepositoryRestoreResolve || stage == pipeline.StageRepositoryRestoreValidate {
 			metadataMount.volumeReadOnly = true
 			metadataMount.mountReadOnly = true
 		}
@@ -151,6 +151,8 @@ type VerificationJob struct {
 type RestoreJob struct {
 	RunnerJob
 	ResticSnapshotID string
+	Bootstrap        bool
+	CanonicalRequest string
 }
 
 type BootstrapProbeJob struct {
@@ -209,16 +211,47 @@ func BuildVerificationJob(spec VerificationJob) (*batchv1.Job, error) {
 }
 
 func BuildRestoreJob(spec RestoreJob) (*batchv1.Job, error) {
-	if spec.ResticSnapshotID == "" {
-		return nil, fmt.Errorf("restore runner requires a Restic snapshot selector")
+	if err := repository.ValidateFullResticID("restore Restic snapshot ID", spec.ResticSnapshotID); err != nil {
+		return nil, err
 	}
+	if spec.RepositoryLayout != repository.LayoutV2 {
+		return nil, fmt.Errorf("restore runner requires v2 repository layout")
+	}
+	if spec.Metadata.Annotations[kube.AnnotationRepositoryScope] != string(spec.RepositoryScope) {
+		return nil, fmt.Errorf("restore runner metadata does not match repository scope")
+	}
+	durable, err := repositorystate.ParseRestoreRequest([]byte(spec.CanonicalRequest))
+	if err != nil {
+		return nil, fmt.Errorf("restore runner requires a canonical durable request: %w", err)
+	}
+	if durable.RequestID != spec.Metadata.Labels[kube.LabelPipelineID] ||
+		durable.Operation != pipeline.Operation(spec.Metadata.Labels[kube.LabelOperation]) ||
+		durable.Source() != (repository.Source{Scope: spec.RepositoryScope, Namespace: spec.Namespace, PVC: spec.TargetPVC}) ||
+		durable.SnapshotID != spec.ResticSnapshotID || spec.Bootstrap != (durable.Operation == pipeline.OperationBootstrapRestore) {
+		return nil, fmt.Errorf("restore runner does not match its canonical durable request")
+	}
+	metadata := kube.Metadata{Labels: cloneStrings(spec.Metadata.Labels), Annotations: cloneStrings(spec.Metadata.Annotations)}
+	if metadata.Annotations == nil {
+		metadata.Annotations = make(map[string]string)
+	}
+	metadata.Annotations[kube.AnnotationRestoreRequest] = spec.CanonicalRequest
+	spec.Metadata = metadata
 	environment := []corev1.EnvVar{{Name: "RESTIC_SNAPSHOT_ID", Value: spec.ResticSnapshotID}}
+	if spec.Bootstrap {
+		environment = append(environment, corev1.EnvVar{Name: "BOOTSTRAP_RESTORE", Value: "true"})
+	}
 	return renderRunnerJob(spec.RunnerJob, pipeline.StageRestore, environment, map[role]string{
 		roleRestoreTarget: spec.TargetPVC, roleNFS: kube.NFSClaimName,
 	}, false)
 }
 
 func BuildBootstrapProbeJob(spec BootstrapProbeJob) (*batchv1.Job, error) {
+	if spec.RepositoryLayout != repository.LayoutV2 {
+		return nil, fmt.Errorf("bootstrap probe requires v2 repository layout")
+	}
+	if spec.Metadata.Annotations[kube.AnnotationRepositoryScope] != string(spec.RepositoryScope) {
+		return nil, fmt.Errorf("bootstrap probe metadata does not match repository scope")
+	}
 	return renderRunnerJob(spec.RunnerJob, pipeline.StageBootstrapProbe, nil, map[role]string{
 		roleRestoreTarget: spec.TargetPVC, roleNFS: kube.NFSClaimName,
 	}, false)
@@ -359,7 +392,7 @@ func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.
 		Spec: batchv1.JobSpec{
 			BackoffLimit: &contract.backoffLimit,
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: spec.Metadata.Labels, Annotations: repositoryStateAnnotations(spec.Metadata.Annotations, contract.repositoryState)},
+				ObjectMeta: metav1.ObjectMeta{Labels: spec.Metadata.Labels, Annotations: runnerPodAnnotations(spec.Metadata.Annotations, contract.repositoryState, stage)},
 				Spec: corev1.PodSpec{
 					RestartPolicy: contract.restartPolicy,
 					Containers: []corev1.Container{{
@@ -374,8 +407,11 @@ func renderRunnerJob(spec RunnerJob, stage pipeline.Stage, environment []corev1.
 	}, nil
 }
 
-func repositoryStateAnnotations(annotations map[string]string, enabled bool) map[string]string {
-	if !enabled {
+func runnerPodAnnotations(annotations map[string]string, repositoryState bool, stage pipeline.Stage) map[string]string {
+	if stage == pipeline.StageRestore {
+		return map[string]string{kube.AnnotationRestoreRequest: annotations[kube.AnnotationRestoreRequest]}
+	}
+	if !repositoryState {
 		return nil
 	}
 	return map[string]string{

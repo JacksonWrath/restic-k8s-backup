@@ -143,6 +143,10 @@ func (o *Orchestrator) scanScope() string {
 
 func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
 	hasRestoreTrigger := pvc.Annotations != nil && pvc.Annotations[restoreTriggerAnnotation] != ""
+	pendingRestore := ""
+	if pvc.Annotations != nil {
+		pendingRestore = strings.TrimSpace(pvc.Annotations[restoreRequestAnnotation])
+	}
 	if state.Phase() == pipeline.PhaseNeedsAttention {
 		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
 	}
@@ -155,14 +159,86 @@ func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentV
 	if state.Identity().Operation == pipeline.OperationBackup && state.Identity().PipelineID != "" {
 		return o.reconcileBackup(ctx, pvc, state)
 	}
-	if state.RepositoryStage() != "" {
+	if pipeline.IsRestoreOperation(state.Identity().Operation) && state.RepositoryStage() == pipeline.StageRepositoryRestoreValidate {
+		return o.reconcileRestoreValidation(ctx, pvc, state)
+	}
+	// A reconstructed restore resolver must be observed as an active helper
+	// before it can be resumed to publish its durable selection. Treating an
+	// active resolver as ready would release its scheduler slot and could start
+	// a conflicting pipeline while the exact snapshot proof is unresolved.
+	if state.RepositoryStage() != "" && !(pipeline.IsRestoreOperation(state.Identity().Operation) && state.RepositoryStage() == pipeline.StageRepositoryRestoreResolve && !state.ActiveRunner()) {
 		return o.reconcileRepositoryHelper(ctx, pvc, state)
 	}
 	if pipeline.IsRestoreOperation(state.Identity().Operation) {
+		selector := state.Artifacts().RestoreSelector
+		if state.RepositoryStage() == pipeline.StageRepositoryRestoreResolve {
+			request, err := repositorystate.ParseRequest([]byte(state.Artifacts().RepositoryRestoreResolveRequest))
+			if err != nil || request.Restore == nil {
+				return fmt.Errorf("restore-resolution reconstruction is missing its canonical selector: %w", err)
+			}
+			selector = request.Restore.RequestedSelector
+			state, err = pipeline.Ready(state.Identity())
+			if err != nil {
+				return err
+			}
+		}
 		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
 			operation: state.Identity().Operation,
-			selector:  state.Artifacts().RestoreSelector,
+			selector:  selector,
 		})
+	}
+	if pendingRestore != "" {
+		request, err := repositorystate.ParseRestoreRequest([]byte(pendingRestore))
+		if err != nil {
+			return fmt.Errorf("pending restore request for PVC %s needs attention: %w", pvc.Name, err)
+		}
+		identity := pipeline.Identity{PipelineID: request.RequestID, SourcePVC: pvc.Name, Operation: request.Operation}
+		if pvc.Annotations[lastRestoreStatusAnnotation] == attemptFailed && pvc.Annotations[lastRestoreRequestIDAnnotation] == request.RequestID {
+			expected, projectionErr := exactFailedRestoreProjection(pvc, request)
+			if projectionErr != nil {
+				return fmt.Errorf("failed pending restore request for PVC %s needs attention: %w", pvc.Name, projectionErr)
+			}
+			freshID := strings.TrimSpace(pvc.Annotations[restoreRequestIDAnnotation])
+			if freshID == request.RequestID {
+				return fmt.Errorf("failed restore request %s for PVC %s cannot replay automatically; explicit cleanup and a fresh %s are required", request.RequestID, pvc.Name, restoreRequestIDAnnotation)
+			}
+			if err := repository.ValidatePipelineID(freshID); err != nil {
+				return fmt.Errorf("fresh %s is invalid: %w", restoreRequestIDAnnotation, err)
+			}
+			expected[restoreRequestAnnotation] = ptr(pendingRestore)
+			expected[restoreRequestIDAnnotation] = ptr(freshID)
+			selector := strings.TrimSpace(pvc.Annotations[restoreTriggerAnnotation])
+			if _, _, err := restoreSelector(selector); err != nil {
+				if request.Operation == pipeline.OperationBootstrapRestore {
+					return fmt.Errorf("a failed bootstrap restore requires an explicit restore trigger plus a fresh request ID: %w", err)
+				}
+				return fmt.Errorf("fresh restore trigger is invalid: %w", err)
+			}
+			expected[restoreTriggerAnnotation] = ptr(selector)
+			updated, err := o.kubeClient.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, nil, restoreRequestAnnotation)
+			if err != nil {
+				return fmt.Errorf("replace failed restore request authorization: %w", err)
+			}
+			pvc = updated
+			identity.PipelineID = freshID
+			identity.Operation = pipeline.OperationRestore
+			restored, err := pipeline.Ready(identity)
+			if err != nil {
+				return err
+			}
+			return o.reconcileRestore(ctx, pvc, restored, restoreRequest{operation: identity.Operation, selector: selector})
+		}
+		if err := o.validatePendingRestoreRequest(pvc, identity, request); err != nil {
+			return fmt.Errorf("pending restore request for PVC %s needs attention: %w", pvc.Name, err)
+		}
+		restored, err := pipeline.Ready(identity)
+		if err != nil {
+			return err
+		}
+		return o.reconcileRestore(ctx, pvc, restored, restoreRequest{operation: request.Operation, selector: request.RequestedSelector})
+	}
+	if pvc.Annotations != nil && strings.TrimSpace(pvc.Annotations[restoreRequestIDAnnotation]) != "" && !hasRestoreTrigger {
+		return fmt.Errorf("PVC %s has %s without a restore trigger or pending request", pvc.Name, restoreRequestIDAnnotation)
 	}
 	if state.Identity().Operation == pipeline.OperationBootstrapProbe {
 		return o.reconcileBootstrapProbe(ctx, pvc, state)
@@ -239,7 +315,15 @@ func (o *Orchestrator) reconcileFinalizedCleanup(ctx context.Context, pvc *corev
 	case state.Identity().Operation == pipeline.OperationBackup:
 		err = o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{})
 	case pipeline.IsRestoreOperation(state.Identity().Operation):
-		err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.Artifacts().RestoreJob)
+		if state.Artifacts().RepositoryRestoreResolveJob != "" {
+			err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryRestoreResolve, state.Artifacts().RepositoryRestoreResolveJob)
+		}
+		if err == nil && state.Artifacts().RepositoryRestoreValidateJob != "" {
+			err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryRestoreValidate, state.Artifacts().RepositoryRestoreValidateJob)
+		}
+		if err == nil && state.Artifacts().RestoreJob != "" {
+			err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.Artifacts().RestoreJob)
+		}
 	case state.Identity().Operation == pipeline.OperationBootstrapProbe:
 		err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageBootstrapProbe, state.Artifacts().BootstrapProbeJob)
 	default:
@@ -365,11 +449,28 @@ func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.Persiste
 	}
 	state = state.RepositoryReadyForData()
 	if repositoryInspection.RepositoryStatus == repositorystate.StatusCommitted {
-		if mismatches := validateCommittedHistoryAgreement(pvc, repositoryInspection, o.config.RepositoryScope); len(mismatches) != 0 {
+		backupMismatches := validateCommittedHistoryAgreement(pvc, repositoryInspection, o.config.RepositoryScope)
+		restoreMismatches := validateSuccessfulRestoreBaseline(pvc, repositoryInspection, o.config.RepositoryScope)
+		if len(backupMismatches) != 0 && len(restoreMismatches) != 0 {
+			// A recreated PVC has no durable Kubernetes finalization at all. The
+			// repository proof may select recovery data, but the target probe still
+			// owns the empty/non-empty safety decision before a bootstrap request.
+			if durableFinalizationRecord(pvc) == nil {
+				if state.Artifacts().RepositoryInspectJob != "" {
+					if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryInspect, state.Artifacts().RepositoryInspectJob); err != nil {
+						return fmt.Errorf("clean repository inspection before bootstrap recovery handoff: %w", err)
+					}
+				}
+				bootstrap, err := o.newPipelineState(pvc.Name, pipeline.OperationBootstrapProbe)
+				if err != nil {
+					return fmt.Errorf("create bootstrap probe identity for PVC %s: %w", pvc.Name, err)
+				}
+				return o.reconcileBootstrapProbe(ctx, pvc, bootstrap)
+			}
 			if err := o.persistBackupAttempt(ctx, pvc, state, repositoryInspection, attemptNeedsAttention, false); err != nil {
 				return fmt.Errorf("persist repository/PVC history contradiction: %w", err)
 			}
-			return fmt.Errorf("repository HEAD and source-PVC accepted history disagree for PVC %s/%s: %s", pvc.Namespace, pvc.Name, strings.Join(mismatches, "; "))
+			return fmt.Errorf("NeedsAttention: repository HEAD has neither matching accepted history nor restore baseline for PVC %s/%s: accepted=%s; restore=%s", pvc.Namespace, pvc.Name, strings.Join(backupMismatches, "; "), strings.Join(restoreMismatches, "; "))
 		}
 		retentionRequest, retentionIdentity, started, retentionErr := o.automaticRetentionRequest(pvc, repositoryInspection, settings)
 		if retentionErr != nil {

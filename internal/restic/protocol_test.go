@@ -77,10 +77,9 @@ func TestResultFromTerminationRequiresExactSnapshotIdentity(t *testing.T) {
 	for _, stage := range []pipeline.Stage{pipeline.StageBackup, pipeline.StageVerification, pipeline.StageRestore} {
 		stage := stage
 		t.Run(string(stage), func(t *testing.T) {
-			snapshotID := "abc123"
+			snapshotID := strings.Repeat("a", 64)
 			identity := ""
 			if stage == pipeline.StageBackup || stage == pipeline.StageVerification {
-				snapshotID = strings.Repeat("a", 64)
 				identity = `,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"data","pipelineId":"20260802t120000.000000000z-0123456789abcdef","completedAt":"2026-08-02T12:05:00Z"`
 			}
 			message := `{"version":1,"stage":"` + string(stage) + `","outcome":"succeeded","snapshotId":"` + snapshotID + `"` + identity + `}`
@@ -143,6 +142,20 @@ func TestResultFromTerminationParsesBootstrapProbeOutcomes(t *testing.T) {
 				t.Fatalf("probe result = %#v, want status %q outcome %q and no snapshot", result, test.wantStatus, test.wantOutcome)
 			}
 		})
+	}
+}
+
+func TestResultFromTerminationAcceptsStructuredBootstrapRestoreSafetyFailure(t *testing.T) {
+	t.Parallel()
+
+	snapshotID := strings.Repeat("a", 64)
+	message := `{"version":1,"stage":"restore","outcome":"needs-attention","snapshotId":"` + snapshotID + `"}`
+	result, err := ResultFromTermination(pipeline.StageRestore, ExitCodeRepositoryExistsNotEmpty, message)
+	if err != nil {
+		t.Fatalf("ResultFromTermination: %v", err)
+	}
+	if result.Outcome != pipeline.OutcomeNeedsAttention || result.SnapshotID != snapshotID {
+		t.Fatalf("restore safety result = %#v", result)
 	}
 }
 

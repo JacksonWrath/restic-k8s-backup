@@ -51,12 +51,17 @@ func TestTypedRunnerBuildersApplyStageContract(t *testing.T) {
 			path, claim string
 			readOnly    bool
 		}{"target-data": {path: "/target", claim: "data"}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
-			return BuildRestoreJob(RestoreJob{RunnerJob: job, ResticSnapshotID: "abc123"})
+			job.RepositoryScope, job.RepositoryLayout = "homelab-primary", repository.LayoutV2
+			job.Metadata.Annotations = map[string]string{kube.AnnotationRepositoryScope: "homelab-primary"}
+			job.Metadata.Labels[kube.LabelOperation] = string(pipeline.OperationRestore)
+			return BuildRestoreJob(RestoreJob{RunnerJob: job, ResticSnapshotID: fullSnapshotID, CanonicalRequest: testCanonicalRestoreRequest(t, job, fullSnapshotID)})
 		}},
 		{stage: pipeline.StageBootstrapProbe, container: "restic-probe", mounts: map[string]struct {
 			path, claim string
 			readOnly    bool
 		}{"target-data": {path: "/data", claim: "data", readOnly: true}, NFSVolumeName: {path: NFSMountPath, claim: kube.NFSClaimName}}, build: func(job RunnerJob) (*batchv1.Job, error) {
+			job.RepositoryScope, job.RepositoryLayout = "homelab-primary", repository.LayoutV2
+			job.Metadata.Annotations = map[string]string{kube.AnnotationRepositoryScope: "homelab-primary"}
 			return BuildBootstrapProbeJob(BootstrapProbeJob{RunnerJob: job})
 		}},
 	}
@@ -127,8 +132,12 @@ func TestRepositoryStateBuildersApplyCanonicalImmutableContract(t *testing.T) {
 		stage := request.Operation.Stage()
 		t.Run(string(stage), func(t *testing.T) {
 			t.Parallel()
+			workflowOperation := pipeline.OperationBackup
+			if request.Restore != nil {
+				workflowOperation = request.Restore.Operation
+			}
 			metadata := kube.MetadataBuilder{Now: func() time.Time { return time.Unix(0, 0) }}.Build(
-				pipeline.Identity{SourcePVC: request.PVC, PipelineID: request.PipelineID, Operation: pipeline.OperationBackup}, stage, kube.Relationships{},
+				pipeline.Identity{SourcePVC: request.PVC, PipelineID: request.PipelineID, Operation: workflowOperation}, stage, kube.Relationships{},
 			)
 			job, err := BuildRepositoryStateJob(RepositoryStateJob{RunnerJob: RunnerJob{
 				Name: "repository-state-job", Namespace: request.Namespace, Image: "example.test/runner:v1.2.3",
@@ -144,7 +153,7 @@ func TestRepositoryStateBuildersApplyCanonicalImmutableContract(t *testing.T) {
 			if len(container.VolumeMounts) != 1 || len(job.Spec.Template.Spec.Volumes) != 1 {
 				t.Fatalf("repository-state mount counts = %d/%d, want 1/1", len(container.VolumeMounts), len(job.Spec.Template.Spec.Volumes))
 			}
-			wantReadOnly := stage == pipeline.StageRepositoryInspect
+			wantReadOnly := stage == pipeline.StageRepositoryInspect || stage == pipeline.StageRepositoryRestoreResolve || stage == pipeline.StageRepositoryRestoreValidate
 			mount := container.VolumeMounts[0]
 			volume := job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim
 			if mount.Name != NFSVolumeName || mount.MountPath != NFSMountPath || mount.ReadOnly != wantReadOnly || volume == nil || volume.ClaimName != kube.NFSClaimName || volume.ReadOnly != wantReadOnly {
@@ -288,7 +297,30 @@ func repositoryStateRequests(t *testing.T) []repositorystate.Request {
 		CommitSHA256: strings.Repeat("c", 64), SnapshotID: snapshotID,
 		Policy: repository.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4},
 	}
-	return []repositorystate.Request{inspect, initialize, commitRequest, retention}
+	restoreResolve := base
+	restoreResolve.Operation = repositorystate.OperationRestoreResolve
+	restoreResolve.Restore = &repositorystate.RestoreInput{
+		Operation: pipeline.OperationRestore, SelectorKind: repositorystate.RestoreSelectorHEAD, RequestedSelector: "latest",
+	}
+	durable := repositorystate.RestoreRequest{
+		Version: repositorystate.RestoreRequestVersion, RequestID: base.PipelineID, Operation: pipeline.OperationRestore,
+		SelectorKind: repositorystate.RestoreSelectorHEAD, RequestedSelector: "latest",
+		RepositoryScope: base.RepositoryScope, Namespace: base.Namespace, PVC: base.PVC,
+		RepositoryID: strings.Repeat("a", 64), HEADGeneration: 1, CommitID: base.PipelineID,
+		CommitSHA256: strings.Repeat("c", 64), HEADSnapshotID: snapshotID, SnapshotID: snapshotID,
+	}
+	canonical, err := repositorystate.MarshalRestoreRequest(durable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalString := string(canonical)
+	restoreValidate := base
+	restoreValidate.Operation = repositorystate.OperationRestoreValidate
+	restoreValidate.Restore = &repositorystate.RestoreInput{
+		Operation: pipeline.OperationRestore, SelectorKind: repositorystate.RestoreSelectorHEAD,
+		RequestedSelector: "latest", CanonicalRequest: &canonicalString,
+	}
+	return []repositorystate.Request{inspect, initialize, commitRequest, retention, restoreResolve, restoreValidate}
 }
 
 func describeRunnerForContract(job *batchv1.Job) *kube.RunnerDescription {

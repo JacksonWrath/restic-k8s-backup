@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
@@ -20,6 +21,8 @@ const (
 	OperationCommit            Operation = "commit"
 	OperationRetention         Operation = "retention"
 	OperationRetentionDiscover Operation = "retention-discover"
+	OperationRestoreResolve    Operation = "restore-resolve"
+	OperationRestoreValidate   Operation = "restore-validate"
 )
 
 func (o Operation) Stage() pipeline.Stage {
@@ -32,9 +35,199 @@ func (o Operation) Stage() pipeline.Stage {
 		return pipeline.StageRepositoryCommit
 	case OperationRetention, OperationRetentionDiscover:
 		return pipeline.StageRetention
+	case OperationRestoreResolve:
+		return pipeline.StageRepositoryRestoreResolve
+	case OperationRestoreValidate:
+		return pipeline.StageRepositoryRestoreValidate
 	default:
 		return ""
 	}
+}
+
+const RestoreRequestVersion = 1
+
+type RestoreSelectorKind string
+
+const (
+	RestoreSelectorHEAD             RestoreSelectorKind = "head"
+	RestoreSelectorExplicitSnapshot RestoreSelectorKind = "explicit-snapshot"
+)
+
+// RestoreRequest is the canonical durable request published on the source
+// PVC before a Restore Job is created. Its field order is part of the public
+// recovery contract.
+type RestoreRequest struct {
+	Version           int                 `json:"version"`
+	RequestID         string              `json:"requestId"`
+	Operation         pipeline.Operation  `json:"operation"`
+	SelectorKind      RestoreSelectorKind `json:"selectorKind"`
+	RequestedSelector string              `json:"requestedSelector"`
+	RepositoryScope   repository.Scope    `json:"repositoryScope"`
+	Namespace         string              `json:"namespace"`
+	PVC               string              `json:"pvc"`
+	RepositoryID      string              `json:"repositoryId"`
+	HEADGeneration    uint64              `json:"headGeneration"`
+	CommitID          string              `json:"commitId"`
+	CommitSHA256      string              `json:"commitSha256"`
+	HEADSnapshotID    string              `json:"headSnapshotId"`
+	SnapshotID        string              `json:"snapshotId"`
+}
+
+func (r RestoreRequest) Source() repository.Source {
+	return repository.Source{Scope: r.RepositoryScope, Namespace: r.Namespace, PVC: r.PVC}
+}
+
+func (r RestoreRequest) Validate() error {
+	if r.Version != RestoreRequestVersion {
+		return fmt.Errorf("unsupported durable restore request version %d", r.Version)
+	}
+	if err := repository.ValidatePipelineID(r.RequestID); err != nil {
+		return fmt.Errorf("invalid restore request ID: %w", err)
+	}
+	if r.Operation != pipeline.OperationRestore && r.Operation != pipeline.OperationBootstrapRestore {
+		return fmt.Errorf("unsupported restore request operation %q", r.Operation)
+	}
+	if err := validateRestoreSelector(r.SelectorKind, r.RequestedSelector); err != nil {
+		return err
+	}
+	if r.Operation == pipeline.OperationBootstrapRestore && r.SelectorKind != RestoreSelectorHEAD {
+		return fmt.Errorf("bootstrap restore requires the HEAD selector")
+	}
+	if err := r.Source().Validate(); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("restore repository ID", r.RepositoryID); err != nil {
+		return err
+	}
+	if r.HEADGeneration == 0 {
+		return fmt.Errorf("restore request HEAD generation must be at least 1")
+	}
+	if err := repository.ValidateCommitID(r.CommitID); err != nil {
+		return err
+	}
+	if err := validateSHA256("restore request commit SHA-256", r.CommitSHA256); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("restore request HEAD snapshot ID", r.HEADSnapshotID); err != nil {
+		return err
+	}
+	if err := repository.ValidateFullResticID("restore request selected snapshot ID", r.SnapshotID); err != nil {
+		return err
+	}
+	switch r.SelectorKind {
+	case RestoreSelectorHEAD:
+		if r.SnapshotID != r.HEADSnapshotID {
+			return fmt.Errorf("HEAD restore selection must equal the exact HEAD snapshot ID")
+		}
+	case RestoreSelectorExplicitSnapshot:
+		if !strings.HasPrefix(r.SnapshotID, r.RequestedSelector) {
+			return fmt.Errorf("selected restore snapshot does not match the requested hexadecimal prefix")
+		}
+	}
+	return nil
+}
+
+func MarshalRestoreRequest(request RestoreRequest) ([]byte, error) {
+	if err := request.Validate(); err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(request)
+	if err != nil {
+		return nil, fmt.Errorf("marshal durable restore request: %w", err)
+	}
+	return data, nil
+}
+
+func ParseRestoreRequest(data []byte) (RestoreRequest, error) {
+	var request RestoreRequest
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		return RestoreRequest{}, fmt.Errorf("decode durable restore request: %w", err)
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return RestoreRequest{}, fmt.Errorf("durable restore request contains trailing JSON")
+		}
+		return RestoreRequest{}, fmt.Errorf("decode trailing durable restore request data: %w", err)
+	}
+	canonical, err := MarshalRestoreRequest(request)
+	if err != nil {
+		return RestoreRequest{}, err
+	}
+	if !bytes.Equal(data, canonical) {
+		return RestoreRequest{}, fmt.Errorf("durable restore request is not canonical JSON")
+	}
+	return request, nil
+}
+
+type RestoreInput struct {
+	Operation         pipeline.Operation  `json:"operation"`
+	SelectorKind      RestoreSelectorKind `json:"selectorKind"`
+	RequestedSelector string              `json:"requestedSelector"`
+	CanonicalRequest  *string             `json:"canonicalRequest"`
+}
+
+func (r RestoreInput) validate(operation Operation, outer Request) error {
+	if r.Operation != pipeline.OperationRestore && r.Operation != pipeline.OperationBootstrapRestore {
+		return fmt.Errorf("unsupported restore workflow operation %q", r.Operation)
+	}
+	if err := validateRestoreSelector(r.SelectorKind, r.RequestedSelector); err != nil {
+		return err
+	}
+	if r.Operation == pipeline.OperationBootstrapRestore && r.SelectorKind != RestoreSelectorHEAD {
+		return fmt.Errorf("bootstrap restore requires the HEAD selector")
+	}
+	switch operation {
+	case OperationRestoreResolve:
+		if r.CanonicalRequest != nil {
+			return fmt.Errorf("restore resolve request requires null canonicalRequest")
+		}
+	case OperationRestoreValidate:
+		if r.CanonicalRequest == nil {
+			return fmt.Errorf("restore validate request requires canonicalRequest")
+		}
+		durable, err := ParseRestoreRequest([]byte(*r.CanonicalRequest))
+		if err != nil {
+			return err
+		}
+		if durable.RequestID != outer.PipelineID || durable.Source() != outer.Source() || durable.Operation != r.Operation ||
+			durable.SelectorKind != r.SelectorKind || durable.RequestedSelector != r.RequestedSelector {
+			return fmt.Errorf("canonical restore request disagrees with repository-state request identity or selector")
+		}
+	default:
+		return fmt.Errorf("unsupported restore input operation %q", operation)
+	}
+	return nil
+}
+
+func validateRestoreSelector(kind RestoreSelectorKind, selector string) error {
+	switch kind {
+	case RestoreSelectorHEAD:
+		if selector != "latest" {
+			return fmt.Errorf("HEAD restore selector must be %q", "latest")
+		}
+	case RestoreSelectorExplicitSnapshot:
+		if !lowerHex(selector) || len(selector) > 64 {
+			return fmt.Errorf("explicit restore selector must be 1 through 64 lowercase hexadecimal characters")
+		}
+	default:
+		return fmt.Errorf("unsupported restore selector kind %q", kind)
+	}
+	return nil
+}
+
+func lowerHex(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, character := range value {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 type ExpectedHEAD struct {
@@ -146,6 +339,7 @@ type Request struct {
 	Commit          *repository.Commit    `json:"commit"`
 	ExpectedHEAD    *ExpectedHEAD         `json:"expectedHead"`
 	Retention       *RetentionInput       `json:"retention"`
+	Restore         *RestoreInput         `json:"restore,omitempty"`
 }
 
 func (r Request) Source() repository.Source {
@@ -174,25 +368,25 @@ func (r Request) Validate() error {
 
 	switch r.Operation {
 	case OperationInspect:
-		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil {
+		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil || r.Restore != nil {
 			return fmt.Errorf("inspect request requires null operation-specific fields")
 		}
 	case OperationRetentionDiscover:
-		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil {
+		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil || r.Restore != nil {
 			return fmt.Errorf("retention-discover request requires null operation-specific fields")
 		}
 	case OperationInitialize:
 		if r.Layout != repository.LayoutV2 {
 			return fmt.Errorf("initialize request requires v2 layout")
 		}
-		if r.CreatedAt == nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil {
+		if r.CreatedAt == nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil || r.Restore != nil {
 			return fmt.Errorf("initialize request requires createdAt and null commit, expectedHead, and retention")
 		}
 		if err := r.CreatedAt.Validate(); err != nil {
 			return err
 		}
 	case OperationCommit:
-		if r.CreatedAt != nil || r.Commit == nil || r.ExpectedHEAD == nil || r.Retention != nil {
+		if r.CreatedAt != nil || r.Commit == nil || r.ExpectedHEAD == nil || r.Retention != nil || r.Restore != nil {
 			return fmt.Errorf("commit request requires commit and expectedHead with other operation fields null")
 		}
 		if err := r.Commit.Validate(); err != nil {
@@ -208,7 +402,7 @@ func (r Request) Validate() error {
 			return err
 		}
 	case OperationRetention:
-		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention == nil {
+		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention == nil || r.Restore != nil {
 			return fmt.Errorf("retention request requires retention with other operation fields null")
 		}
 		if err := r.Retention.Validate(); err != nil {
@@ -216,6 +410,13 @@ func (r Request) Validate() error {
 		}
 		if string(r.Retention.MaintenanceID) != r.PipelineID {
 			return fmt.Errorf("retention maintenance ID must equal repository-state pipeline ID")
+		}
+	case OperationRestoreResolve, OperationRestoreValidate:
+		if r.CreatedAt != nil || r.Commit != nil || r.ExpectedHEAD != nil || r.Retention != nil || r.Restore == nil {
+			return fmt.Errorf("restore repository-state request requires restore with other operation fields null")
+		}
+		if err := r.Restore.validate(r.Operation, r); err != nil {
+			return err
 		}
 	}
 	return nil

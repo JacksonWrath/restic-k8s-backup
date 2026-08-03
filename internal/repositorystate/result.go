@@ -12,16 +12,21 @@ const ResultVersion = 1
 type Status string
 
 const (
-	StatusRepositoryMissing      Status = "repository-missing"
-	StatusInitialized            Status = "initialized"
-	StatusCommitted              Status = "committed"
-	StatusRepositoryStateMissing Status = "repository-state-missing"
-	StatusContradictory          Status = "contradictory"
-	StatusRetentionPlanRejected  Status = "retention-plan-rejected"
-	StatusRetentionIncomplete    Status = "retention-incomplete"
-	StatusRetentionSucceeded     Status = "retention-succeeded"
-	StatusRetentionFailed        Status = "retention-failed"
-	StatusRetentionContradictory Status = "retention-contradictory"
+	StatusRepositoryMissing        Status = "repository-missing"
+	StatusInitialized              Status = "initialized"
+	StatusCommitted                Status = "committed"
+	StatusRepositoryStateMissing   Status = "repository-state-missing"
+	StatusContradictory            Status = "contradictory"
+	StatusRetentionPlanRejected    Status = "retention-plan-rejected"
+	StatusRetentionIncomplete      Status = "retention-incomplete"
+	StatusRetentionSucceeded       Status = "retention-succeeded"
+	StatusRetentionFailed          Status = "retention-failed"
+	StatusRetentionContradictory   Status = "retention-contradictory"
+	StatusRestoreResolved          Status = "restore-resolved"
+	StatusRestoreValidated         Status = "restore-validated"
+	StatusRestoreSnapshotMissing   Status = "restore-snapshot-missing"
+	StatusRestoreSelectorAmbiguous Status = "restore-selector-ambiguous"
+	StatusRestoreValidationFailed  Status = "restore-validation-failed"
 )
 
 type Result struct {
@@ -35,6 +40,9 @@ type Result struct {
 	RepositoryID                            string                             `json:"repositoryId,omitempty"`
 	CommitID                                string                             `json:"commitId,omitempty"`
 	SnapshotID                              string                             `json:"snapshotId,omitempty"`
+	HEADSnapshotID                          string                             `json:"headSnapshotId,omitempty"`
+	RestoreSelectorKind                     RestoreSelectorKind                `json:"restoreSelectorKind,omitempty"`
+	RequestedSelector                       string                             `json:"requestedSelector,omitempty"`
 	HEADGeneration                          uint64                             `json:"headGeneration,omitempty"`
 	CommitSHA256                            string                             `json:"commitSha256,omitempty"`
 	BackupPipelineID                        string                             `json:"backupPipelineId,omitempty"`

@@ -98,6 +98,12 @@ broadest:
   Jobs, Pods, PVCs, and VolumeSnapshots immediately. Check container waiting or
   termination state, events, controlled-resource identity, and the exact child
   process rather than waiting for the suite-wide timeout.
+- Do not treat an agent command timeout, a quiet harness, or a slow scenario as
+  an inconclusive E2E result and give up. A full run may legitimately take up
+  to 10 minutes. Continue observing the existing run, and use a stall as a
+  diagnostic point: determine whether the harness is still progressing,
+  capture and diagnose the first failure, or rerun with a sufficient timeout
+  only after preserving the original evidence.
 - Use bounded diagnostic commands. Interrupt a clearly stuck run after
   capturing evidence instead of repeatedly consuming the global timeout.
 - After building and loading a local image, verify that a live test Pod's

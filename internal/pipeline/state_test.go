@@ -78,6 +78,18 @@ func TestReconstructRestoreJob(t *testing.T) {
 	}
 }
 
+func TestReconstructActiveRestoreResolutionJob(t *testing.T) {
+	t.Parallel()
+
+	job := observed(ResourceJob, StageRepositoryRestoreResolve, "restore-resolve")
+	job.Operation = OperationRestore
+	state := Reconstruct("data", false, []ObservedResource{job})
+
+	if state.Phase() != PhaseRepositoryRestoreResolveActive || !state.ActiveRunner() || state.RepositoryStage() != StageRepositoryRestoreResolve {
+		t.Fatalf("active restore resolution = phase %q active %t stage %q, want active restore-resolution runner; reasons: %v", state.Phase(), state.ActiveRunner(), state.RepositoryStage(), state.Reasons())
+	}
+}
+
 func TestReconstructBootstrapProbeJob(t *testing.T) {
 	t.Parallel()
 
@@ -398,10 +410,10 @@ func TestReconstructFinalizedRestoreAndProbeAreCleanupOnly(t *testing.T) {
 
 	restore := completed(observed(ResourceJob, StageRestore, "restore"), true)
 	restore.Operation = OperationBootstrapRestore
-	restore.SnapshotName = "latest"
+	restore.SnapshotName = strings.Repeat("a", 64)
 	state := ReconstructWithFinalization("data", false, []ObservedResource{restore}, &FinalizationRecord{
 		PipelineID: "pipeline-1", Operation: OperationBootstrapRestore,
-		Status: FinalizationSucceeded, ResticSnapshotID: "resolved-id",
+		Status: FinalizationSucceeded, ResticSnapshotID: restore.SnapshotName,
 	})
 	if state.Phase() != PhaseCleanupOnly || state.Artifacts().RestoreJob != restore.Name {
 		t.Fatalf("finalized restore = phase %q job %q, want cleanup-only %q; reasons: %v", state.Phase(), state.Artifacts().RestoreJob, restore.Name, state.Reasons())
@@ -416,6 +428,34 @@ func TestReconstructFinalizedRestoreAndProbeAreCleanupOnly(t *testing.T) {
 	})
 	if state.Phase() != PhaseCleanupOnly || state.Artifacts().BootstrapProbeJob != probe.Name || state.Outcome() != OutcomeNoOp {
 		t.Fatalf("finalized probe = phase %q job %q outcome %q, want cleanup-only no-op; reasons: %v", state.Phase(), state.Artifacts().BootstrapProbeJob, state.Outcome(), state.Reasons())
+	}
+}
+
+func TestReconstructFinalizedRestoreResolverOutcome(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name      string
+		succeeded bool
+		status    FinalizationStatus
+		preserve  bool
+	}{
+		{name: "repository missing", succeeded: true, status: FinalizationRepositoryMissing},
+		{name: "repository state missing", status: FinalizationRepositoryStateMissing, preserve: true},
+		{name: "selector needs attention", status: FinalizationNeedsAttention, preserve: true},
+	} {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			resolver := completed(observed(ResourceJob, StageRepositoryRestoreResolve, "restore-resolver"), test.succeeded)
+			resolver.Operation = OperationRestore
+			state := ReconstructWithFinalization("data", false, []ObservedResource{resolver}, &FinalizationRecord{
+				PipelineID: resolver.PipelineID, Operation: OperationRestore, Status: test.status,
+			})
+			if state.Phase() != PhaseCleanupOnly || state.PreserveEvidence() != test.preserve {
+				t.Fatalf("resolver outcome = phase %q preserve=%t reasons=%v", state.Phase(), state.PreserveEvidence(), state.Reasons())
+			}
+		})
 	}
 }
 

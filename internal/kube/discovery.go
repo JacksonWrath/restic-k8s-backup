@@ -37,6 +37,7 @@ type PipelineMetadataDescription struct {
 	ClonePVCName      string
 	RestorePVCName    string
 	ResticSnapshotID  string
+	RestoreRequest    string
 	RepositoryRequest string
 	RepositoryImage   string
 	RepositoryScope   string
@@ -191,6 +192,11 @@ func describeJob(job *batchv1.Job, credentialIssue string) PipelineResourceDescr
 			}
 		}
 	}
+	if metadata.Stage == pipeline.StageRestore {
+		if actual, expected := job.Spec.Template.Annotations[AnnotationRestoreRequest], job.Annotations[AnnotationRestoreRequest]; actual != expected {
+			issues = append(issues, fmt.Sprintf("Pod template annotation %s=%q, expected Job annotation value %q", AnnotationRestoreRequest, actual, expected))
+		}
+	}
 
 	complete, succeeded := JobCompletion(job.Status)
 	runner := &RunnerDescription{
@@ -309,6 +315,7 @@ func describePipelineMetadata(object metav1.Object) (PipelineMetadataDescription
 		Operation: pipeline.Operation(labels[LabelOperation]), Stage: pipeline.Stage(labels[LabelStage]),
 		SnapshotName: snapshotName, ClonePVCName: clonePVCName,
 		RestorePVCName: restorePVCName, ResticSnapshotID: resticSnapshotID,
+		RestoreRequest:    annotations[AnnotationRestoreRequest],
 		RepositoryRequest: annotations[AnnotationRepositoryStateInput],
 		RepositoryImage:   annotations[AnnotationRepositoryStateImage],
 		RepositoryScope:   annotations[AnnotationRepositoryScope],
@@ -317,7 +324,7 @@ func describePipelineMetadata(object metav1.Object) (PipelineMetadataDescription
 
 func isRepositoryStateStage(stage pipeline.Stage) bool {
 	switch stage {
-	case pipeline.StageRepositoryInspect, pipeline.StageRepositoryInit, pipeline.StageRepositoryCommit, pipeline.StageRetention:
+	case pipeline.StageRepositoryInspect, pipeline.StageRepositoryInit, pipeline.StageRepositoryCommit, pipeline.StageRepositoryRestoreResolve, pipeline.StageRepositoryRestoreValidate, pipeline.StageRetention:
 		return true
 	default:
 		return false

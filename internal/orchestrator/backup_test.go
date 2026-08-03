@@ -368,6 +368,9 @@ func TestReconcileBackupRequiresCompleteCommittedHistoryAgreement(t *testing.T) 
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("reconcileBackup error = %v, want mismatch containing %q", err, test.want)
 			}
+			if !strings.Contains(err.Error(), attemptNeedsAttention) {
+				t.Fatalf("reconcileBackup error = %v, want NeedsAttention marker", err)
+			}
 			updated, getErr := typed.CoreV1().PersistentVolumeClaims(source.Namespace).Get(context.Background(), source.Name, metav1.GetOptions{})
 			if getErr != nil {
 				t.Fatal(getErr)
@@ -467,6 +470,41 @@ func TestReconcileBackupRequiresCompleteCommittedHistoryAgreement(t *testing.T) 
 			t.Fatalf("carried-forward verification mismatch was not detected: %v", mismatches)
 		}
 	})
+}
+
+func TestSuccessfulRestoreBaselineFailsClosedForUnrevalidatedNonHEADSelection(t *testing.T) {
+	t.Parallel()
+
+	requestID := "20260803t120000.000000000z-0123456789abcdef"
+	headSnapshot := strings.Repeat("a", 64)
+	selectedSnapshot := strings.Repeat("b", 64)
+	timestamp := "2026-08-03T12:30:00Z"
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps", Annotations: map[string]string{
+		lastAttemptAtAnnotation: timestamp, lastAttemptStatusAnnotation: attemptSucceeded,
+		lastAttemptOperationAnnotation: string(pipeline.OperationRestore), lastAttemptPipelineAnnotation: requestID,
+		lastRestoreTimestampAnnotation: timestamp, lastRestoreStatusAnnotation: attemptSucceeded,
+		lastRestoreOperationAnnotation: string(pipeline.OperationRestore), lastRestoreRequestIDAnnotation: requestID,
+		lastRestoreSelectionKindAnnotation:   string(repositorystate.RestoreSelectorExplicitSnapshot),
+		lastRestoreRepositoryScopeAnnotation: "homelab-primary", lastRestoreRepositoryIDAnnotation: strings.Repeat("c", 64),
+		lastRestoreHEADGenerationAnnotation: "1", lastRestoreCommitAnnotation: requestID,
+		lastRestoreCommitSHA256Annotation: strings.Repeat("d", 64), lastRestoreHEADSnapshotAnnotation: headSnapshot,
+		lastRestoreSnapshotAnnotation: selectedSnapshot,
+	}}}
+	inspection := restic.RunnerResult{
+		RepositoryScope: "homelab-primary", Namespace: pvc.Namespace, PVC: pvc.Name,
+		RepositoryID: strings.Repeat("c", 64), HEADGeneration: 1, CommitID: requestID,
+		CommitSHA256: strings.Repeat("d", 64), SnapshotID: headSnapshot,
+	}
+	mismatches := validateSuccessfulRestoreBaseline(pvc, inspection, "homelab-primary")
+	if !strings.Contains(strings.Join(mismatches, "; "), "has not been revalidated") {
+		t.Fatalf("non-HEAD restore baseline mismatches = %v, want fail-closed selected-snapshot validation", mismatches)
+	}
+
+	pvc.Annotations[lastRestoreSelectionKindAnnotation] = string(repositorystate.RestoreSelectorHEAD)
+	pvc.Annotations[lastRestoreSnapshotAnnotation] = headSnapshot
+	if mismatches := validateSuccessfulRestoreBaseline(pvc, inspection, "homelab-primary"); len(mismatches) != 0 {
+		t.Fatalf("matching HEAD restore baseline rejected: %v", mismatches)
+	}
 }
 
 func committedHistoryFixture(t *testing.T, currentPipeline, committedPipeline, snapshotID, repositoryID, commitHash, verificationAt string, annotations map[string]string) (*Orchestrator, *corev1.PersistentVolumeClaim, pipeline.State, *fake.Clientset, *dynamicfake.FakeDynamicClient) {

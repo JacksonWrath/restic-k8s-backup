@@ -463,9 +463,9 @@ type restoreDiscoveryFixture struct {
 func newRestoreDiscoveryFixture(t *testing.T) *restoreDiscoveryFixture {
 	t.Helper()
 	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore}
-	selector := "abc123"
-	restoreJob := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: selector}, selector)
+	identity := pipeline.Identity{SourcePVC: source.Name, PipelineID: restoreTestRequestID, Operation: pipeline.OperationRestore}
+	selector := strings.Repeat("a", 64)
+	restoreJob := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: selector, RepositoryScope: "homelab-primary"}, selector)
 	secret, err := kube.BuildRunnerCredentialSecret(source.Namespace, "password")
 	if err != nil {
 		t.Fatal(err)
@@ -479,8 +479,12 @@ func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeli
 		Name: "job-" + string(stage), Namespace: "apps", Image: "restic:old-but-compatible",
 		Metadata: kube.MetadataBuilder{}.Build(identity, stage, relationships), TargetPVC: identity.SourcePVC,
 	}
-	if stage == pipeline.StageBackup || stage == pipeline.StageVerification {
+	if stage == pipeline.StageBackup || stage == pipeline.StageVerification || stage == pipeline.StageRestore || stage == pipeline.StageBootstrapProbe {
 		common.RepositoryScope, common.RepositoryLayout = "homelab-primary", repository.LayoutV2
+		if common.Metadata.Annotations == nil {
+			common.Metadata.Annotations = map[string]string{}
+		}
+		common.Metadata.Annotations[kube.AnnotationRepositoryScope] = "homelab-primary"
 	}
 	var job *batchv1.Job
 	var err error
@@ -490,7 +494,9 @@ func buildDiscoveryRunner(t *testing.T, identity pipeline.Identity, stage pipeli
 	case pipeline.StageVerification:
 		job, err = restic.BuildVerificationJob(restic.VerificationJob{RunnerJob: common, ClonePVCName: relationships.ClonePVCName, VerificationPVCName: relationships.RestorePVCName, ResticSnapshotID: selector})
 	case pipeline.StageRestore:
-		job, err = restic.BuildRestoreJob(restic.RestoreJob{RunnerJob: common, ResticSnapshotID: selector})
+		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: identity.SourcePVC, Namespace: common.Namespace}}
+		durable := testRestoreRequest(t, pvc, identity, selector)
+		job, err = restic.BuildRestoreJob(restic.RestoreJob{RunnerJob: common, ResticSnapshotID: selector, CanonicalRequest: testCanonicalRestoreRequest(t, durable)})
 	case pipeline.StageBootstrapProbe:
 		job, err = restic.BuildBootstrapProbeJob(restic.BootstrapProbeJob{RunnerJob: common})
 	default:

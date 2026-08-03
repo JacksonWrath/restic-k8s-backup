@@ -72,6 +72,27 @@ func (c *Client) GetPVC(ctx context.Context, namespace, name string) (*corev1.Pe
 	return c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
+// AssertPVCNotMountedByActivePod rejects every non-terminal Pod that mounts
+// the claim. A terminating Pod remains active: it can still write to the
+// volume until Kubernetes reports a terminal phase.
+func (c *Client) AssertPVCNotMountedByActivePod(ctx context.Context, namespace, claimName string) error {
+	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list Pods before restore target-use check: %w", err)
+	}
+	for _, pod := range pods.Items {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, volume := range pod.Spec.Volumes {
+			if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == claimName {
+				return fmt.Errorf("non-terminal Pod %s mounts restore target PVC %s", pod.Name, claimName)
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Client) ListPVs(ctx context.Context, selector string) (*corev1.PersistentVolumeList, error) {
 	items, err := c.typed.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {

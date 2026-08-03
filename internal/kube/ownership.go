@@ -88,12 +88,12 @@ func validateExpectedMetadata(actual, expected metav1.Object) error {
 		return err
 	}
 
-	for _, key := range []string{LabelSnapshotName, LabelClonePVCName, LabelRestorePVCName} {
+	for _, key := range []string{LabelSnapshotName, LabelClonePVCName, LabelRestorePVCName, LabelResticSnapshotID} {
 		if value := labels[key]; value != "" && actual.GetLabels()[key] != value {
 			return fmt.Errorf("resource %s has %s=%q, expected %q", actual.GetName(), key, actual.GetLabels()[key], value)
 		}
 	}
-	for _, key := range []string{AnnotationSnapshotName, AnnotationClonePVCName, AnnotationRestorePVCName} {
+	for _, key := range []string{AnnotationSnapshotName, AnnotationClonePVCName, AnnotationRestorePVCName, AnnotationResticSnapshotID, AnnotationRepositoryScope, AnnotationRestoreRequest} {
 		if value := expected.GetAnnotations()[key]; value != "" && actual.GetAnnotations()[key] != value {
 			return fmt.Errorf("resource %s has %s=%q, expected %q", actual.GetName(), key, actual.GetAnnotations()[key], value)
 		}

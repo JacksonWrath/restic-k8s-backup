@@ -151,6 +151,66 @@ func validateCommittedHistoryAgreement(pvc *corev1.PersistentVolumeClaim, result
 	return uniqueStrings(mismatches)
 }
 
+// validateSuccessfulRestoreBaseline is deliberately separate from accepted
+// backup finalization: a restore proves a safe source baseline, not that it
+// created a new accepted backup.
+func validateSuccessfulRestoreBaseline(pvc *corev1.PersistentVolumeClaim, result restic.RunnerResult, expectedScope string) []string {
+	if pvc == nil || pvc.Annotations == nil {
+		return []string{"source PVC has no successful restore baseline"}
+	}
+	a := pvc.Annotations
+	var mismatches []string
+	compare := func(key, got, want string) {
+		if strings.TrimSpace(got) != want {
+			mismatches = append(mismatches, fmt.Sprintf("%s is %q, expected %q", key, got, want))
+		}
+	}
+	compare(lastRestoreStatusAnnotation, a[lastRestoreStatusAnnotation], attemptSucceeded)
+	compare(lastAttemptStatusAnnotation, a[lastAttemptStatusAnnotation], attemptSucceeded)
+	compare(lastAttemptOperationAnnotation, a[lastAttemptOperationAnnotation], a[lastRestoreOperationAnnotation])
+	compare(lastAttemptPipelineAnnotation, a[lastAttemptPipelineAnnotation], a[lastRestoreRequestIDAnnotation])
+	compare(lastRestoreRepositoryScopeAnnotation, a[lastRestoreRepositoryScopeAnnotation], expectedScope)
+	compare(lastRestoreRepositoryIDAnnotation, a[lastRestoreRepositoryIDAnnotation], result.RepositoryID)
+	compare(lastRestoreHEADGenerationAnnotation, a[lastRestoreHEADGenerationAnnotation], fmt.Sprintf("%d", result.HEADGeneration))
+	compare(lastRestoreCommitAnnotation, a[lastRestoreCommitAnnotation], result.CommitID)
+	compare(lastRestoreCommitSHA256Annotation, a[lastRestoreCommitSHA256Annotation], result.CommitSHA256)
+	compare(lastRestoreHEADSnapshotAnnotation, a[lastRestoreHEADSnapshotAnnotation], result.SnapshotID)
+	compare("repository HEAD scope", result.RepositoryScope, expectedScope)
+	compare("repository HEAD namespace", result.Namespace, pvc.Namespace)
+	compare("repository HEAD PVC", result.PVC, pvc.Name)
+	requestID := strings.TrimSpace(a[lastRestoreRequestIDAnnotation])
+	if err := repository.ValidatePipelineID(requestID); err != nil {
+		mismatches = append(mismatches, fmt.Sprintf("%s is invalid: %v", lastRestoreRequestIDAnnotation, err))
+	}
+	operation := pipeline.Operation(strings.TrimSpace(a[lastRestoreOperationAnnotation]))
+	if operation != pipeline.OperationRestore && operation != pipeline.OperationBootstrapRestore {
+		mismatches = append(mismatches, fmt.Sprintf("%s is invalid: %q", lastRestoreOperationAnnotation, operation))
+	}
+	selectionKind := repositorystate.RestoreSelectorKind(strings.TrimSpace(a[lastRestoreSelectionKindAnnotation]))
+	if selectionKind != repositorystate.RestoreSelectorHEAD && selectionKind != repositorystate.RestoreSelectorExplicitSnapshot {
+		mismatches = append(mismatches, fmt.Sprintf("%s is invalid: %q", lastRestoreSelectionKindAnnotation, selectionKind))
+	}
+	restoredSnapshot := strings.TrimSpace(a[lastRestoreSnapshotAnnotation])
+	if err := repository.ValidateFullResticID("restored source baseline snapshot", restoredSnapshot); err != nil {
+		mismatches = append(mismatches, fmt.Sprintf("%s is invalid: %v", lastRestoreSnapshotAnnotation, err))
+	}
+	if selectionKind == repositorystate.RestoreSelectorHEAD && restoredSnapshot != result.SnapshotID {
+		mismatches = append(mismatches, "HEAD restore baseline does not select the current exact HEAD snapshot")
+	}
+	if selectionKind == repositorystate.RestoreSelectorExplicitSnapshot && restoredSnapshot != result.SnapshotID {
+		mismatches = append(mismatches, "non-HEAD restore baseline selected snapshot has not been revalidated by repository inspection")
+	}
+	if operation == pipeline.OperationBootstrapRestore && selectionKind != repositorystate.RestoreSelectorHEAD {
+		mismatches = append(mismatches, "bootstrap restore baseline must select HEAD")
+	}
+	if timestamp := strings.TrimSpace(a[lastRestoreTimestampAnnotation]); timestamp == "" || timestamp != strings.TrimSpace(a[lastAttemptAtAnnotation]) {
+		mismatches = append(mismatches, "restore baseline timestamps are missing or contradictory")
+	} else if err := repository.Timestamp(timestamp).Validate(); err != nil {
+		mismatches = append(mismatches, fmt.Sprintf("%s is invalid: %v", lastRestoreTimestampAnnotation, err))
+	}
+	return uniqueStrings(mismatches)
+}
+
 func uniqueStrings(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	result := make([]string, 0, len(values))

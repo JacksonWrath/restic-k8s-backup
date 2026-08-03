@@ -88,7 +88,7 @@ func ValidateDiscoveredRunner(runner *kube.RunnerDescription, contract Discovere
 	issues = append(issues, validateLiteralEnvironment(environment, "TARGET_NS", contract.Namespace)...)
 	issues = append(issues, validateLiteralEnvironment(environment, "TARGET_PVC", contract.SourcePVCName)...)
 	repositoryPath := stageContract.environment.repositoryMountPath + "/" + contract.Namespace + "-" + contract.SourcePVCName
-	if contract.Stage == pipeline.StageBackup || contract.Stage == pipeline.StageVerification {
+	if contract.Stage == pipeline.StageBackup || contract.Stage == pipeline.StageVerification || contract.Stage == pipeline.StageRestore || contract.Stage == pipeline.StageBootstrapProbe {
 		source := repository.Source{Scope: repository.Scope(contract.RepositoryScope), Namespace: contract.Namespace, PVC: contract.SourcePVCName}
 		paths, err := repository.Resolve(stageContract.environment.repositoryMountPath, source, repository.LayoutV2)
 		if err != nil {

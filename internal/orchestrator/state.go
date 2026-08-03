@@ -3,10 +3,10 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
@@ -138,7 +138,7 @@ func durableFinalizationRecord(pvc *corev1.PersistentVolumeClaim) *pipeline.Fina
 				}
 			}
 		}
-	case pipeline.IsRestoreOperation(record.Operation):
+	case pipeline.IsRestoreOperation(record.Operation) && (record.Status == pipeline.FinalizationSucceeded || record.Status == pipeline.FinalizationFailed):
 		if annotations[lastRestoreStatusAnnotation] != string(record.Status) {
 			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is %q, expected %q", lastRestoreStatusAnnotation, annotations[lastRestoreStatusAnnotation], record.Status))
 		}
@@ -150,8 +150,54 @@ func durableFinalizationRecord(pvc *corev1.PersistentVolumeClaim) *pipeline.Fina
 		} else if annotations[lastRestoreTimestampAnnotation] != annotations[lastAttemptAtAnnotation] {
 			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s does not match %s", lastRestoreTimestampAnnotation, lastAttemptAtAnnotation))
 		}
+		record.RestoreRequestID = strings.TrimSpace(annotations[lastRestoreRequestIDAnnotation])
+		record.RestoreSelectionKind = strings.TrimSpace(annotations[lastRestoreSelectionKindAnnotation])
+		record.RepositoryScope = strings.TrimSpace(annotations[lastRestoreRepositoryScopeAnnotation])
+		record.RestoreRepositoryID = strings.TrimSpace(annotations[lastRestoreRepositoryIDAnnotation])
+		record.RestoreHEADGeneration = strings.TrimSpace(annotations[lastRestoreHEADGenerationAnnotation])
+		record.CommitID = strings.TrimSpace(annotations[lastRestoreCommitAnnotation])
+		record.RestoreCommitSHA256 = strings.TrimSpace(annotations[lastRestoreCommitSHA256Annotation])
+		record.RestoreHEADSnapshotID = strings.TrimSpace(annotations[lastRestoreHEADSnapshotAnnotation])
+		record.ResticSnapshotID = strings.TrimSpace(annotations[lastRestoreSnapshotAnnotation])
+		if record.RestoreRequestID != record.PipelineID {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s does not match %s", lastRestoreRequestIDAnnotation, lastAttemptPipelineAnnotation))
+		}
+		if record.RestoreSelectionKind != string(repositorystate.RestoreSelectorHEAD) && record.RestoreSelectionKind != string(repositorystate.RestoreSelectorExplicitSnapshot) {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %q", lastRestoreSelectionKindAnnotation, record.RestoreSelectionKind))
+		}
+		if record.Operation == pipeline.OperationBootstrapRestore && record.RestoreSelectionKind != string(repositorystate.RestoreSelectorHEAD) {
+			record.ValidationIssues = append(record.ValidationIssues, "bootstrap restore finalization must select HEAD")
+		}
+		if _, err := repository.ParseScope(record.RepositoryScope); err != nil {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastRestoreRepositoryScopeAnnotation, err))
+		}
+		for field, value := range map[string]string{
+			lastRestoreRepositoryIDAnnotation: record.RestoreRepositoryID,
+			lastRestoreCommitSHA256Annotation: record.RestoreCommitSHA256,
+			lastRestoreHEADSnapshotAnnotation: record.RestoreHEADSnapshotID,
+			lastRestoreSnapshotAnnotation:     record.ResticSnapshotID,
+		} {
+			if err := repository.ValidateFullResticID(field, value); err != nil {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", field, err))
+			}
+		}
+		if generation, err := strconv.ParseUint(record.RestoreHEADGeneration, 10, 64); err != nil || generation == 0 || strconv.FormatUint(generation, 10) != record.RestoreHEADGeneration {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is not a canonical positive integer", lastRestoreHEADGenerationAnnotation))
+		}
+		if err := repository.ValidateCommitID(record.CommitID); err != nil {
+			record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastRestoreCommitAnnotation, err))
+		}
+		if record.RestoreSelectionKind == string(repositorystate.RestoreSelectorHEAD) && record.RestoreHEADSnapshotID != record.ResticSnapshotID {
+			record.ValidationIssues = append(record.ValidationIssues, "HEAD restore finalization selected a non-HEAD snapshot")
+		}
 		if record.Status == pipeline.FinalizationSucceeded {
-			record.ResticSnapshotID = strings.TrimSpace(annotations[lastRestoreSnapshotAnnotation])
+			if _, found := annotations[lastRestoreErrorAnnotation]; found {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("successful restore retains %s", lastRestoreErrorAnnotation))
+			}
+		} else if record.Status == pipeline.FinalizationFailed {
+			if err := repository.ValidateBoundedError("restore error", strings.TrimSpace(annotations[lastRestoreErrorAnnotation])); err != nil {
+				record.ValidationIssues = append(record.ValidationIssues, fmt.Sprintf("%s is invalid: %v", lastRestoreErrorAnnotation, err))
+			}
 		}
 	}
 	if record.Status == pipeline.FinalizationSucceeded && record.ResticSnapshotID == "" && (record.Operation == pipeline.OperationBackup || pipeline.IsRestoreOperation(record.Operation)) {
@@ -173,6 +219,7 @@ func observedResource(description kube.PipelineResourceDescription, namespace st
 		ClonePVCName:      metadata.ClonePVCName,
 		RestorePVCName:    metadata.RestorePVCName,
 		ResticSnapshotID:  metadata.ResticSnapshotID,
+		RestoreRequest:    metadata.RestoreRequest,
 		RepositoryRequest: metadata.RepositoryRequest,
 		Deleting:          description.Deleting,
 		ValidationIssues:  append([]string(nil), description.ValidationIssues...),
@@ -199,8 +246,17 @@ func observedResource(description kube.PipelineResourceDescription, namespace st
 			RepositoryScope: metadata.RepositoryScope,
 		})...)
 		if metadata.Stage == pipeline.StageRestore {
-			if err := config.ValidateRestoreSelector(metadata.SnapshotName); err != nil {
-				resource.ValidationIssues = append(resource.ValidationIssues, fmt.Sprintf("restore selector %q is invalid: %v", metadata.SnapshotName, err))
+			if err := repository.ValidateFullResticID("restore snapshot ID", metadata.SnapshotName); err != nil {
+				resource.ValidationIssues = append(resource.ValidationIssues, fmt.Sprintf("restore snapshot %q is invalid: %v", metadata.SnapshotName, err))
+			}
+			request, err := repositorystate.ParseRestoreRequest([]byte(metadata.RestoreRequest))
+			if err != nil {
+				resource.ValidationIssues = append(resource.ValidationIssues, fmt.Sprintf("parse canonical restore request: %v", err))
+			} else {
+				expectedSource := repository.Source{Scope: repository.Scope(metadata.RepositoryScope), Namespace: namespace, PVC: metadata.SourcePVC}
+				if request.RequestID != metadata.PipelineID || request.Operation != metadata.Operation || request.Source() != expectedSource || request.SnapshotID != metadata.SnapshotName {
+					resource.ValidationIssues = append(resource.ValidationIssues, "canonical restore request disagrees with Job workflow metadata")
+				}
 			}
 		}
 		if metadata.Stage == pipeline.StageRepositoryCommit && metadata.RepositoryRequest != "" {

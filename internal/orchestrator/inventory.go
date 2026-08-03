@@ -166,6 +166,8 @@ func activeRunnerJobName(state pipeline.State) string {
 	case pipeline.PhaseRepositoryInspectActive,
 		pipeline.PhaseRepositoryInitActive,
 		pipeline.PhaseRepositoryCommitActive,
+		pipeline.PhaseRepositoryRestoreResolveActive,
+		pipeline.PhaseRepositoryRestoreValidateActive,
 		pipeline.PhaseRetentionActive:
 		return artifacts.RepositoryJob
 	default:

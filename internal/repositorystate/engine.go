@@ -82,6 +82,10 @@ func (e *Engine) Run(ctx context.Context) (Result, error) {
 		result, err = e.retention(ctx)
 	case OperationRetentionDiscover:
 		result, err = e.retentionDiscover(ctx)
+	case OperationRestoreResolve:
+		result, err = e.restoreResolve(ctx)
+	case OperationRestoreValidate:
+		result, err = e.restoreValidate(ctx)
 	default:
 		err = fmt.Errorf("unsupported repository-state operation %q", e.config.Request.Operation)
 	}
@@ -101,6 +105,144 @@ func (e *Engine) Run(ctx context.Context) (Result, error) {
 	result.Namespace = e.config.Request.Namespace
 	result.PVC = e.config.Request.PVC
 	return result, nil
+}
+
+func (e *Engine) restoreResolve(ctx context.Context) (Result, error) {
+	stage := e.config.Request.Operation.Stage()
+	state, err := e.inspectState(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	switch state.status {
+	case StatusRepositoryMissing, StatusInitialized:
+		return Result{Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeNoOp, RepositoryStatus: StatusRepositoryMissing}, nil
+	case StatusRepositoryStateMissing:
+		return Result{Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeNeedsAttention, RepositoryStatus: StatusRepositoryStateMissing}, nil
+	case StatusCommitted:
+	default:
+		return Result{}, fmt.Errorf("unsupported restore repository status %q", state.status)
+	}
+
+	restore := e.config.Request.Restore
+	selectedID := state.head.SnapshotID
+	if restore.SelectorKind == RestoreSelectorExplicitSnapshot {
+		tags, err := repository.SnapshotSourceTags(e.config.Request.Source())
+		if err != nil {
+			return Result{}, err
+		}
+		snapshots, err := e.config.Restic.SnapshotsByTags(ctx, e.paths.Repository, tags)
+		if err != nil {
+			return Result{}, fmt.Errorf("list complete typed restore snapshot set: %w", err)
+		}
+		matches := make([]string, 0, 1)
+		seen := make(map[string]struct{}, len(snapshots))
+		for _, snapshot := range snapshots {
+			if err := repository.ValidateFullResticID("restore candidate snapshot ID", snapshot.ID); err != nil {
+				return Result{}, err
+			}
+			if _, found := seen[snapshot.ID]; found {
+				return Result{}, fmt.Errorf("typed restore snapshot listing contains duplicate full ID %q", snapshot.ID)
+			}
+			seen[snapshot.ID] = struct{}{}
+			if err := repository.ValidateRetentionSnapshotTags(snapshot.Tags, e.config.Request.Source()); err != nil {
+				return Result{}, fmt.Errorf("restore candidate snapshot %s has invalid typed identity: %w", snapshot.ID, err)
+			}
+			if strings.HasPrefix(snapshot.ID, restore.RequestedSelector) {
+				matches = append(matches, snapshot.ID)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			return restoreSelectionAttention(stage, StatusRestoreSnapshotMissing, *restore, "no typed source snapshot matches the requested hexadecimal selector"), nil
+		case 1:
+			selectedID = matches[0]
+		default:
+			return restoreSelectionAttention(stage, StatusRestoreSelectorAmbiguous, *restore, "multiple typed source snapshots match the requested hexadecimal selector"), nil
+		}
+	}
+
+	result := Result{Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, RepositoryStatus: StatusRestoreResolved}
+	addRestoreProof(&result, state, selectedID, *restore)
+	return result, nil
+}
+
+func (e *Engine) restoreValidate(ctx context.Context) (Result, error) {
+	stage := e.config.Request.Operation.Stage()
+	restore := e.config.Request.Restore
+	durable, err := ParseRestoreRequest([]byte(*restore.CanonicalRequest))
+	if err != nil {
+		return Result{}, err
+	}
+	state, err := e.inspectState(ctx)
+	if err != nil {
+		return restoreSelectionAttention(stage, StatusRestoreValidationFailed, *restore, err.Error()), nil
+	}
+	switch state.status {
+	case StatusRepositoryMissing, StatusInitialized:
+		return Result{Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeNoOp, RepositoryStatus: StatusRepositoryMissing}, nil
+	case StatusRepositoryStateMissing:
+		return Result{Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeNeedsAttention, RepositoryStatus: StatusRepositoryStateMissing}, nil
+	case StatusCommitted:
+	default:
+		return Result{}, fmt.Errorf("unsupported restore validation repository status %q", state.status)
+	}
+
+	var mismatches []string
+	compare := func(name, got, want string) {
+		if got != want {
+			mismatches = append(mismatches, fmt.Sprintf("%s changed from %q to %q", name, want, got))
+		}
+	}
+	compare("repository ID", state.repositoryID, durable.RepositoryID)
+	if state.head.Generation != durable.HEADGeneration {
+		mismatches = append(mismatches, fmt.Sprintf("HEAD generation changed from %d to %d", durable.HEADGeneration, state.head.Generation))
+	}
+	compare("HEAD commit", state.head.CommitID, durable.CommitID)
+	compare("HEAD commit SHA-256", state.head.CommitSHA256, durable.CommitSHA256)
+	compare("HEAD snapshot", state.head.SnapshotID, durable.HEADSnapshotID)
+	if err := e.validateRestoreSnapshot(ctx, durable.SnapshotID); err != nil {
+		mismatches = append(mismatches, err.Error())
+	}
+	if len(mismatches) > 0 {
+		return restoreSelectionAttention(stage, StatusRestoreValidationFailed, *restore, strings.Join(mismatches, "; ")), nil
+	}
+
+	result := Result{Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeSucceeded, RepositoryStatus: StatusRestoreValidated}
+	addRestoreProof(&result, state, durable.SnapshotID, *restore)
+	return result, nil
+}
+
+func (e *Engine) validateRestoreSnapshot(ctx context.Context, snapshotID string) error {
+	snapshots, err := e.config.Restic.Snapshots(ctx, e.paths.Repository, snapshotID)
+	if err != nil {
+		return fmt.Errorf("revalidate selected restore snapshot: %w", err)
+	}
+	if len(snapshots) != 1 || snapshots[0].ID != snapshotID {
+		return fmt.Errorf("selected restore snapshot %q is no longer exactly discoverable", snapshotID)
+	}
+	if err := repository.ValidateRetentionSnapshotTags(snapshots[0].Tags, e.config.Request.Source()); err != nil {
+		return fmt.Errorf("selected restore snapshot %q has invalid typed identity: %w", snapshotID, err)
+	}
+	return nil
+}
+
+func restoreSelectionAttention(stage pipeline.Stage, status Status, restore RestoreInput, detail string) Result {
+	return Result{
+		Version: ResultVersion, Stage: stage, Outcome: pipeline.OutcomeNeedsAttention, RepositoryStatus: status,
+		RestoreSelectorKind: restore.SelectorKind, RequestedSelector: restore.RequestedSelector,
+		Detail: boundedDetail(detail),
+	}
+}
+
+func addRestoreProof(result *Result, state inspectedState, selectedID string, restore RestoreInput) {
+	result.RepositoryID = state.repositoryID
+	result.HEADGeneration = state.head.Generation
+	result.CommitID = state.head.CommitID
+	result.CommitSHA256 = state.head.CommitSHA256
+	result.HEADSnapshotID = state.head.SnapshotID
+	result.SnapshotID = selectedID
+	result.RestoreSelectorKind = restore.SelectorKind
+	result.RequestedSelector = restore.RequestedSelector
 }
 
 func (e *Engine) inspect(ctx context.Context) (Result, error) {

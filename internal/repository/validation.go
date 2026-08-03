@@ -152,6 +152,11 @@ func validatePrintable(kind, value string, min, max int) error {
 	return nil
 }
 
+// ValidateBoundedError applies the public durable-result error-text contract.
+func ValidateBoundedError(kind, value string) error {
+	return validatePrintable(kind, value, 1, MaxMaintenanceError)
+}
+
 func validateOptionalPipelineID(value *string) error {
 	if value == nil {
 		return nil

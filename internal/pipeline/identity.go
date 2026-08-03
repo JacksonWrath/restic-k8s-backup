@@ -25,19 +25,21 @@ func IsRestoreOperation(operation Operation) bool {
 type Stage string
 
 const (
-	StageSnapshot           Stage = "snapshot"
-	StageClone              Stage = "clone"
-	StageBackup             Stage = "backup"
-	StageVerificationVolume Stage = "verify-restore"
-	StageVerification       Stage = "verify"
-	StageRestore            Stage = "restore"
-	StageBootstrapProbe     Stage = "bootstrap-probe"
-	StageRepositoryInspect  Stage = "repository-inspect"
-	StageRepositoryInit     Stage = "repository-initialize"
-	StageRepositoryCommit   Stage = "repository-commit"
-	StageRetention          Stage = "retention"
-	StageNFS                Stage = "nfs"
-	StageCredentials        Stage = "credentials"
+	StageSnapshot                  Stage = "snapshot"
+	StageClone                     Stage = "clone"
+	StageBackup                    Stage = "backup"
+	StageVerificationVolume        Stage = "verify-restore"
+	StageVerification              Stage = "verify"
+	StageRestore                   Stage = "restore"
+	StageBootstrapProbe            Stage = "bootstrap-probe"
+	StageRepositoryInspect         Stage = "repository-inspect"
+	StageRepositoryInit            Stage = "repository-initialize"
+	StageRepositoryCommit          Stage = "repository-commit"
+	StageRepositoryRestoreResolve  Stage = "repository-restore-resolve"
+	StageRepositoryRestoreValidate Stage = "repository-restore-validate"
+	StageRetention                 Stage = "retention"
+	StageNFS                       Stage = "nfs"
+	StageCredentials               Stage = "credentials"
 )
 
 type Outcome string

@@ -33,7 +33,7 @@ identifies the current code boundary. The Phase 4-6 decision audit is recorded i
 | 2 | Add structured repository-state runner support | Complete |
 | 3 | Separate candidate backup, verification, and repository commit | Complete |
 | 4 | Execute safe post-acceptance retention | Complete |
-| 5 | Restore exact committed snapshots after cluster-state loss | Not started |
+| 5 | Restore exact committed snapshots after cluster-state loss | In progress |
 | 6 | Complete integrated fault testing and operational documentation | Not started |
 
 Allowed tracking values are `Not started`, `In progress`, `Blocked`, and

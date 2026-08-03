@@ -12,6 +12,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
+	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,31 +23,65 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
+const restoreTestSnapshotID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const restoreTestRequestID = "20260803t120000.000000000z-0123456789abcdef"
+const restoreTestRetryID = "20260803t130000.000000000z-fedcba9876543210"
+
+func testRestoreRequest(t *testing.T, pvc *corev1.PersistentVolumeClaim, identity pipeline.Identity, snapshotID string) repositorystate.RestoreRequest {
+	t.Helper()
+	request := repositorystate.RestoreRequest{
+		Version: repositorystate.RestoreRequestVersion, RequestID: identity.PipelineID, Operation: identity.Operation,
+		SelectorKind: repositorystate.RestoreSelectorHEAD, RequestedSelector: "latest",
+		RepositoryScope: "homelab-primary", Namespace: pvc.Namespace, PVC: pvc.Name,
+		RepositoryID: strings.Repeat("b", 64), HEADGeneration: 1, CommitID: restoreTestRequestID,
+		CommitSHA256: strings.Repeat("c", 64), HEADSnapshotID: snapshotID, SnapshotID: snapshotID,
+	}
+	if identity.Operation == pipeline.OperationRestore {
+		request.RequestedSelector = "latest"
+	}
+	if _, err := repositorystate.MarshalRestoreRequest(request); err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func testCanonicalRestoreRequest(t *testing.T, request repositorystate.RestoreRequest) string {
+	t.Helper()
+	canonical, err := repositorystate.MarshalRestoreRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(canonical)
+}
+
 func TestRestoreFinalizationDoesNotStampBackupSuccess(t *testing.T) {
 	t.Parallel()
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: restoreTestRequestID, Operation: pipeline.OperationBootstrapRestore}
+	durable := testRestoreRequest(t, pvc, identity, restoreTestSnapshotID)
+	pvc.Annotations = map[string]string{
+		restoreRequestAnnotation: testCanonicalRestoreRequest(t, durable), restoreRequestIDAnnotation: identity.PipelineID,
+	}
 	client := fake.NewSimpleClientset(pvc)
 	o := &Orchestrator{
 		kubeClient: kube.NewClient(client, nil),
+		config:     config.Config{RepositoryScope: "homelab-primary"},
 		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	state, err := pipeline.Ready(pipeline.Identity{
-		SourcePVC: pvc.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationBootstrapRestore,
-	})
+	state, err := pipeline.Ready(identity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := restic.RunnerResult{SnapshotID: "restic-snapshot-id", Outcome: pipeline.OutcomeSucceeded}
-	if err := o.persistRestoreAttempt(context.Background(), pvc, state, result, true); err != nil {
-		t.Fatalf("persistRestoreAttempt returned error: %v", err)
+	if err := o.persistValidatedRestoreAttempt(context.Background(), pvc, state, durable); err != nil {
+		t.Fatalf("persistValidatedRestoreAttempt returned error: %v", err)
 	}
 
 	updated, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Annotations[lastRestoreSnapshotAnnotation] != result.SnapshotID || updated.Annotations[lastRestoreStatusAnnotation] != attemptSucceeded {
+	if updated.Annotations[lastRestoreSnapshotAnnotation] != durable.SnapshotID || updated.Annotations[lastRestoreStatusAnnotation] != attemptSucceeded {
 		t.Fatalf("restore result was not recorded separately: %#v", updated.Annotations)
 	}
 	for _, key := range []string{lastBackupAtAnnotation, lastBackupStatusAnnotation, lastBackupSnapshotAnnotation} {
@@ -56,41 +91,107 @@ func TestRestoreFinalizationDoesNotStampBackupSuccess(t *testing.T) {
 	}
 }
 
+func TestPendingRestoreRequestMustMatchTargetSourceAndRequestID(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name   string
+		mutate func(*repositorystate.RestoreRequest, map[string]string)
+		want   string
+	}{
+		{name: "source", mutate: func(request *repositorystate.RestoreRequest, _ map[string]string) { request.PVC = "other" }, want: "does not match target PVC"},
+		{name: "request ID annotation", mutate: func(_ *repositorystate.RestoreRequest, annotations map[string]string) {
+			annotations[restoreRequestIDAnnotation] = restoreTestRetryID
+		}, want: restoreRequestIDAnnotation},
+	} {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+			identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: restoreTestRequestID, Operation: pipeline.OperationRestore}
+			request := testRestoreRequest(t, pvc, identity, restoreTestSnapshotID)
+			annotations := map[string]string{restoreRequestIDAnnotation: identity.PipelineID, restoreTriggerAnnotation: request.RequestedSelector}
+			test.mutate(&request, annotations)
+			annotations[restoreRequestAnnotation] = testCanonicalRestoreRequest(t, request)
+			pvc.Annotations = annotations
+			client := fake.NewSimpleClientset(pvc)
+			o := &Orchestrator{kubeClient: kube.NewClient(client, nil), config: config.Config{RepositoryScope: "homelab-primary"}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			err := o.reconcilePVC(context.Background(), pvc, pipeline.Reconstruct(pvc.Name, false, nil))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("reconcilePVC error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestFailedRestoreCannotReplayWithoutFreshRequestID(t *testing.T) {
+	t.Parallel()
+
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: restoreTestRequestID, Operation: pipeline.OperationRestore}
+	request := testRestoreRequest(t, pvc, identity, restoreTestSnapshotID)
+	pvc.Annotations = map[string]string{
+		restoreRequestAnnotation: testCanonicalRestoreRequest(t, request), restoreRequestIDAnnotation: identity.PipelineID,
+		restoreTriggerAnnotation: request.RequestedSelector,
+	}
+	client := fake.NewSimpleClientset(pvc)
+	o := &Orchestrator{
+		kubeClient: kube.NewClient(client, nil), config: config.Config{RepositoryScope: "homelab-primary"},
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		identitySource: pipeline.IdentitySource{Now: func() time.Time { return time.Date(2026, 8, 3, 12, 30, 0, 0, time.UTC) }},
+	}
+	state, err := pipeline.Ready(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.persistRestoreFailure(context.Background(), pvc, state, restic.RunnerResult{}, "partial restore"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = o.reconcilePVC(context.Background(), updated, pipeline.Reconstruct(pvc.Name, false, nil))
+	if err == nil || !strings.Contains(err.Error(), "cannot replay automatically") || !strings.Contains(err.Error(), restoreRequestIDAnnotation) {
+		t.Fatalf("reconcilePVC error = %v, want fresh-request replay rejection", err)
+	}
+	jobs, err := client.BatchV1().Jobs(pvc.Namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("automatic replay created Jobs: %#v", jobs.Items)
+	}
+}
+
 func TestSuccessfulRestoreCleanupFailureReturnsErrorAndRestartsCleanupOnly(t *testing.T) {
 	t.Parallel()
 
 	o, typed, pvc, state := completedRestoreReconcileFixture(t, true)
+	durable, err := repositorystate.ParseRestoreRequest([]byte(pvc.Annotations[restoreRequestAnnotation]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.persistValidatedRestoreAttempt(context.Background(), pvc, state, durable); err != nil {
+		t.Fatal(err)
+	}
 	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("injected Pod cleanup failure")
 	})
 
-	err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{})
-	if err == nil || !strings.Contains(err.Error(), "clean up completed restore Job") || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
-		t.Fatalf("reconcileRestore error = %v, want surfaced cleanup failure", err)
-	}
 	updated, err := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Annotations[lastRestoreStatusAnnotation] != attemptSucceeded || updated.Annotations[lastRestoreSnapshotAnnotation] != "abc123" {
-		t.Fatalf("restore success was not durable before cleanup: %#v", updated.Annotations)
-	}
-
 	detected, err := o.detectPipelineState(context.Background(), updated)
 	if err != nil {
-		t.Fatalf("detectPipelineState after cleanup failure returned error: %v", err)
+		t.Fatal(err)
 	}
 	if detected.Phase() != pipeline.PhaseCleanupOnly {
-		t.Fatalf("restart phase = %q, want cleanup-only; reasons: %v", detected.Phase(), detected.Reasons())
+		t.Fatalf("restart phase = %q, want cleanup-only; reasons=%v", detected.Phase(), detected.Reasons())
 	}
-	actionStart := len(typed.Actions())
-	if err := o.reconcilePVC(context.Background(), updated, detected); err == nil || !strings.Contains(err.Error(), "resume cleanup") {
-		t.Fatalf("cleanup-only reconciliation error = %v, want repeated cleanup failure", err)
-	}
-	for _, action := range typed.Actions()[actionStart:] {
-		if action.GetVerb() == "create" {
-			t.Fatalf("cleanup-only restart created %s", action.GetResource().Resource)
-		}
+	if err := o.reconcilePVC(context.Background(), updated, detected); err == nil || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
+		t.Fatalf("cleanup-only reconciliation error = %v, want injected cleanup failure", err)
 	}
 }
 
@@ -98,8 +199,23 @@ func TestSuccessfulRestoreDeletesControlledPodBeforeJob(t *testing.T) {
 	t.Parallel()
 
 	o, typed, pvc, state := completedRestoreReconcileFixture(t, true)
-	if err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{}); err != nil {
-		t.Fatalf("reconcileRestore returned error: %v", err)
+	durable, err := repositorystate.ParseRestoreRequest([]byte(pvc.Annotations[restoreRequestAnnotation]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.persistValidatedRestoreAttempt(context.Background(), pvc, state, durable); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	detected, err := o.detectPipelineState(context.Background(), updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.reconcilePVC(context.Background(), updated, detected); err != nil {
+		t.Fatalf("cleanup-only restore reconciliation: %v", err)
 	}
 	var deleted []string
 	for _, action := range typed.Actions() {
@@ -112,24 +228,38 @@ func TestSuccessfulRestoreDeletesControlledPodBeforeJob(t *testing.T) {
 	}
 }
 
-func TestFailedRestoreAndCleanupFailureReturnsBothErrors(t *testing.T) {
+func TestFailedRestoreIsProjectedAndPreservedAcrossRestart(t *testing.T) {
 	t.Parallel()
 
 	o, typed, pvc, state := completedRestoreReconcileFixture(t, false)
-	typed.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("injected Pod cleanup failure")
-	})
-
 	err := o.reconcileRestore(context.Background(), pvc, state, restoreRequest{})
-	if err == nil || !strings.Contains(err.Error(), "restore job "+state.Artifacts().RestoreJob+" failed") || !strings.Contains(err.Error(), "clean up failed restore Job") || !strings.Contains(err.Error(), "injected Pod cleanup failure") {
-		t.Fatalf("reconcileRestore error = %v, want restore and cleanup failures", err)
+	if err == nil || !strings.Contains(err.Error(), "preserving possibly partial restore evidence") {
+		t.Fatalf("reconcileRestore error = %v, want preserved partial-restore evidence", err)
 	}
-	updated, getErr := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
-	if getErr != nil {
-		t.Fatal(getErr)
+	updated, err := typed.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(context.Background(), pvc.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if updated.Annotations[lastRestoreStatusAnnotation] != attemptFailed {
-		t.Fatalf("restore failure was not durable before cleanup: %#v", updated.Annotations)
+	if updated.Annotations[lastRestoreStatusAnnotation] != attemptFailed ||
+		updated.Annotations[lastAttemptAtAnnotation] != updated.Annotations[lastRestoreTimestampAnnotation] ||
+		updated.Annotations[lastRestoreErrorAnnotation] == "" {
+		t.Fatalf("failed restore projection is incomplete: %#v", updated.Annotations)
+	}
+	detected, err := o.detectPipelineState(context.Background(), updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detected.Phase() != pipeline.PhaseCleanupOnly || !detected.PreserveEvidence() {
+		t.Fatalf("failed restore restart = phase %q preserve=%t reasons=%v", detected.Phase(), detected.PreserveEvidence(), detected.Reasons())
+	}
+	actionStart := len(typed.Actions())
+	if err := o.reconcilePVC(context.Background(), updated, detected); err == nil || !strings.Contains(err.Error(), "evidence is preserved") {
+		t.Fatalf("failed restore restart error = %v, want preserved evidence", err)
+	}
+	for _, action := range typed.Actions()[actionStart:] {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("failed restore restart deleted %s", action.GetResource().Resource)
+		}
 	}
 }
 
@@ -137,14 +267,19 @@ func completedRestoreReconcileFixture(t *testing.T, succeeded bool) (*Orchestrat
 	t.Helper()
 
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: "restore-pipeline", Operation: pipeline.OperationRestore}
-	job := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: "abc123"}, "abc123")
+	identity := pipeline.Identity{SourcePVC: pvc.Name, PipelineID: restoreTestRequestID, Operation: pipeline.OperationRestore}
+	durable := testRestoreRequest(t, pvc, identity, restoreTestSnapshotID)
+	pvc.Annotations = map[string]string{
+		restoreRequestAnnotation: testCanonicalRestoreRequest(t, durable), restoreRequestIDAnnotation: identity.PipelineID,
+		restoreTriggerAnnotation: durable.RequestedSelector,
+	}
+	job := buildDiscoveryRunner(t, identity, pipeline.StageRestore, kube.Relationships{SnapshotName: restoreTestSnapshotID, RepositoryScope: "homelab-primary"}, restoreTestSnapshotID)
 	exitCode := int32(restic.ExitCodeFailure)
 	message := ""
 	if succeeded {
 		job.Status.Succeeded = 1
 		exitCode = int32(restic.ExitCodeSuccess)
-		message = `{"version":1,"stage":"restore","outcome":"succeeded","snapshotId":"abc123"}`
+		message = `{"version":1,"stage":"restore","outcome":"succeeded","snapshotId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
 	} else {
 		job.Status.Failed = 1
 	}
@@ -156,6 +291,7 @@ func completedRestoreReconcileFixture(t *testing.T, succeeded bool) (*Orchestrat
 	typed := fake.NewSimpleClientset(pvc, job, pod, secret)
 	o := &Orchestrator{
 		kubeClient: kube.NewClient(typed, newSnapshotDynamicClient()),
+		config:     config.Config{RepositoryScope: "homelab-primary"},
 		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		identitySource: pipeline.IdentitySource{
 			Now: func() time.Time { return time.Date(2026, time.August, 1, 12, 0, 0, 0, time.UTC) },
@@ -165,7 +301,7 @@ func completedRestoreReconcileFixture(t *testing.T, succeeded bool) (*Orchestrat
 	if err != nil {
 		t.Fatal(err)
 	}
-	state = state.RestoreJobCreated("abc123", job.Name)
+	state = state.RestoreJobCreated(restoreTestSnapshotID, job.Name)
 	state = state.RunnerCompleted(succeeded)
 	return o, typed, pvc, state
 }
@@ -175,7 +311,8 @@ func TestRunRestoreJobRejectsInvalidSelector(t *testing.T) {
 
 	o := &Orchestrator{}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	if err := o.runRestoreJob(context.Background(), pvc, pipeline.Identity{}, `latest"; touch /tmp/injected`, "restore-data"); err == nil || !strings.Contains(err.Error(), "invalid "+restoreTriggerAnnotation) {
+	durable := repositorystate.RestoreRequest{SnapshotID: `latest"; touch /tmp/injected`}
+	if err := o.runRestoreJob(context.Background(), pvc, pipeline.Identity{}, durable, "restore-data"); err == nil || !strings.Contains(err.Error(), "resolved restore snapshot ID") {
 		t.Fatalf("runRestoreJob error = %v, want invalid restore selector", err)
 	}
 }
@@ -188,7 +325,7 @@ func TestRestoreOnlyStartsBootstrapProbeBeforeRestore(t *testing.T) {
 		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
 			RestoreOnly: true,
-			ResticImage: "restic:test",
+			ResticImage: "example.test/runner:v1.2.3", RepositoryScope: "homelab-primary",
 		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -231,7 +368,7 @@ func TestExplicitRestoreTriggerBypassesBootstrapProbe(t *testing.T) {
 		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
 			RestoreOnly: true,
-			ResticImage: "restic:test",
+			ResticImage: "example.test/runner:v1.2.3", RepositoryScope: "homelab-primary",
 		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -253,7 +390,7 @@ func TestExplicitRestoreTriggerBypassesBootstrapProbe(t *testing.T) {
 		t.Fatalf("created Jobs = %d, want one restore Job", len(jobs.Items))
 	}
 	job := jobs.Items[0]
-	if job.Labels[stageLabel] != string(pipeline.StageRestore) || job.Labels[kube.LabelOperation] != string(pipeline.OperationRestore) {
+	if job.Labels[stageLabel] != string(pipeline.StageRepositoryRestoreResolve) || job.Labels[kube.LabelOperation] != string(pipeline.OperationRestore) {
 		t.Fatalf("explicit trigger created stage=%q operation=%q", job.Labels[stageLabel], job.Labels[kube.LabelOperation])
 	}
 }
@@ -314,7 +451,7 @@ func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
 			client := newUIDAssigningClient(pvc, job, pod)
 			o := &Orchestrator{
 				kubeClient: kube.NewClient(client, nil),
-				config:     config.Config{RestoreOnly: true, ResticImage: "restic:test"},
+				config:     config.Config{RestoreOnly: true, ResticImage: "example.test/runner:v1.2.3", RepositoryScope: "homelab-primary"},
 				logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 			}
 			state, err := pipeline.Ready(identity)
@@ -356,8 +493,8 @@ func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.wantRestoreJob {
-				if len(jobs.Items) != 1 || jobs.Items[0].Labels[stageLabel] != string(pipeline.StageRestore) {
-					t.Fatalf("jobs after eligible probe = %#v, want one restore Job", jobs.Items)
+				if len(jobs.Items) != 1 || jobs.Items[0].Labels[stageLabel] != string(pipeline.StageRepositoryRestoreResolve) {
+					t.Fatalf("jobs after eligible probe = %#v, want one exact restore-resolution Job", jobs.Items)
 				}
 			} else if len(jobs.Items) != 0 {
 				t.Fatalf("jobs after terminal probe = %#v, want no restore Job", jobs.Items)
@@ -369,17 +506,22 @@ func TestCompletedBootstrapProbeOutcomes(t *testing.T) {
 func TestRunRestoreJobPassesValidatedSelectorThroughEnvironment(t *testing.T) {
 	t.Parallel()
 
-	client := fake.NewSimpleClientset()
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	identity := pipeline.Identity{PipelineID: restoreTestRequestID, SourcePVC: pvc.Name, Operation: pipeline.OperationRestore}
+	durable := testRestoreRequest(t, pvc, identity, restoreTestSnapshotID)
+	pvc.Annotations = map[string]string{
+		restoreRequestAnnotation: testCanonicalRestoreRequest(t, durable), restoreRequestIDAnnotation: identity.PipelineID,
+		restoreTriggerAnnotation: durable.RequestedSelector,
+	}
+	client := fake.NewSimpleClientset(pvc)
 	o := &Orchestrator{
 		kubeClient: kube.NewClient(client, nil),
 		config: config.Config{
-			ResticImage: "restic:test",
+			ResticImage: "restic:test", RepositoryScope: "homelab-primary",
 		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
-	identity := pipeline.Identity{PipelineID: "pipeline-1", SourcePVC: pvc.Name, Operation: pipeline.OperationRestore}
-	if err := o.runRestoreJob(context.Background(), pvc, identity, "abc123", "restore-data"); err != nil {
+	if err := o.runRestoreJob(context.Background(), pvc, identity, durable, "restore-data"); err != nil {
 		t.Fatalf("runRestoreJob returned error: %v", err)
 	}
 
@@ -388,13 +530,13 @@ func TestRunRestoreJobPassesValidatedSelectorThroughEnvironment(t *testing.T) {
 		t.Fatalf("get restore Job: %v", err)
 	}
 	container := job.Spec.Template.Spec.Containers[0]
-	if strings.Contains(container.Args[0], "abc123") {
+	if strings.Contains(container.Args[0], restoreTestSnapshotID) {
 		t.Fatalf("restore selector was interpolated into shell source:\n%s", container.Args[0])
 	}
 	for _, env := range container.Env {
-		if env.Name == "RESTIC_SNAPSHOT_ID" && env.Value == "abc123" {
+		if env.Name == "RESTIC_SNAPSHOT_ID" && env.Value == restoreTestSnapshotID {
 			return
 		}
 	}
-	t.Fatalf("RESTIC_SNAPSHOT_ID=abc123 not found in restore Job environment: %#v", container.Env)
+	t.Fatalf("RESTIC_SNAPSHOT_ID=%s not found in restore Job environment: %#v", restoreTestSnapshotID, container.Env)
 }

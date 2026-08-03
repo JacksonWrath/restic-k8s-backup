@@ -10,29 +10,33 @@ import (
 type Phase string
 
 const (
-	PhaseSkipped                    Phase = "skipped"
-	PhaseReady                      Phase = "ready"
-	PhaseSnapshotReady              Phase = "snapshot-ready"
-	PhaseCloneReady                 Phase = "clone-ready"
-	PhaseBackupJobActive            Phase = "backup-job-active"
-	PhaseBackupJobCompleted         Phase = "backup-job-completed"
-	PhaseVerificationVolumeReady    Phase = "verification-volume-ready"
-	PhaseVerificationJobActive      Phase = "verification-job-active"
-	PhaseVerificationJobCompleted   Phase = "verification-job-completed"
-	PhaseRestoreJobActive           Phase = "restore-job-active"
-	PhaseRestoreJobCompleted        Phase = "restore-job-completed"
-	PhaseBootstrapProbeActive       Phase = "bootstrap-probe-active"
-	PhaseBootstrapProbeCompleted    Phase = "bootstrap-probe-completed"
-	PhaseRepositoryInspectActive    Phase = "repository-inspect-active"
-	PhaseRepositoryInspectCompleted Phase = "repository-inspect-completed"
-	PhaseRepositoryInitActive       Phase = "repository-initialize-active"
-	PhaseRepositoryInitCompleted    Phase = "repository-initialize-completed"
-	PhaseRepositoryCommitActive     Phase = "repository-commit-active"
-	PhaseRepositoryCommitCompleted  Phase = "repository-commit-completed"
-	PhaseRetentionActive            Phase = "retention-active"
-	PhaseRetentionCompleted         Phase = "retention-completed"
-	PhaseCleanupOnly                Phase = "cleanup-only"
-	PhaseNeedsAttention             Phase = "needs-attention"
+	PhaseSkipped                            Phase = "skipped"
+	PhaseReady                              Phase = "ready"
+	PhaseSnapshotReady                      Phase = "snapshot-ready"
+	PhaseCloneReady                         Phase = "clone-ready"
+	PhaseBackupJobActive                    Phase = "backup-job-active"
+	PhaseBackupJobCompleted                 Phase = "backup-job-completed"
+	PhaseVerificationVolumeReady            Phase = "verification-volume-ready"
+	PhaseVerificationJobActive              Phase = "verification-job-active"
+	PhaseVerificationJobCompleted           Phase = "verification-job-completed"
+	PhaseRestoreJobActive                   Phase = "restore-job-active"
+	PhaseRestoreJobCompleted                Phase = "restore-job-completed"
+	PhaseBootstrapProbeActive               Phase = "bootstrap-probe-active"
+	PhaseBootstrapProbeCompleted            Phase = "bootstrap-probe-completed"
+	PhaseRepositoryInspectActive            Phase = "repository-inspect-active"
+	PhaseRepositoryInspectCompleted         Phase = "repository-inspect-completed"
+	PhaseRepositoryInitActive               Phase = "repository-initialize-active"
+	PhaseRepositoryInitCompleted            Phase = "repository-initialize-completed"
+	PhaseRepositoryCommitActive             Phase = "repository-commit-active"
+	PhaseRepositoryCommitCompleted          Phase = "repository-commit-completed"
+	PhaseRepositoryRestoreResolveActive     Phase = "repository-restore-resolve-active"
+	PhaseRepositoryRestoreResolveCompleted  Phase = "repository-restore-resolve-completed"
+	PhaseRepositoryRestoreValidateActive    Phase = "repository-restore-validate-active"
+	PhaseRepositoryRestoreValidateCompleted Phase = "repository-restore-validate-completed"
+	PhaseRetentionActive                    Phase = "retention-active"
+	PhaseRetentionCompleted                 Phase = "retention-completed"
+	PhaseCleanupOnly                        Phase = "cleanup-only"
+	PhaseNeedsAttention                     Phase = "needs-attention"
 )
 
 // FinalizationStatus is the durable result recorded on the source PVC before
@@ -40,13 +44,14 @@ const (
 type FinalizationStatus string
 
 const (
-	FinalizationSucceeded          FinalizationStatus = "Succeeded"
-	FinalizationFailed             FinalizationStatus = "Failed"
-	FinalizationVerificationFailed FinalizationStatus = "VerificationFailed"
-	FinalizationBootstrapRequired  FinalizationStatus = "BootstrapRequired"
-	FinalizationSafetyLockRejected FinalizationStatus = "SafetyLockRejected"
-	FinalizationRepositoryMissing  FinalizationStatus = "RepositoryMissing"
-	FinalizationNeedsAttention     FinalizationStatus = "NeedsAttention"
+	FinalizationSucceeded              FinalizationStatus = "Succeeded"
+	FinalizationFailed                 FinalizationStatus = "Failed"
+	FinalizationVerificationFailed     FinalizationStatus = "VerificationFailed"
+	FinalizationBootstrapRequired      FinalizationStatus = "BootstrapRequired"
+	FinalizationSafetyLockRejected     FinalizationStatus = "SafetyLockRejected"
+	FinalizationRepositoryMissing      FinalizationStatus = "RepositoryMissing"
+	FinalizationRepositoryStateMissing FinalizationStatus = "RepositoryStateMissing"
+	FinalizationNeedsAttention         FinalizationStatus = "NeedsAttention"
 )
 
 // FinalizationRecord is the typed subset of source-PVC annotations used to
@@ -66,6 +71,12 @@ type FinalizationRecord struct {
 	VerificationStatus                      string
 	VerificationCompletedAt                 string
 	LatestSuccessfulVerificationCompletedAt string
+	RestoreRequestID                        string
+	RestoreSelectionKind                    string
+	RestoreRepositoryID                     string
+	RestoreHEADGeneration                   string
+	RestoreCommitSHA256                     string
+	RestoreHEADSnapshotID                   string
 	ValidationIssues                        []string
 }
 
@@ -90,6 +101,7 @@ type ObservedResource struct {
 	ClonePVCName                      string
 	RestorePVCName                    string
 	ResticSnapshotID                  string
+	RestoreRequest                    string
 	RepositoryRequest                 string
 	RepositoryScope                   string
 	RepositoryCommitID                string
@@ -105,24 +117,29 @@ type ObservedResource struct {
 // pipeline state. Empty fields mean that the corresponding artifact has not
 // been observed or created.
 type Artifacts struct {
-	Snapshot                 string
-	ClonePVC                 string
-	BackupJob                string
-	VerificationPVC          string
-	VerificationJob          string
-	RestoreJob               string
-	BootstrapProbeJob        string
-	RepositoryJob            string
-	RepositoryInspectJob     string
-	RepositoryInitJob        string
-	RepositoryCommitJob      string
-	RepositoryInspectRequest string
-	RepositoryInitRequest    string
-	RepositoryCommitRequest  string
-	RetentionJob             string
-	RetentionRequest         string
-	RestoreSelector          string
-	ResticSnapshotID         string
+	Snapshot                         string
+	ClonePVC                         string
+	BackupJob                        string
+	VerificationPVC                  string
+	VerificationJob                  string
+	RestoreJob                       string
+	BootstrapProbeJob                string
+	RepositoryJob                    string
+	RepositoryInspectJob             string
+	RepositoryInitJob                string
+	RepositoryCommitJob              string
+	RepositoryInspectRequest         string
+	RepositoryInitRequest            string
+	RepositoryCommitRequest          string
+	RepositoryRestoreResolveJob      string
+	RepositoryRestoreResolveRequest  string
+	RepositoryRestoreValidateJob     string
+	RepositoryRestoreValidateRequest string
+	RetentionJob                     string
+	RetentionRequest                 string
+	RestoreSelector                  string
+	RestoreRequest                   string
+	ResticSnapshotID                 string
 }
 
 // State is one concrete, immutable-by-convention view of a validated pipeline.
@@ -173,14 +190,15 @@ func (s State) Artifacts() Artifacts { return s.artifacts }
 func (s State) FinalizationStatus() FinalizationStatus { return s.finalization }
 
 func (s State) PreserveEvidence() bool {
-	return s.phase == PhaseCleanupOnly && (s.finalization == FinalizationVerificationFailed || s.finalization == FinalizationNeedsAttention)
+	return s.phase == PhaseCleanupOnly && (s.finalization == FinalizationVerificationFailed || s.finalization == FinalizationNeedsAttention || s.finalization == FinalizationRepositoryStateMissing ||
+		(IsRestoreOperation(s.identity.Operation) && s.finalization == FinalizationFailed))
 }
 
 func (s State) Reasons() []string { return append([]string(nil), s.reasons...) }
 
 func (s State) ActiveRunner() bool {
 	return s.phase == PhaseBackupJobActive || s.phase == PhaseVerificationJobActive || s.phase == PhaseRestoreJobActive || s.phase == PhaseBootstrapProbeActive ||
-		s.phase == PhaseRepositoryInspectActive || s.phase == PhaseRepositoryInitActive || s.phase == PhaseRepositoryCommitActive || s.phase == PhaseRetentionActive
+		s.phase == PhaseRepositoryInspectActive || s.phase == PhaseRepositoryInitActive || s.phase == PhaseRepositoryCommitActive || s.phase == PhaseRepositoryRestoreResolveActive || s.phase == PhaseRepositoryRestoreValidateActive || s.phase == PhaseRetentionActive
 }
 
 func (s State) RepositoryStage() Stage {
@@ -191,6 +209,10 @@ func (s State) RepositoryStage() Stage {
 		return StageRepositoryInit
 	case PhaseRepositoryCommitActive, PhaseRepositoryCommitCompleted:
 		return StageRepositoryCommit
+	case PhaseRepositoryRestoreResolveActive, PhaseRepositoryRestoreResolveCompleted:
+		return StageRepositoryRestoreResolve
+	case PhaseRepositoryRestoreValidateActive, PhaseRepositoryRestoreValidateCompleted:
+		return StageRepositoryRestoreValidate
 	case PhaseRetentionActive, PhaseRetentionCompleted:
 		return StageRetention
 	default:
@@ -293,6 +315,10 @@ func (s State) RunnerCompleted(succeeded bool) State {
 		s.phase = PhaseRepositoryInitCompleted
 	case PhaseRepositoryCommitActive:
 		s.phase = PhaseRepositoryCommitCompleted
+	case PhaseRepositoryRestoreResolveActive:
+		s.phase = PhaseRepositoryRestoreResolveCompleted
+	case PhaseRepositoryRestoreValidateActive:
+		s.phase = PhaseRepositoryRestoreValidateCompleted
 	case PhaseRetentionActive:
 		s.phase = PhaseRetentionCompleted
 	}
@@ -540,17 +566,41 @@ func validateFinalizedBackupSubset(byStage map[Stage]ObservedResource, finalizat
 }
 
 func validateFinalizedRestoreSubset(byStage map[Stage]ObservedResource, finalization FinalizationRecord) []string {
-	reasons := validateSubsetStages(byStage, StageRestore)
+	reasons := validateSubsetStages(byStage, StageRestore, StageRepositoryRestoreResolve, StageRepositoryRestoreValidate)
+	if resolver, found := byStage[StageRepositoryRestoreResolve]; found {
+		if !resolver.JobComplete {
+			reasons = append(reasons, fmt.Sprintf("durably finalized pipeline still has active restore resolver Job %s", resolver.Name))
+		} else {
+			wantSucceeded := finalization.Status == FinalizationRepositoryMissing
+			if resolver.JobSucceeded != wantSucceeded {
+				reasons = append(reasons, fmt.Sprintf("restore resolver Job %s success=%t conflicts with durable status %q", resolver.Name, resolver.JobSucceeded, finalization.Status))
+			}
+		}
+	}
 	job, found := byStage[StageRestore]
 	if found {
 		if !job.JobComplete {
 			reasons = append(reasons, fmt.Sprintf("durably finalized pipeline still has active restore Job %s", job.Name))
-		} else if job.JobSucceeded != (finalization.Status == FinalizationSucceeded) {
-			reasons = append(reasons, fmt.Sprintf("restore Job %s success=%t conflicts with durable status %q", job.Name, job.JobSucceeded, finalization.Status))
+		} else {
+			_, hasValidation := byStage[StageRepositoryRestoreValidate]
+			wantSucceeded := finalization.Status == FinalizationSucceeded || (finalization.Status == FinalizationFailed && hasValidation)
+			if job.JobSucceeded != wantSucceeded {
+				reasons = append(reasons, fmt.Sprintf("restore Job %s success=%t conflicts with durable status %q and validation evidence=%t", job.Name, job.JobSucceeded, finalization.Status, hasValidation))
+			}
+		}
+	}
+	if validation, found := byStage[StageRepositoryRestoreValidate]; found {
+		if !validation.JobComplete {
+			reasons = append(reasons, fmt.Sprintf("durably finalized pipeline still has active restore validation Job %s", validation.Name))
+		} else if validation.JobSucceeded != (finalization.Status == FinalizationSucceeded) {
+			reasons = append(reasons, fmt.Sprintf("restore validation Job %s success=%t conflicts with durable status %q", validation.Name, validation.JobSucceeded, finalization.Status))
 		}
 	}
 	if finalization.Status == FinalizationSucceeded && finalization.ResticSnapshotID == "" {
 		reasons = append(reasons, "successful restore finalization is missing the exact Restic snapshot ID")
+	}
+	if job.SnapshotName != "" && job.SnapshotName != finalization.ResticSnapshotID {
+		reasons = append(reasons, "restore Job snapshot identity contradicts durable source-PVC finalization")
 	}
 	return reasons
 }
@@ -634,11 +684,12 @@ func artifactsFromObserved(byStage map[Stage]ObservedResource) Artifacts {
 	}
 	if resource, found := byStage[StageRestore]; found {
 		artifacts.RestoreJob, artifacts.RestoreSelector = resource.Name, resource.SnapshotName
+		artifacts.RestoreRequest = resource.RestoreRequest
 	}
 	if resource, found := byStage[StageBootstrapProbe]; found {
 		artifacts.BootstrapProbeJob = resource.Name
 	}
-	for _, stage := range []Stage{StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRetention} {
+	for _, stage := range []Stage{StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRepositoryRestoreResolve, StageRepositoryRestoreValidate, StageRetention} {
 		if resource, found := byStage[stage]; found {
 			artifacts.RepositoryJob = resource.Name
 			artifacts.setRepositoryArtifact(stage, resource.Name, resource.RepositoryRequest)
@@ -660,6 +711,10 @@ func (a *Artifacts) setRepositoryArtifact(stage Stage, name, request string) {
 		a.RepositoryInitJob, a.RepositoryInitRequest = name, request
 	case StageRepositoryCommit:
 		a.RepositoryCommitJob, a.RepositoryCommitRequest = name, request
+	case StageRepositoryRestoreResolve:
+		a.RepositoryRestoreResolveJob, a.RepositoryRestoreResolveRequest = name, request
+	case StageRepositoryRestoreValidate:
+		a.RepositoryRestoreValidateJob, a.RepositoryRestoreValidateRequest = name, request
 	case StageRetention:
 		a.RetentionJob, a.RetentionRequest = name, request
 	}
@@ -670,7 +725,7 @@ func validFinalizationStatus(operation Operation, status FinalizationStatus) boo
 	case OperationBackup:
 		return status == FinalizationSucceeded || status == FinalizationFailed || status == FinalizationVerificationFailed || status == FinalizationBootstrapRequired || status == FinalizationSafetyLockRejected || status == FinalizationNeedsAttention
 	case OperationRestore, OperationBootstrapRestore:
-		return status == FinalizationSucceeded || status == FinalizationFailed
+		return status == FinalizationSucceeded || status == FinalizationFailed || status == FinalizationRepositoryMissing || status == FinalizationRepositoryStateMissing || status == FinalizationNeedsAttention
 	case OperationBootstrapProbe:
 		return status == FinalizationFailed || status == FinalizationBootstrapRequired || status == FinalizationSafetyLockRejected || status == FinalizationRepositoryMissing
 	default:
@@ -761,6 +816,10 @@ func repositoryPhases(stage Stage) (Phase, Phase) {
 		return PhaseRepositoryInitActive, PhaseRepositoryInitCompleted
 	case StageRepositoryCommit:
 		return PhaseRepositoryCommitActive, PhaseRepositoryCommitCompleted
+	case StageRepositoryRestoreResolve:
+		return PhaseRepositoryRestoreResolveActive, PhaseRepositoryRestoreResolveCompleted
+	case StageRepositoryRestoreValidate:
+		return PhaseRepositoryRestoreValidateActive, PhaseRepositoryRestoreValidateCompleted
 	case StageRetention:
 		return PhaseRetentionActive, PhaseRetentionCompleted
 	default:
@@ -774,9 +833,6 @@ func isRepositoryStage(stage Stage) bool {
 }
 
 func reconstructRestore(identity Identity, byStage map[Stage]ObservedResource, reasons []string) State {
-	if len(byStage) != 1 {
-		reasons = append(reasons, "restore pipeline must contain exactly one restore Job")
-	}
 	job, found := byStage[StageRestore]
 	if !found {
 		reasons = append(reasons, "restore pipeline is missing its restore Job")
@@ -785,6 +841,22 @@ func reconstructRestore(identity Identity, byStage map[Stage]ObservedResource, r
 		reasons = append(reasons, fmt.Sprintf("restore Job %s is missing its snapshot selector relationship", job.Name))
 	}
 	if len(reasons) > 0 {
+		return NeedsAttention(identity.SourcePVC, reasons...)
+	}
+	if validate, found := byStage[StageRepositoryRestoreValidate]; found {
+		if len(byStage) != 2 || !job.JobComplete || !job.JobSucceeded {
+			return NeedsAttention(identity.SourcePVC, "restore validation requires exactly one successful terminal restore Job and one validation Job")
+		}
+		phase, outcome := PhaseRepositoryRestoreValidateActive, OutcomeUnknown
+		if validate.JobComplete {
+			phase, outcome = PhaseRepositoryRestoreValidateCompleted, runnerOutcome(validate.JobSucceeded)
+		}
+		artifacts := artifactsFromObserved(byStage)
+		artifacts.RepositoryJob = validate.Name
+		return State{phase: phase, outcome: outcome, identity: identity, artifacts: artifacts}
+	}
+	if len(byStage) != 1 {
+		reasons = append(reasons, "restore pipeline must contain exactly one restore Job before validation")
 		return NeedsAttention(identity.SourcePVC, reasons...)
 	}
 	phase, outcome := PhaseRestoreJobActive, OutcomeUnknown
@@ -994,7 +1066,7 @@ func kindForStage(stage Stage) ResourceKind {
 		return ResourceSnapshot
 	case StageClone, StageVerificationVolume:
 		return ResourcePVC
-	case StageBackup, StageVerification, StageRestore, StageBootstrapProbe, StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRetention:
+	case StageBackup, StageVerification, StageRestore, StageBootstrapProbe, StageRepositoryInspect, StageRepositoryInit, StageRepositoryCommit, StageRepositoryRestoreResolve, StageRepositoryRestoreValidate, StageRetention:
 		return ResourceJob
 	default:
 		return ""

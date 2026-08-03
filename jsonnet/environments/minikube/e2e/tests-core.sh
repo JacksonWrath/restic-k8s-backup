@@ -535,7 +535,10 @@ EOF
 
   local elapsed=0
   while [[ -z "${runner_job}" && "${elapsed}" -lt 90 ]]; do
-    runner_job="$(kubectl get jobs -n "${test_namespace}" -l "backup.restic.io/source-pvc=${active_pvc},backup.restic.io/stage=restore" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+    # Phase 5 resolves the user selector to a durable, exact snapshot proof
+    # before it creates the target-mounted restore Job. The resolver is the
+    # active runner this fixture deliberately leaves Pending.
+    runner_job="$(kubectl get jobs -n "${test_namespace}" -l "backup.restic.io/source-pvc=${active_pvc},backup.restic.io/stage=repository-restore-resolve" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
     if [[ -n "${runner_job}" ]]; then
       break
     fi
@@ -543,7 +546,7 @@ EOF
     elapsed=$((elapsed + 1))
   done
   if [[ -z "${runner_job}" ]]; then
-    printf 'Seeder did not create the active restore runner for %s.\n' "${active_pvc}" >&2
+    printf 'Seeder did not create the active restore-resolution runner for %s.\n' "${active_pvc}" >&2
     kubectl logs -n "${test_namespace}" "pod/${seeder_pod}" >&2 || true
     return 1
   fi

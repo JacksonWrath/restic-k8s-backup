@@ -69,6 +69,24 @@ func TestPreparePipelineWorkReattachesRepositoryHelperAndConsumesCapacity(t *tes
 	}
 }
 
+func TestActiveRunnerJobNameIncludesRestoreRepositoryStages(t *testing.T) {
+	t.Parallel()
+
+	for _, stage := range []pipeline.Stage{pipeline.StageRepositoryRestoreResolve, pipeline.StageRepositoryRestoreValidate} {
+		stage := stage
+		t.Run(string(stage), func(t *testing.T) {
+			jobName := "active-" + string(stage)
+			state := pipeline.Reconstruct("data", false, []pipeline.ObservedResource{{
+				Kind: pipeline.ResourceJob, Name: jobName, SourcePVC: "data", PipelineID: repositoryHelperPipelineID,
+				Operation: pipeline.OperationRestore, Stage: stage,
+			}})
+			if !state.ActiveRunner() || activeRunnerJobName(state) != jobName {
+				t.Fatalf("active restore helper stage %q resolved job %q, want %q; phase=%q reasons=%v", stage, activeRunnerJobName(state), jobName, state.Phase(), state.Reasons())
+			}
+		})
+	}
+}
+
 func TestRepositoryHelperObservationRejectsPodFromDifferentJobUID(t *testing.T) {
 	t.Parallel()
 
