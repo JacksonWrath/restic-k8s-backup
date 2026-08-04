@@ -124,6 +124,11 @@ func (cfg Config) Validate() error {
 	if cfg.ResticImage != "" && !validImage(cfg.ResticImage) {
 		problems = append(problems, "--restic-image must be immutable (a digest or explicit non-latest tag; homelab/*:local is allowed)")
 	}
+	switch cfg.LogLevel {
+	case "debug", "info", "warn", "error":
+	default:
+		problems = append(problems, "--log-level must be debug, info, warn, or error")
+	}
 	if len(problems) > 0 {
 		return fmt.Errorf("invalid configuration: %s", strings.Join(problems, "; "))
 	}

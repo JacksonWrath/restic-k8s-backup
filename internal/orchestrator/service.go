@@ -127,14 +127,15 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string, remaining *i
 	var all error
 	for i := range pvcs {
 		p := pvcs[i]
-		if hasActiveWork(p.Name, workers, inspections) {
+		if hasActiveWorker(p.Name, workers) {
 			continue
 		}
 		if err := o.reconcileTerminalWorker(ctx, &p, workers); err != nil {
 			all = errors.Join(all, err)
 			continue
 		}
-		if *remaining <= 0 {
+		hasInspection := hasInspectionForPVC(p.Name, inspections)
+		if *remaining <= 0 && !hasInspection {
 			continue
 		}
 		var e error
@@ -145,21 +146,24 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string, remaining *i
 		}
 		if e != nil {
 			all = errors.Join(all, fmt.Errorf("%s/%s: %w", ns, p.Name, e))
-		} else {
+		} else if !hasInspection {
 			*remaining--
 		}
 	}
 	return all
 }
 
-func hasActiveWork(name string, workers []kube.ManagedWorker, inspections []kube.ManagedInspection) bool {
+func hasActiveWorker(name string, workers []kube.ManagedWorker) bool {
 	for _, w := range workers {
 		if w.Identity.SourcePVC == name && !w.Terminal {
 			return true
 		}
 	}
-	for _, i := range inspections {
-		if i.Identity.SourcePVC == name && !i.Terminal {
+	return false
+}
+func hasInspectionForPVC(name string, inspections []kube.ManagedInspection) bool {
+	for _, inspection := range inspections {
+		if inspection.Identity.SourcePVC == name {
 			return true
 		}
 	}
@@ -210,7 +214,12 @@ func (o *Orchestrator) reconcileTerminalWorker(ctx context.Context, pvc *corev1.
 			return cleanupErr
 		}
 		if !w.Succeeded {
-			return fmt.Errorf("terminal %s worker %s failed", w.Identity.Operation, w.Job.Name)
+			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", w.Identity.Operation, "job", w.Job.Name)
+			if w.Identity.Operation == run.OperationBackup && pvc.Annotations[run.AnnotationCurrentRun] == string(w.Identity.RunID) {
+				if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(w.Identity.RunID))}, nil, run.AnnotationCurrentRun); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -410,8 +419,25 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 	}
 	args := []string{"backup"}
 	env := workerEnv(refEnv(o.config.ClusterName, pvc), id, init, verification != "", policy, o.pruneDue(pvc), "", false)
+	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationBackup); err != nil {
+		return err
+	}
 	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: args, Env: env, ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification})
 	return err
+}
+func (o *Orchestrator) deleteRetainedWorkers(ctx context.Context, namespace, pvc string, operation run.Operation) error {
+	workers, err := o.kube.ListManagedWorkers(ctx, namespace, kube.WorkerSelector{Instance: o.config.ClusterName, SourcePVC: pvc, Operation: operation})
+	if err != nil {
+		return err
+	}
+	for _, worker := range workers {
+		if worker.Terminal {
+			if err := o.kube.DeleteManagedWorker(ctx, namespace, worker.Job.Name, worker.Identity); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 func snapshotClass(p *corev1.PersistentVolumeClaim, d string) string {
 	if v := p.Annotations[run.AnnotationSnapshotClass]; v != "" {
@@ -478,6 +504,9 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 		return err
 	}
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationRestore}
+	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationRestore); err != nil {
+		return err
+	}
 	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("restore", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"restore"}, Env: workerEnv(ref, id, false, false, run.RetentionPolicy{KeepDaily: 1}, false, lookup.Snapshot.ID, allow), ActiveDeadline: o.config.WorkerActiveDeadline, TargetPVCName: pvc.Name})
 	return err
 }
