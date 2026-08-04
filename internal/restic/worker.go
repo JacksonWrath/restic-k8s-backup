@@ -384,8 +384,12 @@ func newResult(id run.ID, operation run.Operation) run.Result {
 func timestamp(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
 
 func boundedError(err error) string {
-	message := strings.Join(strings.Fields(err.Error()), " ")
-	for len(message) > run.MaxOverallErrorBytes || !utf8.ValidString(message) {
+	message := strings.ToValidUTF8(strings.Join(strings.Fields(err.Error()), " "), "")
+	if len(message) <= run.MaxOverallErrorBytes {
+		return message
+	}
+	message = message[:run.MaxOverallErrorBytes]
+	for !utf8.ValidString(message) {
 		message = message[:len(message)-1]
 	}
 	return message
@@ -419,6 +423,13 @@ func validateRestoreTarget(target string, allowNonEmpty bool) error {
 	for _, entry := range entries {
 		if entry.Name() != "lost+found" {
 			return fmt.Errorf("restore target contains %q; a non-empty restore requires explicit authorization", entry.Name())
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("inspect allowed restore target directory: %w", err)
+		}
+		if entry.Type()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("restore target lost+found entry must be a directory; a non-empty restore requires explicit authorization")
 		}
 	}
 	return nil

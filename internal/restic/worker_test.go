@@ -154,19 +154,23 @@ func TestRestoreTargetSafetyAndAuthorizedDelete(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name      string
-		entries   []string
+		setup     func(string) error
 		allowed   bool
 		wantError bool
 	}{
 		{name: "empty"},
-		{name: "lost found only", entries: []string{"lost+found"}},
-		{name: "nonempty refused", entries: []string{"old.txt"}, wantError: true},
-		{name: "nonempty authorized", entries: []string{"old.txt"}, allowed: true},
+		{name: "lost found directory only", setup: func(target string) error { return os.Mkdir(filepath.Join(target, "lost+found"), 0o755) }},
+		{name: "lost found file refused", setup: func(target string) error {
+			return os.WriteFile(filepath.Join(target, "lost+found"), []byte("not a directory"), 0o600)
+		}, wantError: true},
+		{name: "lost found symlink refused", setup: func(target string) error { return os.Symlink(".", filepath.Join(target, "lost+found")) }, wantError: true},
+		{name: "nonempty refused", setup: func(target string) error { return os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600) }, wantError: true},
+		{name: "nonempty authorized", setup: func(target string) error { return os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600) }, allowed: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			target := t.TempDir()
-			for _, entry := range test.entries {
-				if err := os.WriteFile(filepath.Join(target, entry), []byte("old"), 0o600); err != nil {
+			if test.setup != nil {
+				if err := test.setup(target); err != nil {
 					t.Fatal(err)
 				}
 			}
