@@ -1,0 +1,262 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+type backupState struct {
+	current                      run.ID
+	backupAt, restoreAt          time.Time
+	hasBackup, hasRestore, force bool
+	policy                       run.RetentionPolicy
+	snapshotClass                string
+	verificationDue, pruneDue    bool
+}
+
+func canonicalTime(value string) (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || parsed.UTC().Format(time.RFC3339Nano) != value {
+		return time.Time{}, fmt.Errorf("must be canonical UTC RFC3339Nano")
+	}
+	return parsed, nil
+}
+
+func (o *Orchestrator) parseBackupState(p *corev1.PersistentVolumeClaim) (backupState, error) {
+	a := p.Annotations
+	s := backupState{}
+	if value := a[run.AnnotationCurrentRun]; value != "" {
+		id, err := run.ParseID(value)
+		if err != nil {
+			return s, err
+		}
+		s.current = id
+	}
+	br, bt := a[run.AnnotationLastBackupRun], a[run.AnnotationLastBackupCompletedAt]
+	if (br == "") != (bt == "") {
+		return s, fmt.Errorf("backup milestone must contain both run and completion time")
+	}
+	if br != "" {
+		if _, err := run.ParseID(br); err != nil {
+			return s, err
+		}
+		at, err := canonicalTime(bt)
+		if err != nil {
+			return s, err
+		}
+		s.hasBackup, s.backupAt = true, at
+	}
+	rs, rt := a[run.AnnotationLastRestoreSnapshot], a[run.AnnotationLastRestoreCompletedAt]
+	if (rs == "") != (rt == "") {
+		return s, fmt.Errorf("restore baseline must contain both snapshot and completion time")
+	}
+	if rs != "" {
+		if err := run.ValidateSnapshotID(rs); err != nil {
+			return s, err
+		}
+		at, err := canonicalTime(rt)
+		if err != nil {
+			return s, err
+		}
+		s.hasRestore, s.restoreAt = true, at
+	}
+	for _, key := range []string{run.AnnotationLastVerificationCompletedAt, run.AnnotationLastPruneCompletedAt} {
+		if v := a[key]; v != "" {
+			if _, err := canonicalTime(v); err != nil {
+				return s, fmt.Errorf("%s: invalid time", key)
+			}
+		}
+	}
+	if v, ok := a[run.AnnotationForceBackup]; ok {
+		if v != "true" {
+			return s, fmt.Errorf("%s must be exactly true", run.AnnotationForceBackup)
+		}
+		s.force = true
+	}
+	policy, err := o.config.ResolveRetentionPolicy(a)
+	if err != nil {
+		return s, err
+	}
+	s.policy = policy
+	s.snapshotClass = o.config.DefaultSnapshotClass
+	if v := a[run.AnnotationSnapshotClass]; v != "" {
+		s.snapshotClass = v
+	}
+	if len(validation.IsDNS1123Subdomain(s.snapshotClass)) != 0 {
+		return s, fmt.Errorf("snapshot class must be a Kubernetes DNS subdomain")
+	}
+	s.verificationDue = o.config.VerificationInterval > 0 && (a[run.AnnotationLastVerificationCompletedAt] == "" || dueTime(a[run.AnnotationLastVerificationCompletedAt], o.config.VerificationInterval, o.now))
+	s.pruneDue = a[run.AnnotationLastPruneCompletedAt] == "" || dueTime(a[run.AnnotationLastPruneCompletedAt], o.config.PruneInterval, o.now)
+	return s, nil
+}
+
+func dueTime(value string, interval time.Duration, now func() time.Time) bool {
+	at, _ := canonicalTime(value)
+	return !now().UTC().Before(at.Add(interval))
+}
+
+func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection, canCreate bool) (bool, error) {
+	state, err := o.parseBackupState(pvc)
+	if err != nil {
+		return false, err
+	}
+	ref, err := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
+	if err != nil {
+		return false, err
+	}
+	current, replacingIncomplete := state.current, false
+	result, ready, created, err := o.inspect(ctx, pvc, ref, run.OperationBackup, current, "", inspections, canCreate)
+	if err != nil || !ready {
+		return created, err
+	}
+	if result.Status == repository.InspectionRepositoryError {
+		return false, fmt.Errorf("repository inspection: %s", result.Error)
+	}
+	if current != "" {
+		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
+			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
+				return false, err
+			}
+		} else {
+			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}); err != nil {
+				return false, err
+			}
+			replacingIncomplete = true
+		}
+	}
+	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
+	if err != nil {
+		return false, err
+	}
+	state, err = o.parseBackupState(fresh)
+	if err != nil {
+		return false, err
+	}
+	if !(state.force || !state.hasBackup && !state.hasRestore || state.hasBackup && !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) && !replacingIncomplete {
+		return false, nil
+	}
+	baseline := state.hasBackup || state.hasRestore
+	if result.Status == repository.InspectionRepositoryAbsent && baseline {
+		return false, fmt.Errorf("repository absent for PVC with local baseline")
+	}
+	if result.Status == repository.InspectionRepositoryReadable && result.NewestComplete.Found && !baseline {
+		return false, fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
+	}
+	if result.Status == repository.InspectionRepositoryReadable && !result.NewestComplete.Found && !replacingIncomplete {
+		return false, fmt.Errorf("readable repository has no complete backup")
+	}
+	if !canCreate {
+		return false, nil
+	}
+	id, err := o.ids.New()
+	if err != nil {
+		return false, err
+	}
+	expected := map[string]*string{run.AnnotationCurrentRun: nil}
+	if state.current != "" {
+		old := string(state.current)
+		expected[run.AnnotationCurrentRun] = &old
+	}
+	if _, ok := fresh.Annotations[run.AnnotationForceBackup]; ok {
+		v := fresh.Annotations[run.AnnotationForceBackup]
+		expected[run.AnnotationForceBackup] = &v
+	}
+	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
+		return false, err
+	}
+	if err := o.createBackup(ctx, fresh, id, result.Status == repository.InspectionRepositoryAbsent, state); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) (returned error) {
+	workerCreated := false
+	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}
+	defer func() {
+		if returned != nil && !workerCreated {
+			returned = errors.Join(returned, o.cleanupBackupArtifacts(ctx, pvc.Namespace, identity))
+		}
+	}()
+	snap, clone := resourceName("snapshot", pvc.Name, id), resourceName("clone", pvc.Name, id)
+	expected, err := kube.BuildManagedVolumeSnapshot(kube.SnapshotSpec{Name: snap, Namespace: pvc.Namespace, Identity: identity, SourcePVCName: pvc.Name, SnapshotClass: state.snapshotClass})
+	if err != nil {
+		return err
+	}
+	if err = o.kube.CreateManagedVolumeSnapshot(ctx, expected, identity); err != nil {
+		return err
+	}
+	if err = o.kube.WaitForManagedVolumeSnapshotReady(ctx, pvc.Namespace, snap, identity, o.pollInterval); err != nil {
+		return err
+	}
+	cp, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: clone, SourcePVC: pvc, Identity: identity, SnapshotName: snap})
+	if err != nil {
+		return err
+	}
+	if err = o.kube.CreateManagedPVC(ctx, cp, identity); err != nil {
+		return err
+	}
+	if err = o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, clone, identity, o.pollInterval); err != nil {
+		return err
+	}
+	verification := ""
+	if state.verificationDue {
+		verification = resourceName("verify", pvc.Name, id)
+		verifyPVC, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: verification, SourcePVC: pvc, Identity: identity, Verification: true})
+		if err != nil {
+			return err
+		}
+		if err := o.kube.CreateManagedPVC(ctx, verifyPVC, identity); err != nil {
+			return err
+		}
+		if err := o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, verification, identity, o.pollInterval); err != nil {
+			return err
+		}
+	}
+	ref, _ := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
+	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationBackup); err != nil {
+		return err
+	}
+	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"backup"}, Env: backupWorkerEnv(ref, id, init, verification != "", state.policy, state.pruneDue), ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification})
+	if err == nil {
+		workerCreated = true
+	}
+	return err
+}
+
+func (o *Orchestrator) deleteRetainedWorkers(ctx context.Context, namespace, pvc string, operation run.Operation) error {
+	workers, err := o.kube.ListManagedWorkers(ctx, namespace, kube.WorkerSelector{Instance: o.config.ClusterName, SourcePVC: pvc, Operation: operation})
+	if err != nil {
+		return err
+	}
+	for _, worker := range workers {
+		if worker.Terminal {
+			if err := o.kube.DeleteManagedWorker(ctx, namespace, worker.Job.Name, worker.Identity); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func backupWorkerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool) []corev1.EnvVar {
+	return append(workerIdentityEnv(ref, id), corev1.EnvVar{Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, corev1.EnvVar{Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, corev1.EnvVar{Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)})
+}
+
+func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {
+	var all error
+	for _, n := range []string{resourceName("verify", id.SourcePVC, id.RunID), resourceName("clone", id.SourcePVC, id.RunID)} {
+		if err := o.kube.DeleteManagedPVC(ctx, ns, n, id); err != nil {
+			all = errors.Join(all, err)
+		}
+	}
+	return errors.Join(all, o.kube.DeleteManagedVolumeSnapshot(ctx, ns, resourceName("snapshot", id.SourcePVC, id.RunID), id))
+}

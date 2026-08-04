@@ -1,0 +1,119 @@
+package orchestrator
+
+import (
+	"context"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/restic"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func testOrchestrator(client *fake.Clientset) *Orchestrator {
+	return New(kube.NewClient(client, nil), config.Config{ClusterName: "home", Mode: config.ModeNormal, MaxWorkers: 1, DefaultKeepDaily: 7, DefaultKeepWeekly: 4, DefaultSnapshotClass: "snap", BackupInterval: time.Hour, PruneInterval: time.Hour, WorkerActiveDeadline: time.Minute, ResticImage: "example/repo:v1"}, slog.Default())
+}
+
+func testRunID(t *testing.T, tail string) run.ID {
+	t.Helper()
+	id, err := run.ParseID("20260804t120000.000000000z-" + tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func ptrBool(v bool) *bool { return &v }
+
+func workerFixture(t *testing.T, name, source string, operation run.Operation, terminal bool, message string) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
+	id := testRunID(t, "0123456789abcdef")
+	identity := kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: source, Operation: operation}
+	spec := kube.WorkerSpec{Name: name, Namespace: "apps", Identity: identity, Image: "example/repo:v1", Args: []string{string(operation)}, ActiveDeadline: time.Minute}
+	if operation == run.OperationBackup {
+		spec.ClonePVCName = "clone"
+	} else {
+		spec.TargetPVCName = source
+	}
+	job, err := kube.BuildWorkerJob(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.UID = types.UID(name + "-uid")
+	if terminal {
+		job.Status.Failed = 1
+	}
+	pod := workerPod(job, terminal, message)
+	return job, pod
+}
+
+func inspectionFixture(t *testing.T, name, source string, operation run.Operation, terminal bool, message string) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
+	id := testRunID(t, "0123456789abcdef")
+	ref, err := repository.NewRepositoryRef("home", "apps", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: id, Operation: operation, Repository: ref}
+	encoded, err := restic.EncodeInspectionRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: source, Operation: operation}
+	job, err := kube.BuildInspectionJob(kube.InspectionJobSpec{Name: name, Namespace: "apps", Identity: identity, Request: request, Image: "example/repo:v1", Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.UID = types.UID(name + "-uid")
+	if terminal {
+		job.Status.Succeeded = 1
+	}
+	if message == "" && terminal {
+		result := repository.InspectionResult{Version: repository.InspectionVersion, RunID: id, Operation: operation, Repository: ref, Status: repository.InspectionRepositoryAbsent}
+		encodedResult, err := repository.EncodeInspectionResult(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message = string(encodedResult)
+	}
+	return job, workerPod(job, terminal, message)
+}
+
+func workerPod(job *batchv1.Job, terminal bool, message string) *corev1.Pod {
+	labels := make(map[string]string, len(job.Spec.Template.Labels)+1)
+	for key, value := range job.Spec.Template.Labels {
+		labels[key] = value
+	}
+	labels["job-name"] = job.Name
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: job.Name + "-pod", Namespace: job.Namespace, Labels: labels, OwnerReferences: []metav1.OwnerReference{{UID: job.UID, Name: job.Name, Kind: "Job", Controller: ptrBool(true)}}}, Spec: job.Spec.Template.Spec, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	if terminal {
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: kube.WorkerContainerName, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: message}}}}
+	}
+	return pod
+}
+
+func enabledPVC(namespace, name string) *corev1.PersistentVolumeClaim {
+	return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: map[string]string{run.LabelEnabled: "true"}}}
+}
+
+func fixedIDs() run.IDSource {
+	return run.IDSource{Now: func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }, NewID: func() (string, error) { return "1111111111111111", nil }}
+}
+
+func jobCount(t *testing.T, client *fake.Clientset, namespace string) int {
+	t.Helper()
+	jobs, err := client.BatchV1().Jobs(namespace).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(jobs.Items)
+}
