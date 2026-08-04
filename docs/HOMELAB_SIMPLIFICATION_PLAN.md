@@ -1,13 +1,12 @@
 # Homelab Simplification Execution Plan
 
-**Status:** Approved and in progress. S0 through S4R are complete. S5 is
-paused at its committed cutover checkpoint and must be completed through the
-approved supplement in `docs/HOMELAB_S5_COMPLETION_PLAN.md`.
+**Status:** Approved execution record. S0 through S7 are complete; S8 is the
+remaining final-verification task.
 
 ## 1. Objective
 
 Reshape the repository around the behavioral contract in
-`docs/HOMELAB_DESIGN.md` and remove the pre-deployment architecture that is no
+`docs/DESIGN.md` and remove the pre-deployment architecture that is no
 longer part of the product.
 
 This is a clean cutover. The final implementation does not retain backwards
@@ -39,7 +38,7 @@ never run two implementation agents at the same time.
   follow-up instructions only while completing its current task; after its
   handoff is accepted, do not reuse it for implementation, review, remediation,
   or a later task.
-- Give the agent only its task ID, this plan, `docs/HOMELAB_DESIGN.md`, and the
+- Give the agent only its task ID, this plan, `docs/DESIGN.md`, and the
   repository guidance it must read.
 - Do not start the next task until the current task's focused checks and
   repository-wide compile gate pass.
@@ -66,15 +65,11 @@ git diff --check
 
 Do not add an E2E baseline run.
 
-Before dispatching S0, the coordinator must verify that `AGENTS.md` names
-`docs/HOMELAB_DESIGN.md` as the approved target contract for this cutover and
-explicitly marks the current `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, and
-`docs/TESTING.md` as non-authoritative pre-cutover descriptions. This guidance
-was added when the plan was finalized; if it is missing or stale, restore it
-before implementation begins. Without that explicit precedence, an
-implementation agent must stop when the old and new documents conflict. S7
-removes the temporary distinction by promoting the homelab design to
-`docs/DESIGN.md` and refreshing the other public documentation.
+Before dispatching S0, the coordinator was required to verify that `AGENTS.md`
+named the approved target contract and explicitly marked the then-current
+`docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, and `docs/TESTING.md` as
+non-authoritative pre-cutover descriptions. S7 promoted the finalized contract
+to `docs/DESIGN.md` and refreshed the public documentation.
 
 ### 2.2 Keep every handoff buildable
 
@@ -484,15 +479,9 @@ source/target PVC mount is a contract conflict and blocks S5.
 
 ## 9. S5 — Cut over the Go runtime and delete the old architecture
 
-**Completion amendment:** The first S5 pass completed the code deletion and a
-buildable runtime cutover but did not satisfy this section as a whole. Complete
-S5 through the serial S5A through S5E tasks in
-`docs/HOMELAB_S5_COMPLETION_PLAN.md`. That supplement replaces the original
-single-agent execution model for S5 only; the 17 tasks, focused verification,
-and deletion sweep below remain the acceptance criteria.
-
-**Owners:** Five fresh serial task agents under the fresh coordinator defined
-by the S5 completion supplement. Do not dispatch another monolithic S5 agent.
+**Completion note:** S5 was completed through its serial completion tasks. The
+17 tasks, focused verification, and deletion sweep below remain its acceptance
+record.
 
 **Files:**
 

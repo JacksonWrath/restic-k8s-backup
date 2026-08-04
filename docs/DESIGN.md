@@ -1,808 +1,652 @@
-# Kubernetes PVC Backups via CSI Snapshots and Restic
+# Homelab Kubernetes PVC Backup Design
 
-This document defines the architectural design of the **restic-k8s-backup**
-application—a lightweight, highly resilient, and declarative backup
-orchestrator for personal Kubernetes clusters with CSI snapshot support.
+**Status:** Approved behavioral contract.
 
-**Pre-cutover notice:** This document describes the implementation being
-replaced and is not the approved target contract. Use
-[HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) as the approved behavioral contract and
-[HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md) for the
-ordered cutover. Task S7 will replace this document with the finalized homelab
-design and refresh the implementation and testing guides.
+## 1. Purpose
 
----
+This application backs up selected Kubernetes PersistentVolumeClaims (PVCs)
+to Restic repositories on an NFS share. It is intended for a homelab: it must
+be straightforward to deploy and maintain, easy to inspect and troubleshoot,
+and trustworthy enough to show that a PVC backup was created and that selected
+backups can be restored with the expected file contents and directory tree.
 
-## 1. High-Level Architecture
+The application is a finite CLI run by a Kubernetes CronJob. It is not a
+long-running controller and does not define custom resources.
 
-The backup system utilizes the **Snapshot-and-Clone** pattern to back up live persistent volumes to an external NFS server without disrupting active workloads. The orchestration logic is implemented as a lightweight Go CLI executed via a Kubernetes `CronJob`.
+## 2. Goals
 
-### Architectural Components
+- Back up a crash-consistent CSI snapshot rather than a live mounted PVC.
+- Keep the application PVC isolated from backup-side writes.
+- Store each PVC in its own encrypted Restic repository.
+- Distinguish complete backups from incomplete or interrupted candidates.
+- Periodically restore a newly created backup and compare it with the exact
+  clone from which the backup was made.
+- Resume useful work after interruption without allowing stale work to block
+  later scheduled backups indefinitely.
+- Apply configurable retention automatically and run pruning often enough that
+  repository size does not require routine operator attention.
+- Provide an explicit, safe restore mode for a recreated cluster and for
+  rollback to a named snapshot.
+- Keep machine state small and keep diagnostic details in logs.
+- Make uninstall and development reset easy through explicit cleanup of
+  application-managed Kubernetes resources.
 
-```mermaid
-flowchart TD
-    subgraph K8s [Kubernetes Cluster]
-        CronJob[Backup CronJob] -->|Runs| Orchestrator[Go Orchestrator Pod]
-        Orchestrator -->|1. Creates| Snapshot[VolumeSnapshot]
-        Orchestrator -->|2. Provisions| ClonePVC[Clone PVC]
-        Orchestrator -->|3. Launches| Job[Restic Backup Job]
-        
-        AppPVC[Active App PVC] -->|Point-in-Time Ref| Snapshot
-        Snapshot -->|Data Source| ClonePVC
-        
-        Job -->|Mounts RO| ClonePVC
-        Job -->|Mounts RW| NamespaceNFS[Managed namespace NFS PVC]
-    end
+## 3. Non-goals
 
-    subgraph External [External Storage]
-        NamespaceNFS -->|NFS Client| NFSServer[NFS Server]
-        NFSServer -->|Writes to| ResticRepos[Separate Restic Repos<br>/export/backup/restic/restic-k8s-backup/v2/scope/namespace/pvc/]
-    end
-```
+- Application-consistent database backups, pre-backup hooks, or post-restore
+  application validation.
+- Multiple live clusters writing to the same repository scope.
+- Automatic restoration during a normal backup run.
+- Adopting an existing PVC or repository into a new local baseline.
+- Backwards compatibility or migration from earlier repository layouts,
+  metadata formats, resource labels, or pipeline state.
+- A repository transaction layer alongside Restic, including custom HEAD
+  files, commit records, hashes, maintenance ledgers, or writer locks.
+- Repairing malformed Kubernetes resources, stale bindings, or partially
+  managed infrastructure.
+- Treating Kubernetes annotations as a diagnostic log store.
+- Deleting repository contents through Kubernetes cleanup.
 
----
+## 4. Operating assumptions
 
-## 2. The Backup Lifecycle
+- One live cluster name owns a repository scope at a time. Avoiding concurrent
+  clusters with the same cluster name and NFS root is an operator
+  responsibility.
+- The configured CSI driver supports VolumeSnapshots and creating PVCs from
+  them.
+- The NFS share is reliable enough for Restic and is reachable from target
+  namespaces.
+- The Restic password is supplied through a Kubernetes Secret.
+- Workloads are scaled down before restore. The application also refuses to
+  restore while another active Pod mounts the target PVC.
+- Pod logs may be retained outside Kubernetes. Kubernetes resources and PVC
+  annotations therefore carry only orchestration state.
 
-The orchestrator executes a strict, multi-phase lifecycle for each targeted Persistent Volume Claim (PVC).
+## 5. Configuration and PVC discovery
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant O as Go Orchestrator
-    participant API as K8s API Server
-    participant CSI as CSI Storage Driver
-    participant J as Restic Backup Job
-    participant P as Source PVC
-    
-    O->>API: List PVCs with backup annotations
-    API-->>O: Target PVCs (e.g. app-data-pvc)
-    
-    rect rgb(20, 30, 40)
-        note right of O: Phase 2: Snapshot
-        O->>API: Create identity-bound VolumeSnapshot
-        API->>CSI: Provision Snapshot
-        loop Wait until readyToUse == true
-            O->>API: Get VolumeSnapshot status
-        end
-    end
+The global configuration defines:
 
-    rect rgb(30, 20, 40)
-        note right of O: Phase 3: Clone
-        O->>API: Create PVC with VolumeSnapshot dataSource
-        API->>CSI: Clone Volume from Snapshot
-        loop Wait until PVC status == Bound
-            O->>API: Get PVC status
-        end
-    end
+- Cron wake-up schedule and target namespace scope.
+- Backup interval.
+- Cluster name.
+- NFS server, export path, optional subpath, and CSI driver.
+- Source Restic password Secret and key.
+- Default VolumeSnapshotClass.
+- Default daily and weekly retention values.
+- Global prune interval.
+- Verification interval. When absent, restore-and-compare verification is
+  disabled.
+- Maximum concurrent PVC workers, defaulting to one.
+- Worker active deadline.
+- Normal, restore-only, or explicit managed-resource cleanup mode.
 
-    rect rgb(20, 40, 30)
-        note right of O: Phase 4: Backup
-        O->>API: Launch Restic Job (with Clone PVC & NFS PVC)
-        J->>J: Restic candidate backup (Read-Only Clone PVC -> NFS Repo)
-        J->>J: Record exact full Restic snapshot ID
-        loop Wait until Job Succeeded or Failed
-            O->>API: Get Job status
-        end
-    end
+The cluster name is the sole repository-scope identifier. A separate
+repository-scope concept is not required.
 
-    rect rgb(40, 20, 20)
-        note right of O: Phase 5: Accept, finalize, clean up, retain
-        O->>API: Verify exact candidate when due
-        O->>API: Atomically commit candidate in repository metadata
-        O->>P: Persist matching accepted result metadata
-        O->>API: Delete Restic Backup Job
-        O->>API: Delete Clone PVC
-        O->>API: Delete VolumeSnapshot
-        O->>API: Run HEAD-safe retention maintenance
-    end
-```
-
-### Phase Details
-
-#### Phase 1: Discovery & Trigger
-- The Orchestrator queries the Kubernetes API for PVCs matching a specific label:
-  - Label: `backup.restic.io/enabled: "true"`
-- Standard configurations (such as retention policy, snapshot class name, etc.) are read from the PVC's annotations:
-  - `backup.restic.io/retention-keep-daily: "7"`
-  - `backup.restic.io/retention-keep-weekly: "4"`
-  - `backup.restic.io/snapshot-class: "rook-ceph-block"`
-
-#### Phase 2: Volume Snapshotting
-- A new `VolumeSnapshot` CRD object is created under the same namespace as the target PVC.
-- The orchestrator waits for `status.readyToUse == true`. The configured CSI
-  driver provides the crash-consistent storage snapshot.
-
-#### Phase 3: Volume Cloning
-- A temporary `PersistentVolumeClaim` is created.
-- The `spec.dataSource` points to the newly created `VolumeSnapshot`.
-- The storage class and capacity are derived exactly from the source PVC to ensure structural compatibility.
-- Binding a temporary PVC to the snapshot creates an isolated replica of the
-  filesystem at that point in time; the backup Job mounts that clone read-only.
-
-#### Phase 4: Restic Backup Execution
-- A Kubernetes `Job` is spun up to run the Restic runner image.
-- **Volume Mounts:**
-  1. The **Clone PVC** is mounted **Read-Only** (e.g., at `/data`). This protects active backups from any accidental write operations.
-  2. The stable managed **namespace NFS PVC** is mounted **Read-Write** (e.g., at `/mnt/restic-nfs`).
-- **Commands Executed:**
-  - Identity-aware repository inspection and initialization through the
-    repository-state runner. Initialization is permitted only for a truly
-    absent v2 repository with a valid create-only intent.
-  - `restic backup /data --host <cluster-name>` with the complete typed tag set
-    defined in the repository recovery contract below.
-- Successful backup requires both a successful Restic backup and capture of the exact Restic snapshot ID it created. A no-op or restore-only probe is not a successful backup.
-- The Orchestrator polls the Job status. Logs are available for operators, but are not the sole durable machine-readable result channel.
-- When verification is due, a separate runner restores that exact snapshot ID into a temporary PVC and compares it with the same clone used by the backup.
-
-#### Phase 5: Repository Acceptance, Durable Finalization, Cleanup, and Retention
-- The orchestrator reads the runner outcome and verifies the exact candidate
-  when verification is due. A repository-state runner then validates the
-  candidate and atomically advances repository `HEAD` to an immutable commit.
-- The source PVC is finalized only after repository acceptance, and the PVC
-  result must name the same pipeline, commit, and full snapshot ID as `HEAD`.
-  If repository commit or source PVC finalization fails, completed Jobs and
-  other evidence are preserved so a restart can retry without rerunning Restic.
-- After durable finalization succeeds, the orchestrator performs ownership-aware cleanup in this order:
-  1. Delete the applicable backup, verification, repository-state, or restore `Job` resources (and their associated Pods to release resource claims).
-  2. Delete any verification PVC.
-  3. Delete the **Clone PVC** so the storage provider can reclaim the derived volume.
-  4. Delete the **VolumeSnapshot** so the storage provider can reclaim its snapshot data according to the configured snapshot policy.
-- Cleanup is bounded and fails closed. A failed list, ownership check, or active-mount check is not permission to delete. Stable per-namespace NFS resources are not part of normal pipeline cleanup.
-- Retention is separate post-acceptance maintenance. It begins only after PVC
-  finalization and pipeline cleanup, refuses any plan that removes the exact
-  `HEAD` snapshot, and reports failure separately without revoking backup
-  acceptance.
-
----
-
-## 3. Resilience, Resumption, and Failsafe Routines
-
-In production-like homelabs, jobs can be evicted, nodes can crash, and network connections to NFS servers can drop. Rather than acting as a simple fire-and-forget script, the orchestrator is designed as a **reconciler capable of seamless resumption**.
-
-### Separate durability domains
-
-The system has two deliberately separate durable-state authorities:
-
-- Kubernetes resources and source-PVC finalization metadata authorize
-  reconstruction, adoption, mutation, and cleanup of in-cluster pipeline
-  resources. Repository metadata never grants Kubernetes ownership.
-- Repository identity, immutable commits, and `HEAD` select the exact accepted
-  Restic snapshot after Kubernetes state loss. They do not replace Kubernetes
-  evidence while an in-cluster pipeline is resumable.
-
-When both domains exist, repository scope, source identity, pipeline ID,
-commit ID, full snapshot ID, and verification facts must agree before the
-orchestrator records success or cleans up evidence. A contradiction fails
-closed and preserves the Kubernetes resources.
-
-### Metadata Stamping (State Tracking)
-Every ephemeral resource provisioned by the orchestrator is stamped with metadata identifying its context and stage:
-- Labels:
-  - `backup.restic.io/managed-by: restic-backup-orchestrator`
-  - `backup.restic.io/source-pvc: <safe-source-identity>`
-  - `backup.restic.io/operation: <backup | restore | bootstrap-restore | bootstrap-probe | retention-maintenance>`
-  - `backup.restic.io/stage: <snapshot | clone | backup | verify-restore | verify | restore | bootstrap-probe | repository-inspect | repository-initialize | repository-commit | repository-restore-resolve | repository-restore-validate | retention | nfs | credentials>`
-  - `backup.restic.io/pipeline-id: <safe-pipeline-identity>`
-- Annotations:
-  - Full human-readable source and pipeline values that cannot safely fit in labels.
-
-`verify` and `verify-restore` are stages of a `backup` operation rather than separate operations. Resource names and metadata alone do not establish ownership. Before adopting, observing as authoritative, mutating, or deleting an existing resource, the orchestrator validates management identity, pipeline identity, and the workflow-relevant immutable configuration.
-
-`repository-initialize` and `repository-commit` are stages of a `backup`
-operation. Automatic `retention` is a post-acceptance stage of that operation;
-an operator-requested later attempt uses the distinct `retention-maintenance`
-operation. `repository-inspect` uses the operation whose decision it serves.
-`repository-restore-resolve` and `repository-restore-validate` are read-only
-stages of `restore` or `bootstrap-restore`.
-Every stage has one immutable runner contract used for both creation and
-resumption; no stage is inferred from a command string.
-
-### State Reconstruction on Resumption
-If the orchestrator is terminated (e.g. node eviction, OOM kill) mid-run, a restarted instance does not blind-delete resources or start from scratch. Instead, it **reconstructs the state of the pipeline** for each target PVC:
-
-```mermaid
-stateDiagram-v2
-    [*] --> ScanResources : Orchestrator Starts
-    ScanResources --> CheckActiveResources : Query labels matching PVC
-    
-    state CheckActiveResources {
-        [*] --> DetectGaps
-        DetectGaps --> State_NoResources : No snapshot, PVC, or Job found
-        DetectGaps --> State_SnapshotOnly : Snapshot exists, no Clone PVC
-        DetectGaps --> State_CloneOnly : Snapshot & Clone PVC exist, no Job
-        DetectGaps --> State_JobActive : Exact runner Job is active
-        DetectGaps --> State_JobCompleted : Exact runner Job is terminal
-        DetectGaps --> State_CleanupOnly : Matching durable finalization exists
-        DetectGaps --> State_NeedsAttention : Conflicting/incomplete identity group
-    }
-
-    State_NoResources --> Phase1_Snapshot : Create Snapshot
-    State_SnapshotOnly --> Phase2_Clone : Wait for Snapshot ready -> Create Clone PVC
-    State_CloneOnly --> Phase3_Backup : Wait for PVC bound -> Launch Restic Job
-    State_JobActive --> Phase4_Wait : Reattach by Job UID -> observe owned Pod
-    State_JobCompleted --> Phase5_Reconcile : Read stage-specific outcome
-    State_CleanupOnly --> Phase5_Cleanup : Never create another runner
-    State_NeedsAttention --> [*] : Report explicit conflict
-    
-    Phase1_Snapshot --> Phase2_Clone
-    Phase2_Clone --> Phase3_Backup
-    Phase3_Backup --> Phase4_Wait
-    Phase4_Wait --> Phase5_Reconcile : Job finishes
-    Phase5_Reconcile --> Phase5_Runner : Create or resume next required runner
-    Phase5_Runner --> Phase4_Wait
-    Phase5_Reconcile --> Phase5_Finalize : HEAD accepts exact candidate
-    Phase5_Finalize --> Phase5_Cleanup : Persist source PVC result
-    Phase5_Finalize --> [*] : Preserve evidence if persistence fails
-    Phase5_Cleanup --> [*] : Delete owned ephemeral resources
-```
-
-- **Detecting Completed Jobs**: If a runner Job is already complete, the resumed orchestrator reads its exact outcome and retries durable finalization before considering cleanup. Completed evidence is not discarded merely because the Job stopped running.
-- **Immutable reconstruction**: A candidate snapshot, derived PVC, or runner Job must prove its source, data source, mounts, selector, credential reference, script contract, operation, stage, source, and pipeline relationships. Metadata-correct but spec-incompatible resources become `NeedsAttention` and remain untouched.
-- **UID-bound runner observation**: Pod labels only narrow discovery. Logs, termination results, failure details, and deletion use the single Pod whose controlling owner reference matches the exact Job UID. Missing or ambiguous ownership fails closed; creation time is never a tiebreaker.
-- **Runner Job retention**: Runner Jobs do not set an automatic Kubernetes TTL. Successful pipeline Jobs are removed only after matching repository/PVC finalization; retention Jobs are removed only after their maintenance result is projected. Interrupted or failed evidence remains until resumption or explicit managed-resource cleanup.
-- **Repository-stage reconstruction**: Inspection, initialization, commit,
-  restore-resolution, restore-validation, and retention Jobs are reconstructed
-  and observed by the same
-  exact Job/Pod UID rules as Restic data Jobs. A terminal commit outcome is
-  cross-checked against canonical HEAD and commit bytes before PVC finalization;
-  a contradiction becomes `NeedsAttention` and cannot clean up evidence.
-- **Independent Finalization per PVC**: Each PVC pipeline is independent. Once one pipeline has a durable result, its owned ephemeral resources can be cleaned up without waiting for other PVCs. A failed finalization preserves that pipeline's evidence.
-- **Cleanup-only reconstruction**: If durable source-PVC metadata matches a remaining pipeline's identity, operation, status, and exact result identity, that pipeline is closed and may only resume idempotent cleanup. It cannot transition back to Restic runner creation after partial cleanup.
-- **Durable Run Tracking**: Before successful cleanup, the orchestrator stamps a state marker on the **Source PVC** using annotations:
-  - `backup.restic.io/last-attempt-timestamp: <rfc3339-timestamp>`
-  - `backup.restic.io/last-attempt-status: <Succeeded | Failed | VerificationFailed | BootstrapRequired | SafetyLockRejected | RepositoryMissing | RepositoryStateMissing | NeedsAttention>`
-  - `backup.restic.io/last-attempt-operation: <backup | restore | bootstrap-restore | bootstrap-probe>`
-  - `backup.restic.io/last-attempt-pipeline-id: <pipeline-identity>`
-  - `backup.restic.io/last-backup-run: <orchestrator-job-name>` (the parent execution Job ID, e.g., `backup-orchestrator-28634120`)
-  - `backup.restic.io/last-backup-timestamp: <rfc3339-timestamp>`
-  - `backup.restic.io/last-backup-status: "Succeeded"`
-  - `backup.restic.io/last-backup-repository-scope: <repository-scope>`
-  - `backup.restic.io/last-backup-commit: <repository-commit-id>`
-  - `backup.restic.io/last-backup-snapshot: <exact-restic-snapshot-id>`
-  - `backup.restic.io/last-backup-acceptance-mode: pipeline-policy`
-  - `backup.restic.io/last-backup-snapshot-identity-version: typed-v1`
-  - `backup.restic.io/last-backup-verification-status: <succeeded | not-required>`
-  - `backup.restic.io/last-restore-validation-timestamp: <rfc3339-timestamp>` remains the latest successful verification time and is absent until one exists
-  - Restore outcomes use separate `last-restore-*` annotations and never imply backup success.
-  
-  When the orchestrator starts, it combines durable source PVC metadata with explicitly related Kubernetes resources to reconstruct the pipeline. Multiple candidates are not resolved by creation time or a "newest wins" rule; conflicting or incomplete groups produce a `NeedsAttention` outcome.
-
-Resources created by releases before pipeline identities were introduced are an
-explicit upgrade boundary. They are reported as `NeedsAttention` and are never
-adopted into a new pipeline by name or creation time. Before deploying across
-that boundary, remove those legacy ephemeral resources with explicit managed
-resource cleanup; compatible resources that already carry a pipeline identity
-remain resumable.
-
-### Failed Verification Recovery
-
-A failed verification is durably recorded but is not a successful backup. The
-orchestrator retains the full pipeline evidence group and reports the same
-failure on restart. Operators inspect the backup/verification Jobs and the two
-derived PVCs, correct the cause, and run explicit managed-resource cleanup.
-The next normal run then creates a new pipeline. This avoids both silently
-accepting an unverified snapshot and accidentally reconstructing an incomplete
-pipeline after partial cleanup.
-
-### Signal Handling & Graceful Shutdown
-If the Go orchestrator receives a termination signal (`SIGINT`, `SIGTERM`), it stops starting new work and does not terminate an active runner merely because observation was canceled. It detaches from log streams and leaves Kubernetes resources available for reconstruction. Any intentional cancellation cleanup uses an ownership-aware, bounded context derived with `context.WithoutCancel`.
-Upon restart, the orchestrator will automatically re-attach to the still-running Job (or detect it as completed if it finishes before the orchestrator is back online), preventing backup interruption. Once the Job finishes, its outcome is stamped onto the source PVC before ephemeral resources are cleaned up.
-
-
----
-
-## 4. NFS Storage and Restic Repo Layout
-
-### Stable Per-Namespace NFS Infrastructure
-Rather than defining inline NFS mounts in every runner Job, the orchestrator ensures a static, managed NFS `PersistentVolume` and `PersistentVolumeClaim` for each target namespace. Jobs in that namespace mount the stable PVC.
-
-- Normal runs ensure, validate, and reuse the NFS PV/PVC; they do not delete it when a pipeline or orchestrator run finishes.
-- Existing resources are reusable only when their management metadata and relevant immutable configuration match the requested server, share, CSI driver, PV/PVC relationship, and namespace.
-- A same-named unmanaged resource or incompatible managed resource causes a clear error and remains untouched. Reconciliation reads and validates both sides of the pair before creating a missing resource or changing binding metadata.
-- A stale claim UID may be cleared only on a proven-compatible managed PV after the paired PVC has also passed validation; a matching name alone is never sufficient.
-- NFS infrastructure is removed only by explicit managed-resource cleanup. That cleanup prevalidates ownership of the full pair and preserves the resources if resource reads, Pod listing, or active-mount inspection fails. A terminating non-terminal Pod is still considered active.
-- Explicit NFS cleanup requires the same server, share/subpath, and CSI-driver configuration used to render the expected pair. Missing configuration preserves the pair and returns an actionable error while independently validated pipeline cleanup may continue.
-
-### Repository identity and layout
-
-Each logical PVC has its own Restic repository. New repositories use this
-versioned, collision-free layout:
+PVCs opt in with:
 
 ```text
-/mnt/restic-nfs/restic-k8s-backup/v2/<scope>/<namespace>/<pvc>/
-├── repository/
-└── metadata/
-    ├── repository.json
-    ├── HEAD.json
-    ├── commits/<commit-id>.json
-    ├── pending/initialize-<initialization-id>.json
-    ├── maintenance/retention/<maintenance-id>/
-    │   ├── attempt-1-intent.json
-    │   ├── attempt-1-result.json
-    │   ├── attempt-2-intent.json
-    │   └── attempt-2-result.json
-    └── writer.lock/lock.json
+backup.restic.io/enabled=true
 ```
 
-`repository-scope` is an explicit stable backup-domain identifier supplied by
-`--repository-scope` and the matching Jsonnet `repositoryScope` field. An
-omitted value defaults to `cluster-name` only when that value is itself a valid
-scope. It is never derived from a Kubernetes cluster UID. A replacement
-cluster reuses the original scope; simultaneously live clusters sharing one
-export use different scopes.
-
-Scope and namespace are lowercase DNS-1123 labels of 1 through 63 bytes. PVC
-is a lowercase Kubernetes DNS-1123 subdomain of 1 through 253 bytes. The
-pipeline ID is exactly the existing lowercase
-`YYYYMMDDtHHMMSS.NNNNNNNNNz-<16 lowercase hex>` form. Full Restic repository
-and snapshot IDs are exactly 64 lowercase hexadecimal characters. Commit IDs
-are exactly pipeline IDs. These limits apply before a path, tag, Job, or
-record is constructed.
-
-One typed resolver owns all repository and metadata paths. Record values never
-supply an arbitrary path. The resolver rejects non-absolute or non-canonical
-mount roots, traversal, empty components, unsupported layouts, and any
-symlink encountered from the mount root through the selected repository or
-metadata path. The only supported layout is `v2`. An old flat or otherwise
-unexpected repository is not registered or migrated automatically; inspection
-fails closed with an actionable unsupported-repository diagnostic.
-
-### Public repository record contract
-
-Repository record version 1 is a public recovery contract.
-Files are UTF-8 canonical JSON produced from the concrete schemas below: field
-order is the documented order, there is no insignificant whitespace or
-trailing newline, strings use Go `encoding/json` escaping, and unknown or
-duplicate fields are rejected. Readers parse, validate, re-encode, and require
-the bytes to match exactly. Timestamps are canonical UTC RFC3339Nano values
-ending in `Z`. SHA-256 values are 64 lowercase hexadecimal characters and are
-calculated over the canonical bytes of the referenced record.
-
-`metadata/repository.json` is immutable and create-only:
-
-```json
-{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","layout":"v2","resticRepositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","createdAt":"2026-08-02T12:00:00Z"}
-```
-
-`createdAt` is the identity-publication time. No filesystem timestamp is
-treated as repository creation evidence.
-
-Before initializing a truly absent v2 repository, the runner create-only
-publishes an initialization intent with exactly `version`,
-`repositoryScope`, `namespace`, `pvc`, `layout`, `initializationId`, and
-`createdAt`, in that order. `layout` must be `v2` and `initializationId` is a
-pipeline ID. Initialization may resume only when that exact intent is valid
-and the observed Restic repository has no snapshots or conflicting identity.
-The identity record is published only after the 64-character Restic repository
-ID is read back, after which the intent is removed. An existing repository
-without a valid identity or initialization intent is unregistered and fails
-closed.
-
-An immutable acceptance commit has this exact schema (nullable fields are
-present as JSON `null`):
-
-```json
-{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","commitId":"20260802t120000.000000000z-0123456789abcdef","backupPipelineId":"20260802t120000.000000000z-0123456789abcdef","acceptanceMode":"pipeline-policy","snapshotIdentityVersion":"typed-v1","snapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","backupCompletedAt":"2026-08-02T12:05:00Z","acceptedAt":"2026-08-02T12:08:00Z","verification":{"status":"succeeded","completedAt":"2026-08-02T12:08:00Z"},"legacyRegistration":null}
-```
-
-`acceptanceMode` is `pipeline-policy` and `snapshotIdentityVersion` is
-`typed-v1`. Verification is `succeeded` with a non-null completion time or
-`not-required` with a null time. The commit uses the pipeline ID as both commit
-and backup pipeline ID. The existing `legacyRegistration` field is reserved
-and must be JSON `null`; unsupported non-null pre-release shapes are rejected
-instead of decoded through a compatibility branch.
-
-`metadata/HEAD.json` is the only replaceable acceptance pointer:
-
-```json
-{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","generation":17,"commitId":"20260802t120000.000000000z-0123456789abcdef","snapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","commitSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","latestSuccessfulVerification":{"commitId":"20260726t120000.000000000z-fedcba9876543210","completedAt":"2026-07-26T12:08:00Z"}}
-```
-
-Generation starts at 1 and increases by exactly one. The latest successful
-verification is null until one exists, points to the current commit when it
-was verified, and otherwise carries forward the prior validated value.
-
-The writer-lock record contains exactly `version`, repository source fields,
-`operation` (`initialize`, `commit`, or `retention`), `pipelineId`,
-`jobNamespace`, `jobName`, `jobUid`, and `acquiredAt`. Kubernetes Job
-namespace/name follow Kubernetes name validation and `jobUid` is a UUID.
-
-Retention uses a distinct validated `maintenanceId` with the same lexical form
-as a pipeline ID. A maintenance ID identifies one automatic or explicit
-action; `attempt` is 1 or 2 within that action. Records are an append-only audit
-and reconstruction ledger and never authorize Kubernetes ownership or choose a
-recovery snapshot.
-
-An immutable intent has this exact canonical field order:
-
-```json
-{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","maintenanceId":"20260802t120000.000000000z-0123456789abcdef","attempt":1,"repositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","headGeneration":17,"commitId":"20260802t120000.000000000z-0123456789abcdef","commitSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","snapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","policy":{"keepDaily":7,"keepWeekly":4},"snapshotFilter":{"tags":["restic-k8s-backup:v1","scope:homelab-primary","namespace:apps","pvc:postgres-data"]},"consideredSnapshotIds":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"keptSnapshotIds":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"removedSnapshotIds":[],"startedAt":"2026-08-02T12:10:00Z"}
-```
-
-The tag array is in the shown marker/scope/namespace/PVC order and is passed to
-Restic as one conjunctive filter. Every considered snapshot must have those
-four typed source tags and exactly one valid typed pipeline tag. The three ID
-arrays contain sorted, unique full Restic IDs. Kept and removed are disjoint;
-their union is exactly considered. The selected HEAD snapshot is considered
-and kept and is never removed. Policy values are non-negative and not both
-zero. Canonical intent bytes are the sole authorization for the recorded exact
-removal set, and their SHA-256 is the intent identity used by the result.
-
-An immutable terminal result has this exact canonical field order:
-
-```json
-{"version":1,"repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","maintenanceId":"20260802t120000.000000000z-0123456789abcdef","attempt":1,"commitId":"20260802t120000.000000000z-0123456789abcdef","status":"succeeded","intentSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","completedAt":"2026-08-02T12:11:00Z","error":null,"repositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","postHeadGeneration":17,"postCommitSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","postSnapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","headSnapshotRediscovered":true}
-```
-
-`status` is `succeeded` or `failed`. Success requires null error, exact
-post-operation identity equal to the intent proof, and
-`headSnapshotRediscovered:true`. Failure requires a trimmed printable error of
-1 through 1024 bytes and records the strongest observation available; the four
-post-operation proof fields are nullable, including a nullable rediscovery
-boolean when observation is uncertain. Completion cannot precede intent start.
-If execution cannot publish a canonical result, absence of the result means
-the attempt is incomplete; no failure record is fabricated from partial
-knowledge.
-
-### Repository publication and storage assumptions
-
-The runner acquires the writer lock with atomic create-only directory
-creation. It writes create-only immutable records through a same-directory
-temporary file, flushes the file, publishes without replacement, and flushes
-the containing directory. To advance `HEAD`, it writes and flushes a
-same-directory temporary file, atomically renames it over `HEAD.json`, flushes
-the directory, and reads back identity, HEAD, and the selected commit. Before
-replacement it proves the previous generation and commit still match what it
-read before acquiring the lock. A crash therefore selects the old or new HEAD,
-never an orphan commit by filename or time. Stale locks are never broken by
-age; repair is explicit and ownership-aware.
-
-Supported NFS storage must provide exclusive create/mkdir, atomic
-same-filesystem rename, file and directory flush durability, and close-to-open
-read consistency for one mounted export. Repository and metadata paths may not
-cross filesystems. If these properties or no-symlink traversal cannot be
-established, repository-state mutation and automatic recovery are unsupported
-and fail closed.
-
-The records protect against torn writes, accidental edits, misplaced files,
-and contradictions. A malicious writer with NFS write access, rollback of the
-entire export, and availability attacks are out of scope. Records are not
-separately signed: there is no repository-adjacent signing key, and the Restic
-password remains only in externally recreated Kubernetes Secret state. Every
-commit and restore still validates the encrypted Restic repository ID, exact
-snapshot ID, and expected snapshot tags. A future authenticated-record version
-would require a new explicit public record version and migration.
-
-### Typed snapshot tags
-
-Every new snapshot carries exactly one of each machine tag:
+An enabled PVC may request one immediate backup with:
 
 ```text
-restic-k8s-backup:v1
-scope:<repository-scope>
+backup.restic.io/force-backup=true
+```
+
+The orchestrator consumes this annotation atomically when it records the new
+current run. It is intended as an imperative development and operator trigger,
+not as a value that a manifest reconciler continuously reapplies. It is
+ignored in restore-only mode.
+
+A PVC may override:
+
+- VolumeSnapshotClass.
+- Daily retention.
+- Weekly retention.
+
+In restore-only mode a PVC may optionally request an older snapshot with:
+
+```text
+backup.restic.io/restore-snapshot=<full-64-character-restic-snapshot-id>
+```
+
+Short prefixes are not supported. If the annotation is absent, restore mode
+selects the newest complete backup.
+
+A deliberately destructive restore to a non-empty PVC additionally requires:
+
+```text
+backup.restic.io/restore-allow-non-empty=true
+```
+
+This annotation is ignored outside restore-only mode. When a restore attempt
+observes it, the orchestrator removes it with an exact compare-and-patch before
+creating the Restore Job, whether the target is currently empty or non-empty.
+If that patch fails, the restore does not start. The authorization is therefore
+one-shot and must be added again after any failed or interrupted restore. The
+optional snapshot override is cleared after a successful restore.
+
+Invalid global configuration fails before work begins. Invalid PVC-specific
+configuration fails only that PVC and does not stop independent PVCs from
+being processed.
+
+## 6. Resource identity and ownership
+
+Every Kubernetes resource created by the application has these stable labels:
+
+```text
+backup.restic.io/managed-by=restic-k8s-backup
+backup.restic.io/instance=<cluster-name>
+```
+
+Ephemeral pipeline resources also have:
+
+```text
+backup.restic.io/run-id=<run-id>
+backup.restic.io/source-pvc=<pvc-name>
+backup.restic.io/operation=<backup|restore>
+```
+
+The stable management and instance labels authorize explicit managed-resource
+cleanup. Run and source labels group ordinary pipeline resources and prevent
+one PVC run from being confused with another.
+
+Ephemeral resource names include a run-specific suffix. A same-named resource
+without the stable management labels is never used, changed, or deleted.
+
+CronJob, Job, or Pod UIDs are not stable application identities. They may be
+used to observe the current Kubernetes owner relationship, but they are not
+used to decide which resources belong to an installation after redeployment.
+
+## 7. Repository layout and snapshot tags
+
+Each PVC has one Restic repository within the NFS-backed PVC:
+
+```text
+<cluster-name>/<namespace>/<pvc>/
+```
+
+The path components are validated Kubernetes-compatible names. Repository
+paths are derived from configuration and PVC identity, never from arbitrary
+annotations or repository contents.
+
+Every snapshot created by the application begins with these tags:
+
+```text
+cluster:<cluster-name>
 namespace:<namespace>
-pvc:<pvc>
-pipeline:<pipeline-id>
+pvc:<pvc-name>
+run:<run-id>
 ```
 
-Tags are built by the repository package, are at most 320 bytes each, and are
-validated before Job creation. Duplicate, missing, or contradictory machine
-tags fail validation. New candidates write only this typed machine set; no raw
-namespace/PVC compatibility tags are added.
+After a successful Restic backup and exact snapshot readback, the snapshot is
+given:
 
-### Acceptance, retention, and recovery
-
-The repository-state runner uses the same project-owned, immutable-version
-runner image as Restic. The first compatible runner bundles the helper built
-from this repository and Restic 0.18.1. Deployments must use an immutable
-semantic-version tag or image digest; floating tags are unsupported. All
-active backup, verification, repository inspection, initialization, commit,
-restore-resolution, restore-validation, retention, restore, and bootstrap-probe Jobs share the existing
-`--max-concurrent-jobs` capacity limit.
-
-A candidate becomes accepted only after backup succeeds, its full typed
-identity is validated, and any required verification succeeds. Under the
-writer lock the runner create-only publishes the immutable commit, advances
-HEAD by one generation, and performs exact readback. Only then may the source
-PVC be finalized with the same pipeline, commit, snapshot, acceptance mode,
-and verification facts. Cleanup still follows PVC finalization.
-
-Retention is post-acceptance maintenance. The automatic action for an accepted
-commit uses that commit/pipeline ID as its maintenance ID. An operator-requested
-action uses a fresh maintenance ID that differs from the current commit and
-every existing ledger ID. The identity rule makes the one automatic action for
-current HEAD discoverable without timestamps or directory ordering.
-
-The helper first validates repository identity, HEAD, selected commit,
-repository ID, the exact HEAD snapshot, and its typed tags. It resolves the PVC
-policy before Job creation, asks Restic for one structured dry-run plan using
-the complete conjunctive source-tag filter, strictly normalizes every group and
-full snapshot ID, and publishes the exact intent under the writer lock only
-after revalidating unchanged HEAD. Malformed, duplicate, partial, mixed-source,
-unexpected-group, or unaccounted output authorizes no mutation.
-
-Phase 4 executes the sorted full removal IDs in one `restic forget` invocation
-with no policy flags and no combined `--prune`; it never reruns the policy as
-the destructive command. An initially empty removal set skips `forget`.
-Already absent removal IDs are treated as reconciled, while every still-present
-removal candidate must retain the expected typed source identity. Once the set
-is reconciled, including an empty set, it runs one separate `restic prune`,
-rereads identity/HEAD/commit/repository/snapshot proof, and publishes one
-immutable terminal result before releasing the metadata writer lock. No newly
-discovered snapshot is added to an existing intent.
-
-PVC annotations separately project `last-retention-maintenance-id`,
-`last-retention-commit`, `last-retention-attempt`,
-`last-retention-started-at`, `last-retention-completed-at`,
-`last-retention-status`, `last-retention-intent-sha256`, and
-`last-retention-error`. Status is exactly `succeeded` or `failed`; the error
-annotation is absent on success. Projection is one exact compare-and-patch
-transaction and contradictory existing values become `NeedsAttention`.
-Retention changes neither `last-attempt-*` nor `last-backup-*`. A terminal Job
-is deleted only after its exact terminal result is projected and read back.
-Replacing an older retention projection is allowed only when it exactly
-matches its canonical terminal ledger and the new projection follows the
-documented attempt/action ordering; otherwise the patch is contradictory.
-
-An intent without a result resumes the same maintenance ID and attempt and
-does not consume a retry. A caught automatic attempt-1 failure makes the run
-fail; the next scheduled run dispatches attempt 2 before creating a new backup
-for that PVC, but only after the attempt-1 result is projected. A disabled PVC
-does not create any automatic maintenance Job, including a replacement for an
-intent-only attempt, although an already-created Job is still observed and a
-terminal ledger may still be projected. A caught attempt-2 failure exhausts
-that maintenance ID. Later scheduled runs may accept a new backup, whose
-automatic maintenance ID is its new commit ID.
-
-Attempt 2 runs a new complete dry-run under the same source, accepted HEAD,
-policy, and filter and publishes a new immutable intent. Its exact sets may
-differ after partial attempt-1 reconciliation, but it cannot change attempt 1,
-run after HEAD changes, or derive authorization from a non-failed result.
-
-An operator may request work through
-`--run-retention-maintenance=namespace/pvc`; this finite maintenance-only mode
-may target a disabled but existing PVC and never creates a backup. It first
-resumes exactly one current-HEAD incomplete or failed-attempt-1 action,
-regardless of origin. Only when none is actionable may it allocate a new
-explicit maintenance ID at attempt 1. Multiple actionable actions, a changed
-HEAD, an absent source PVC, or contradictory ledger/PVC/Job identity becomes
-`NeedsAttention`; neither scheduled nor explicit execution selects a "latest"
-maintenance directory. Retention failure makes the overall run fail but never
-revokes or alters accepted backup fields.
-
-An exact intent-only ledger may create a replacement Job with the same action
-and attempt after current source/HEAD validation; it never adopts a resource
-from repository evidence. An exact terminal ledger may be projected without a
-remaining Job after the same validation. Repository records still do not
-authorize adopting, mutating, or deleting any pre-existing Kubernetes
-resource.
-
-Automatic recovery requires valid matching identity, HEAD, commit, canonical
-hash, repository ID, exact snapshot, and source tags. An empty target restores
-the full HEAD snapshot ID. A non-empty target is safety-lock rejected. Missing
-or contradictory state starts no restore, initialization, retention, or
-fallback selection. Declarative `latest` means exact committed HEAD; it never
-means Restic raw latest. An operator-supplied hexadecimal selector may restore
-a non-HEAD snapshot only after exact repository/source identity validation.
-
-Old flat repositories and obsolete pre-release record shapes are unsupported.
-They fail closed and are never registered, migrated, dual-read, or selected by
-automatic recovery. Development repositories using those shapes may be
-discarded and recreated as typed v2 repositories.
-
-- Deduplication and Restic locking remain isolated to each logical PVC.
-- Repository metadata selects recovery data but never authorizes Kubernetes
-  ownership, mutation, adoption, or deletion.
-
----
-
-## 5. Security & RBAC Controls
-
-The orchestrator operates within the principle of least privilege, governed by a custom `ClusterRole`:
-
-### Secret Management
-- **Restic Repository Encryption**: The encryption key for each PVC repository is stored in a Kubernetes `Secret`. There will be one shared password for all repositories.
-- An operator-owned source Secret in the controller namespace contains the configured password key. It is read but never adopted or deleted.
-- Before scheduling runners, the orchestrator creates or rotates an owned `backup-restic-credentials` Secret in each target namespace. Same-named unmanaged or incompatible immutable Secrets are rejected and left untouched.
-- Backup, verification, and restore Jobs populate `RESTIC_PASSWORD` from that target Secret with `SecretKeyRef`; the literal password is not present in Job specifications.
-- Target credential Secrets persist across normal runs and are deleted only by explicit managed-resource cleanup after ownership validation.
-- Job-creating modes require an explicitly configured, immutable combined runner
-  image containing both the orchestrator helper and Restic. Upgrades require an
-  explicit manifest change followed by unit, vet, and minikube smoke
-  verification.
-
-### RBAC Privileges Required
-The Go Orchestrator ServiceAccount requires the following permissions:
-
-| API Group | Resources | Verbs | Reason |
-| --- | --- | --- | --- |
-| `""` (Core) | `persistentvolumeclaims` | `get`, `list`, `create`, `patch`, `update`, `delete` | Finalize source metadata and manage derived and NFS claims |
-| `""` (Core) | `persistentvolumes` | `get`, `list`, `create`, `update`, `delete` | Ensure, repair a proven stale claim UID, and explicitly clean up managed NFS volumes |
-| `""` (Core) | `namespaces` | `get`, `list` | Discover target namespaces |
-| `""` (Core) | `secrets` | `get`, `create`, `update`, `delete` | Read the source password and reconcile owned target-namespace runner credentials |
-| `""` (Core) | `pods`, `pods/log` | `get`, `list`, `delete` | Monitor runner Pods, fetch logs, and perform owned cleanup |
-| `batch` | `jobs` | `get`, `list`, `create`, `delete` | Manage backup, verification, repository-state, retention, restore, and bootstrap-probe Jobs |
-| `snapshot.storage.k8s.io` | `volumesnapshots` | `get`, `list`, `create`, `delete` | Provision and clean up CSI Volume Snapshots |
-
----
-
-## 6. Concurrency and Rate Limiting
-
-To prevent a cluster-wide backup wave from overwhelming the CSI storage
-backend or saturating the bandwidth of the external NFS server, the
-orchestrator implements **strict execution concurrency limiting**.
-
-### Concurrency Architecture
-- **Configurable Limit**: `--max-concurrent-jobs` limits active Restic runners, not merely newly queued PVC pipelines.
-- **Complete accounting**: Before PVC selection or restore-only filtering, the orchestrator inventories every managed active candidate-backup, verification, repository-inspection, initialization, commit, restore-resolution, restore-validation, retention, restore, and bootstrap-probe Job in scope. Each consumes one slot, including valid work for a disabled PVC and orphaned work whose source PVC is missing.
-- **Dynamic Queueing**: No new runner starts while the active runner count is at or above the configured limit.
-- **Non-blocking Re-attachment**: Existing Jobs are reattached and observed rather than terminated if a lower configuration means they already exceed the limit. New runners wait until the active count falls below the limit.
-- **Observation uncertainty**: Pending timeouts are `still-active`, not terminal failures. A non-terminal observation exit or API inspection failure keeps capacity reserved and stops remaining queued dispatch for that orchestrator run.
-- **Scheduled-run exclusion**: `CronJob.spec.concurrencyPolicy: Forbid` prevents overlapping scheduled orchestrator Jobs. The in-process scheduler separately controls per-PVC Restic runner capacity.
-
----
-
-## 7. Restoration and Disaster Recovery
-
-The orchestrator integrates disaster recovery mechanisms and declarative manual restoration to manage volume lifecycle operations natively.
-
-### Safety Lock & Automatic Restoration (Disaster Recovery)
-When a Kubernetes cluster is completely recreated, stateful workloads and their PersistentVolumeClaims (PVCs) are provisioned empty and without their historical annotations. If the orchestrator executes blindly, it runs a backup of the empty volume over the existing NFS restic repository, which can eventually prune valid historical snapshots.
-
-To protect data, the normal backup workflow implements a repository-first
-safety check before creating a candidate:
-1. **Targeting**: The orchestrator detects a PVC that has no backup annotations.
-2. **Repository resolution**: A structured repository-state Job resolves the
-   typed locator and validates repository identity, canonical HEAD, its exact
-   immutable commit, the Restic repository ID, the full snapshot ID, and the
-   expected source tags. Raw Restic `latest` is never queried as acceptance
-   state.
-3. **Pre-flight Check**: When committed recovery data exists, a read-only
-   bootstrap-probe Job inspects the live target without treating the probe as a
-   successful backup. Repository absence or a valid empty initialized
-   repository proceeds directly to the ordinary backup path without a probe.
-4. **Execution**: The bootstrap workflow performs the check:
-   - Uses the classified repository state from the structured resolver.
-   - Checks if the mounted target is empty (ignoring only a root
-     `lost+found`).
-   - If a valid committed repository exists:
-     - **PVC is Empty (Auto-Restore)**: The orchestrator records the resolved
-       full HEAD proof in a durable restore request and runs a distinct restore
-       operation.
-     - **PVC is Not Empty (Safety Block)**: The orchestrator aborts and reports an explicit safety-lock failure. This prevents overwriting valid history.
-
-After any exact resumable Kubernetes pipeline has been reconstructed first,
-the complete selection table before new candidate or restore creation is:
-
-| Repository state | Target PVC | Result |
-| --- | --- | --- |
-| V2 repository and identity are both absent | Empty or non-empty | Normal mode initializes v2 through a valid intent and starts the ordinary backup path; restore-only records `RepositoryMissing` |
-| Valid v2 identity, zero Restic snapshots, and no HEAD | Empty or non-empty | Normal mode creates the first candidate; restore-only records `RepositoryMissing` because no accepted recovery snapshot exists |
-| Valid committed state and an exact accepted-backup PVC projection that still matches source, scope, HEAD commit, snapshot, and verification facts after repository-ID validation | Empty or non-empty | Permit the ordinary backup path |
-| Valid committed state and an exact successful restore baseline that still matches repository ID, HEAD, and the restored snapshot | Empty or non-empty | Skip bootstrap probing and permit the ordinary backup path |
-| Valid identity, HEAD, commit, and exact Restic snapshot but no matching accepted-backup or restore baseline | Empty | Restore the full exact HEAD snapshot ID |
-| Valid identity, HEAD, commit, and exact Restic snapshot but no matching accepted-backup or restore baseline | Non-empty | Record `SafetyLockRejected`; no restore or backup |
-| Repository path/config, initialization residue, or snapshots exist without the complete valid identity/HEAD state required for that state | Any | Record `RepositoryStateMissing`; do not initialize, restore, retain, or create a candidate |
-| Identity, HEAD, commit, hash, tags, repository ID, scope, source, or snapshot disagree | Any | Record `NeedsAttention`; preserve all evidence and report all contradictions |
-| HEAD snapshot is absent | Any | Record `NeedsAttention`; never choose another snapshot |
-| Old flat or otherwise unsupported repository exists | Any | Record `RepositoryStateMissing`; no automatic selection or migration |
-
-Restore-only mode uses separate repository inspection and `bootstrap-probe`
-operations for an untriggered PVC with no durable backup or restore state. The
-probe mounts the target PVC, consumes runner capacity, and reports a structured
-result without initializing or backing up a repository. A missing or valid
-initialized-but-uncommitted repository records `RepositoryMissing` and skips
-restore; a valid committed repository plus an empty PVC starts a new
-`bootstrap-restore` pipeline with the already resolved full HEAD ID; a
-non-empty PVC records `SafetyLockRejected` and starts no Restore Job. Explicit
-validated restore triggers bypass volume emptiness eligibility because they
-are intentional, but they do not bypass repository, snapshot, or exclusive
-target-use validation.
-
-### Durable restore request
-
-Before creating any Restore Job, the orchestrator atomically publishes
-`backup.restic.io/restore-request` on the source PVC as canonical JSON with
-this exact field order:
-
-```json
-{"version":1,"requestId":"20260802t130000.000000000z-0123456789abcdef","operation":"bootstrap-restore","selectorKind":"head","requestedSelector":"latest","repositoryScope":"homelab-primary","namespace":"apps","pvc":"postgres-data","repositoryId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","headGeneration":17,"commitId":"20260802t120000.000000000z-0123456789abcdef","commitSha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","headSnapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","snapshotId":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+```text
+backup-complete
 ```
 
-It uses the repository-record canonical JSON and timestamp/ID validation rules.
-`operation` is `restore` or `bootstrap-restore`; `selectorKind` is `head` or
-`explicit-snapshot`. `headSnapshotId` is the exact snapshot selected by the
-observed HEAD commit; `snapshotId` is the exact restore selection and may
-differ only for `explicit-snapshot`. The restore pipeline ID is exactly
-`requestId`. An explicit trigger without a request ID receives a new
-pipeline-form request ID in this atomic patch. Job creation and discovery must
-match the complete canonical request bytes, combined image, credentials,
-mounts, source, and full snapshot ID. A request is never reconstructed from a
-Job name, timestamp, or log.
+After a successful restore-and-compare verification, it is additionally
+given:
 
-With no pending request, an explicit trigger resolves one new request and uses
-the supplied valid request ID or generates one; a request-ID annotation without
-either a trigger or a pending request is contradictory. With a pending explicit
-request, trigger, request ID, operation, selector, and all proof must match
-exactly. A pending bootstrap request has no trigger and resumes only as
-`bootstrap-restore`. Changed or partial annotations become `NeedsAttention`,
-apart from the narrowly defined replacement of a projected terminal failure
-after explicit cleanup.
+```text
+verified
+```
 
-Selection and post-restore validation use two concrete read-only
-repository-state runner stages. `repository-restore-resolve` receives the
-validated selector kind and original selector, validates v2 identity and HEAD,
-lists the complete typed source snapshot set when resolving a hexadecimal
-prefix, and returns source, repository ID, HEAD generation/commit/hash/snapshot,
-selection kind, and one full selected ID. After the exact returned proof is
-published in the PVC request, its Job may be deleted.
-`repository-restore-validate` receives the exact canonical PVC request bytes
-and returns the same proof only if repository ID, HEAD, commit, HEAD snapshot,
-and selected typed snapshot still match. Both Jobs use read-only NFS access,
-explicit no-lock Restic reads, the immutable combined image, strict structured
-results, exact Job/Pod UID reconstruction, and shared runner capacity. The
-Restore Job starts only after resolve publication and terminal success is
-projected only after validate success.
+Changing Restic tags changes the snapshot ID. The stable run tag is the
+locator across tag changes, and every tag operation must capture and validate
+the resulting full snapshot ID.
 
-The structured repository status is exactly `restore-resolved` or
-`restore-validated` on success. Fail-closed selection statuses are
-`restore-snapshot-missing`, `restore-selector-ambiguous`,
-`restore-validation-failed`, the existing `repository-missing` or
-`repository-state-missing`, and `contradictory`. Missing or ambiguous explicit
-selection and any validation mismatch are `NeedsAttention`; repository absence
-remains the no-restore `RepositoryMissing` outcome. No status authorizes a
-fallback snapshot.
+`backup-complete` means only that Restic completed the backup successfully and
+the resulting snapshot was read back with the expected source and run tags. It
+does not mean that verification, retention, or pruning succeeded.
 
-Before publishing the request and again before Job creation, the orchestrator
-lists Pods and proves that no other non-terminal Pod mounts the target PVC. A
-terminating non-terminal Pod, list failure, ambiguous ownership, or active
-mount blocks the restore. The bootstrap Restore Job additionally rechecks that
-the target is empty immediately before invoking Restic. An explicit restore
-may intentionally target non-empty data but still requires exclusive target
-use. These checks reduce the Kubernetes race surface; operators must keep the
-workload scaled down until restore finalization completes.
+`verified` is an informational assurance marker. It is not required for
+restore selection and does not exempt a snapshot from retention.
 
-### Declarative Manual Restore
-Users can manually trigger a restore of a PVC's backup at any time:
-1. **Trigger**: Workloads mounting the PVC are scaled down, and the PVC is annotated with `backup.restic.io/restore-trigger: "latest"` or a specific Restic snapshot ID. `latest` resolves to committed HEAD. For a new attempt the operator may also set `backup.restic.io/restore-request-id` to a fresh pipeline-form ID; when absent, the orchestrator generates and persists one before Job creation. A specific selector is a 1-through-64-character lowercase hexadecimal prefix. The helper lists snapshots through the complete conjunctive typed source filter, validates every candidate's typed identity, matches the prefix itself, and requires exactly one full 64-character ID. It never delegates ambiguity resolution to raw Restic `latest` or prefix selection. A non-HEAD selection is an intentional operator override and does not move HEAD or change tags.
-2. **Restore Execution**: The orchestrator detects the annotation, bypasses the backup pipeline, and creates a Restore Job that mounts the target PVC (Read-Write) and NFS.
-3. **Completion**:
-   - The Job receives only the already resolved full snapshot ID, restores `${SNAPSHOT_ID}:/data` to the target PVC root, and returns that exact ID through the runner result protocol. It does not resolve raw `latest` or mutate snapshot tags.
-   - Before reporting success, the helper revalidates repository identity, the
-     same observed HEAD proof, and the selected snapshot's typed identity.
-   - In one exact compare-and-patch transaction, success records
-     `last-restore-request-id`, `last-restore-operation`,
-     `last-restore-selection-kind`, `last-restore-repository-scope`,
-     `last-restore-repository-id`, `last-restore-head-generation`,
-     `last-restore-commit`, `last-restore-commit-sha256`,
-     `last-restore-head-snapshot`,
-     `last-restore-snapshot`, `last-restore-status`, and
-     `last-restore-timestamp`, updates the matching `last-attempt-*` fields,
-     removes any prior `last-restore-error`, and removes the pending request,
-     request-ID, and trigger annotations. Only after exact readback may the
-     successful Job be deleted.
-   - A terminal failure records the same request identity and bounded
-     printable `last-restore-error` of 1 through 1024 bytes but preserves the
-     Job, pending request, and trigger.
-     Because the target may be partially mutated, it is never retried or
-     cleaned automatically. After inspection and explicit managed cleanup, an
-     operator supplies a fresh request ID. The orchestrator may replace the old
-     pending request only when its exact terminal failure is projected and all
-     resources for the old request are absent; otherwise the new request
-     conflicts and no Job starts.
-   - Restore state is separate from `last-backup-*`. A successful restore proof
-     matching the current repository ID, HEAD, and selected typed snapshot is
-     nevertheless a valid source baseline for the next normal backup; it does
-     not claim that the restore itself created or accepted a backup. Changed or
-     contradictory proof is `NeedsAttention` and starts no backup.
+## 8. Normal backup lifecycle
 
-`last-restore-status` and the matching generic attempt status are exactly
-`Succeeded` or `Failed`. `last-restore-error` is absent on success and required
-on failure. Repository/selection safety outcomes that start no Restore Job use
-the existing exact `RepositoryMissing`, `RepositoryStateMissing`,
-`SafetyLockRejected`, or `NeedsAttention` attempt status rather than pretending
-a restore ran.
+### 8.1 Discovery and baseline safety
 
-### Restore-Only Mode
-Using the `--restore-only` CLI flag (or `restoreOnly: true` Jsonnet config), you can run the orchestrator in a mode that skips regular backups, processes explicit restore triggers, and runs bootstrap eligibility probes for untriggered state-less PVCs. This is particularly useful for cluster bootstrapping or emergency restores.
+For each enabled PVC, the orchestrator examines local PVC milestones, the
+per-PVC repository, and any application-managed resources for the current or
+previous run.
+
+Repository facts needed before a mutating backup or restore worker can be
+created are obtained through a finite read-only inspection Job in the target
+namespace. The Job mounts only the namespace NFS repository PVC and Restic
+credential, with the repository mount read-only. It never mounts the source,
+clone, verification, or restore-target PVC and may run only non-mutating
+Restic inspection commands.
+
+An inspection Job uses the normal ephemeral labels with a fresh inspection
+run ID and the intended `backup` or `restore` operation. Inspection is a Job
+purpose, not a third operation or a new resource-kind label. Its bounded
+structured result distinguishes a genuinely absent repository from a readable
+repository and returns only the exact snapshot facts requested by the
+orchestrator: current-run state, the newest complete snapshot, or validation
+of one full snapshot ID. An existing repository that is unreadable,
+contradictory, ambiguous, or fails authentication is an error, never
+misclassified as absent.
+
+An active inspection Job is reattached and consumes one concurrency slot. An
+uncertain inspection reserves that slot. After its terminal result is
+consumed, its Job and Pod are deleted; it is not the retained most recent
+backup or restore worker. This short-lived preflight is the only application
+resource that may precede recording a new backup `current-run`, because it
+cannot create or change repository or source data.
+
+Before applying new-cluster baseline safety, it resolves any PVC
+`current-run`. If exactly one snapshot for that run has `backup-complete` and
+the expected source tags, the orchestrator finalizes that interrupted run and
+then reevaluates whether another backup is due. A current run without a
+complete snapshot is ordinary incomplete work and is cleaned before one
+replacement attempt; completing that already-due work does not require the
+interval to elapse again.
+
+After resolving current work, a new backup is due when any of these is true:
+
+- The PVC has no prior successful backup.
+- The configured backup interval has elapsed since
+  `backup.restic.io/last-backup-completed-at`.
+- `backup.restic.io/force-backup=true` is present.
+
+The completion time used by this calculation is the Restic snapshot time read
+from the exact run-tagged snapshot after `backup-complete` is added. The worker
+includes that value as `backupCompletedAt` in its structured result. If the
+worker result is missing during crash recovery, the orchestrator reads the same
+time from the exact `backup-complete` snapshot. It never substitutes the later
+PVC finalization time. Consequently, finalizing old work during a later wake-up
+does not postpone a backup that is already due.
+
+The CronJob schedule controls how often the finite orchestrator wakes to check
+PVCs; it is not itself the backup schedule. A backup starts on the first wake
+at or after its interval becomes due. Manually creating a Job from the CronJob
+therefore performs the same per-PVC due check and does not force every PVC.
+
+Normal backup is allowed when:
+
+- The repository is absent and the PVC has no prior local backup or restore
+  baseline. The worker initializes the repository before its first backup.
+- The repository contains complete backups and the PVC has a local successful
+  backup or restore milestone.
+
+Normal backup is refused when:
+
+- The repository contains a complete backup but the PVC has no local backup
+  or restore milestone. The operator must use restore-only mode.
+- The PVC has a local baseline but the expected repository is absent or cannot
+  be read.
+- Repository identity, tags, or source information contradict the configured
+  cluster, namespace, or PVC.
+
+There is no adoption or automatic-restore branch.
+
+### 8.2 Snapshot and clone
+
+After baseline safety succeeds and before creating a VolumeSnapshot, clone,
+verification PVC, or mutating backup worker, the orchestrator records:
+
+```text
+backup.restic.io/current-run=<run-id>
+```
+
+This is temporary decision state, not history. It makes a crash after the
+worker adds `backup-complete` but before PVC milestone finalization
+recoverable without a repository-side commit protocol. The same atomic patch
+removes `backup.restic.io/force-backup` when a forced run is accepted, so a
+crash cannot lose the requested work or consume it twice.
+
+The orchestrator creates a CSI VolumeSnapshot of the source PVC and waits for
+it to become ready. It then creates a temporary PVC from that snapshot and
+mounts the clone read-only in the worker.
+
+When verification is due, the orchestrator also creates an empty temporary
+verification PVC with sufficient capacity. The worker mounts it read-write.
+
+Failures before worker creation cause the run's temporary resources to be
+cleaned and the PVC to be retried from the beginning on the next opportunity.
+There is no benefit in reconstructing a partially prepared snapshot or clone.
+
+### 8.3 One serial worker
+
+One Kubernetes Job performs all Restic operations for a PVC run in sequence.
+The Job has no internal parallel Restic processes.
+
+The worker:
+
+1. Opens the expected per-PVC repository, or initializes it when the repository
+   is truly absent and the PVC has no prior baseline.
+2. After the orchestrator has proved that no older worker for the repository is
+   active, removes stale Restic locks and abandoned candidates from older
+   inactive runs.
+3. Resolves the newest `backup-complete` snapshot, if any, and passes its exact
+   current ID as the backup parent.
+4. Runs Restic backup against the read-only clone with the stable source and
+   run tags.
+5. Treats only Restic exit status 0 as a complete backup. Exit status 3 is an
+   incomplete candidate, not a success.
+6. Reads back the new snapshot and verifies its full ID, source tags, and run
+   tag.
+7. Adds `backup-complete` and captures the resulting full ID.
+8. If verification is due, restores that exact snapshot into the verification
+   PVC, compares file contents and directory structure with the clone, and
+   adds `verified` only after comparison succeeds.
+9. If verification was not due or succeeded, applies retention to
+   `backup-complete` snapshots.
+10. If verification was not due or succeeded, runs prune when the global prune
+    interval is due.
+11. Writes one small structured termination result containing the exact backup
+    snapshot ID and completion time plus separate verification, retention, and
+    prune outcomes.
+
+The worker uses Restic's locking. No additional repository writer protocol is
+needed because a repository has one live cluster writer and one serial worker.
+
+### 8.4 Backup completion
+
+A backup milestone is recorded only after the snapshot has
+`backup-complete`. The source PVC stores:
+
+```text
+backup.restic.io/last-backup-run=<run-id>
+backup.restic.io/last-backup-completed-at=<timestamp>
+```
+
+It does not store diagnostic text or a general success value that could blur
+backup, verification, and maintenance outcomes.
+
+The same PVC patch clears `backup.restic.io/current-run`. On restart, exactly
+one `backup-complete` snapshot with the PVC's current run tag is sufficient to
+finalize that run after its source tags are validated, even if the worker died
+before emitting its final structured result. After finalization, the
+orchestrator evaluates the exact snapshot completion time against the backup
+interval and may start one newly due backup in the same invocation. A current
+run with no complete snapshot is failed or incomplete work and is replaced
+from the beginning.
+
+When verification succeeds, the source PVC additionally updates:
+
+```text
+backup.restic.io/last-verification-completed-at=<timestamp>
+```
+
+This timestamp exists only to determine when verification is next due. A
+failed verification leaves it unchanged so verification is attempted again on
+the next eligible backup.
+
+When prune succeeds, the source PVC updates:
+
+```text
+backup.restic.io/last-prune-completed-at=<timestamp>
+```
+
+This timestamp exists only to enforce the global prune interval. A failed or
+interrupted prune leaves it unchanged.
+
+### 8.5 Independent component outcomes
+
+- Backup failure means no backup milestone is recorded and no
+  `backup-complete` tag is added.
+- Verification failure does not revoke `backup-complete` or the backup
+  milestone. The `verified` tag and verification timestamp are not added.
+- When verification was due and fails, retention and prune are skipped for that
+  invocation. Their prior successful timestamps remain unchanged, so due
+  maintenance is retried after a later backup whose verification is not due or
+  succeeds. The verification failure does not block that later backup attempt.
+- Retention or prune failure does not revoke a completed backup.
+- Any verification, retention, or prune failure makes the overall worker and
+  orchestrator invocation unsuccessful so external monitoring can alert.
+- Other PVCs continue when one PVC fails. The orchestrator returns a nonzero
+  final status after processing all work it can safely process.
+
+### 8.6 Retention and pruning
+
+Global daily and weekly retention defaults apply to every repository. A PVC
+may override either value.
+
+After each successful backup, Restic forget applies the resolved policy only
+to `backup-complete` snapshots, unless verification was due and failed in that
+invocation. The current run's completed snapshot is always kept. Tags are not
+part of retention grouping, so `verified` does not create a separate retention
+class.
+
+Prune cadence is global rather than per-PVC. Each repository is pruned after a
+successful backup when its last successful prune is older than the configured
+interval and any due verification succeeded. Forget and prune are best-effort
+maintenance: a failure is visible but is retried after a later successful
+backup without blocking that backup.
+
+## 9. Incomplete and interrupted work
+
+An application-created Restic snapshot with a run tag but without
+`backup-complete` is an abandoned candidate once no active worker exists for
+that run. It is never eligible for automatic restore or retention.
+
+Before starting a new backup, the worker forgets the exact IDs of abandoned
+candidates from inactive runs. Immediate prune is unnecessary; the next
+scheduled prune reclaims their unreferenced data. Cleanup never selects a
+snapshot only by timestamp, prefix, or raw `latest`.
+
+The next orchestrator invocation handles prior Kubernetes work as follows:
+
+- An active worker within its deadline is reattached and observed.
+- A terminal worker is read and its completed milestones are finalized if the
+  orchestrator stopped before recording them.
+- A failed, expired, missing, or only partially prepared run is cleaned and
+  replaced from the beginning, up to one replacement attempt for that PVC in
+  the invocation.
+- After a completed interrupted run is finalized, a new worker is created only
+  when the backup interval is due or the PVC carries a force-backup request.
+- A worker has a configurable active deadline. After it is terminal and no Pod
+  remains active, it cannot reserve capacity or block later backups.
+- Only active workers and active read-only inspection Jobs consume the
+  configured concurrency limit.
+
+Redoing backup work is preferred to reconstructing a large intermediate state
+machine. Local-network bandwidth is not a reason to preserve incomplete work.
+
+## 10. Kubernetes cleanup and retained Pods
+
+After a worker becomes terminal, the orchestrator deletes its temporary
+verification PVC, clone PVC, and VolumeSnapshot regardless of the component
+outcomes. A terminal Pod is not retained to preserve data-path resources.
+
+The most recent completed worker Job and Pod for a PVC operation are kept for
+ordinary inspection. Immediately before a new worker of that operation is
+created, the prior completed Job and Pod are deleted. This applies equally to
+successful and failed workers and bounds retained Kubernetes history without
+using result-specific cleanup rules.
+
+Read-only inspection Jobs are preflight helpers rather than retained workers.
+They are deleted after their terminal result is consumed. If the orchestrator
+stops first, the next invocation reattaches an active inspection or consumes
+and deletes a terminal one using its exact managed identity.
+
+External log retention, rather than PVC annotations or indefinitely retained
+Kubernetes objects, is responsible for diagnostic history.
+
+## 11. Restore-only mode
+
+Restore is an explicit finite mode. It never runs automatically during normal
+backup processing.
+
+For every enabled PVC in scope, restore-only mode:
+
+1. Validates the expected repository and source tags.
+2. Resolves either the newest `backup-complete` snapshot or the exact full ID
+   from `backup.restic.io/restore-snapshot`.
+3. Requires the selected snapshot to have the expected source tags and
+   `backup-complete`.
+4. Proves that no other active Pod mounts the target PVC.
+5. Requires the target PVC to be empty, apart from an allowed filesystem root
+   directory such as `lost+found`, unless the PVC carries the explicit
+   non-empty restore annotation.
+6. If `backup.restic.io/restore-allow-non-empty` is present, consumes it with an
+   exact compare-and-patch. It then runs one Restore Job with the exact resolved
+   snapshot ID and the target PVC mounted read-write.
+7. On success, records:
+
+   ```text
+   backup.restic.io/last-restore-snapshot=<full-snapshot-id>
+   backup.restic.io/last-restore-completed-at=<timestamp>
+   ```
+
+8. Clears `backup.restic.io/restore-snapshot` after successful readback of the
+   PVC update. The non-empty authorization was already consumed before Job
+   creation.
+
+A successful restore milestone is a valid local baseline for later normal
+backups. It does not claim that restore created a backup or that the restored
+snapshot was verified.
+
+A failed restore may have partially written the target. It is not
+automatically retried when the target is non-empty because any prior non-empty
+authorization has already been consumed. The operator must recreate or clean
+the PVC, or deliberately add the override again, before explicitly running
+restore-only mode again.
+
+## 12. Stable NFS and credential infrastructure
+
+The orchestrator maintains one stable NFS PV/PVC pair for each target
+namespace and one namespace-local Restic credential Secret.
+
+NFS infrastructure follows this state table:
+
+| Observed state | Behavior |
+| --- | --- |
+| Neither PV nor PVC exists | Create both with stable management labels |
+| Both exist and have matching management labels | Validate the configured export and pair relationship, then use them |
+| Either same-named object lacks matching management labels | Fail without touching either object |
+| Only one half exists | Fail and instruct the operator to run explicit cleanup |
+| The managed pair conflicts with configuration | Fail and instruct the operator to clean up and recreate it |
+
+The orchestrator does not repair claim UIDs, mutate bindings, adopt resources,
+or migrate NFS configuration. Stable infrastructure is not deleted by normal
+pipeline cleanup.
+
+The namespace credential Secret follows these rules:
+
+- Create it from the configured source Secret when absent.
+- Update its password value when the source value changes.
+- Refuse a same-named Secret without matching management labels.
+- Retain it during normal operation.
+
+## 13. Explicit managed-resource cleanup
+
+Explicit cleanup is an intentionally destructive Kubernetes maintenance mode.
+It selects resources using both stable management labels. Their presence is
+sufficient cleanup authorization; the command does not reconstruct pipeline
+graphs or validate historical immutable specifications.
+
+Cleanup proceeds in dependency order:
+
+1. Managed worker Jobs and Pods.
+2. Managed verification and clone PVCs.
+3. Managed VolumeSnapshots.
+4. Managed namespace credential Secrets.
+5. Managed namespace NFS PVCs and PVs.
+
+Before deletion, each object is read again and must still have both stable
+management labels. An NFS PVC is preserved when any remaining active Pod
+mounts it. Cleanup does not force finalizers, delete unrelated Pods, or touch
+same-named unmanaged resources.
+
+Cleanup deletes Kubernetes objects only. It never removes Restic repository
+directories or other NFS data. Managed NFS PVs use a retain-style reclaim
+policy so deleting the PV/PVC cannot erase the backup repository.
+
+## 14. Scheduling and concurrency
+
+- The Kubernetes CronJob uses `concurrencyPolicy: Forbid`.
+- The CronJob Job template uses `backoffLimit: 0` and `restartPolicy: Never`.
+  Interrupted work is recovered by a later wake-up; an automatic no-op retry
+  must not turn a verification or maintenance failure into apparent success.
+- The Cron schedule is a polling cadence. It should be shorter than or equal
+  to the backup interval; the difference bounds how late a due backup may
+  start.
+- The orchestrator has a configurable maximum number of active PVC workers and
+  read-only inspection Jobs, defaulting to one.
+- Before dispatch, it counts active workers and inspections carrying the
+  stable installation labels.
+- A PVC never has more than one active worker or inspection Job.
+- Existing active workers are observed even if the configured limit has since
+  been reduced.
+- Existing active inspection Jobs are observed under the same rule.
+- Terminal workers and terminal inspections do not consume capacity.
+- An API error that prevents proving whether a worker or inspection is active
+  stops new dispatch for the affected PVC without deleting uncertain work.
+
+## 15. Inspection and troubleshooting
+
+The primary inspection surfaces are intentionally ordinary:
+
+- CronJob, Job, and Pod status for overall execution.
+- Worker logs for detailed backup, verification, retention, prune, and restore
+  diagnostics.
+- PVC milestone annotations for the most recent completed backup,
+  verification, prune, and restore.
+- `restic snapshots` and its tags for complete and verified repository state.
+- CSI VolumeSnapshot, temporary PVC, and worker state while a run is active.
+
+The application logs one concise per-PVC summary containing the independent
+component outcomes and exact current snapshot ID. It does not copy failure
+messages, command output, or stack traces into Kubernetes annotations.
+
+## 16. Security boundary
+
+- Restic passwords enter workers through Secret references, never command-line
+  arguments or generated shell source.
+- Read-only inspection Jobs mount the NFS repository PVC read-only and cannot
+  mount a source, clone, verification, or restore-target PVC.
+- User-controlled annotation values are parsed and validated before they are
+  used as names, paths, selectors, or Restic arguments.
+- Restore accepts only a full lowercase hexadecimal Restic snapshot ID.
+- Backup clones are mounted read-only.
+- Restore targets and verification PVCs are mounted read-write only by the
+  worker that needs them.
+- RBAC grants only the Kubernetes operations required for PVC discovery and
+  milestones, snapshots, temporary and NFS PV/PVC resources, namespace
+  credentials, Jobs, Pods, and logs.
+- Resource names alone never authorize normal use or cleanup.
+
+## 17. Required verification
+
+Local tests must cover:
+
+- Configuration defaults and per-PVC overrides.
+- Backup interval due/not-due handling, worker-time finalization, manual
+  CronJob-derived invocation behavior, and one-shot force-backup consumption.
+- Repository paths and tag parsing.
+- Restic exit statuses 0, 1, and 3.
+- Snapshot ID changes after tag updates.
+- Abandoned candidate cleanup and explicit complete-parent selection.
+- Backup success with verification or maintenance failure.
+- Verification due, not due, success, and failure, including suppression and
+  later retry of retention/prune after a due verification failure.
+- Retention filtering and current-snapshot preservation.
+- Global prune cadence and retry after failure.
+- Active-worker reattachment, worker expiry, terminal finalization, and fresh
+  restart of partial preparation.
+- Crash recovery after `backup-complete` is added but before the PVC milestone
+  and current-run cleanup are patched.
+- Read-only repository inspection for absent, readable, unreadable, ambiguous,
+  current-run, newest-complete, and exact-ID cases; inspection must not issue
+  repository-mutating Restic commands.
+- Minimal PVC milestone patches.
+- Empty-only restore, default selection, exact-ID rollback, active-mount
+  refusal, one-shot non-empty authorization, refusal after a partial restore
+  failure until fresh authorization, and successful baseline creation.
+- Minimal NFS create-or-validate behavior and refusal of partial, unmanaged, or
+  incompatible pairs.
+- Label-authorized explicit cleanup and repository-data preservation.
+- Concurrency, including active or uncertain inspection Jobs, and independent
+  PVC failure isolation.
+
+The integrated Kubernetes suite must run against a disposable dedicated minikube
+cluster. It verifies the supported product workflow from clean prerequisites;
+it does not require production code to repair arbitrary pollution left by an
+earlier test run. A broken integrated environment is recreated rather than
+becoming a new production reconciliation requirement.
