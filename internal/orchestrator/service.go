@@ -329,6 +329,7 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return false, err
 	}
 	current := state.current
+	replacingIncomplete := false
 	if current != "" {
 		if err := current.Validate(); err != nil {
 			return false, err
@@ -353,13 +354,18 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}); err != nil {
 				return false, err
 			}
+			replacingIncomplete = true
 		}
 	}
 	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
 	if err != nil {
 		return false, err
 	}
-	if !(state.force || !state.hasBackup && !state.hasRestore || state.hasBackup && !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) {
+	state, err = o.parseBackupState(fresh)
+	if err != nil {
+		return false, err
+	}
+	if !(state.force || !state.hasBackup && !state.hasRestore || state.hasBackup && !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) && !replacingIncomplete {
 		return false, nil
 	}
 	baseline := state.hasBackup || state.hasRestore
@@ -370,7 +376,7 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return false, fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
 	}
 	if result.Status == repository.InspectionRepositoryReadable && !result.NewestComplete.Found {
-		if current == "" {
+		if !replacingIncomplete {
 			return false, fmt.Errorf("readable repository has no complete backup")
 		}
 	}
@@ -382,8 +388,8 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return false, err
 	}
 	expected := map[string]*string{run.AnnotationCurrentRun: nil}
-	if current != "" {
-		old := string(current)
+	if state.current != "" {
+		old := string(state.current)
 		expected[run.AnnotationCurrentRun] = &old
 	}
 	if _, ok := fresh.Annotations[run.AnnotationForceBackup]; ok {
@@ -397,17 +403,6 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return false, err
 	}
 	return true, nil
-}
-func hasBaseline(p *corev1.PersistentVolumeClaim) bool {
-	a := p.Annotations
-	return a[run.AnnotationLastBackupCompletedAt] != "" || a[run.AnnotationLastRestoreCompletedAt] != ""
-}
-func backupDue(p *corev1.PersistentVolumeClaim, interval time.Duration, now time.Time) bool {
-	if p.Annotations[run.AnnotationForceBackup] == "true" || !hasBaseline(p) {
-		return true
-	}
-	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastBackupCompletedAt])
-	return err == nil && !now.Before(t.Add(interval))
 }
 func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string, items []kube.ManagedInspection, canCreate bool) (repository.InspectionResult, bool, bool, error) {
 	matching := 0
@@ -555,23 +550,6 @@ func (o *Orchestrator) deleteRetainedWorkers(ctx context.Context, namespace, pvc
 		}
 	}
 	return nil
-}
-func snapshotClass(p *corev1.PersistentVolumeClaim, d string) string {
-	if v := p.Annotations[run.AnnotationSnapshotClass]; v != "" {
-		return v
-	}
-	return d
-}
-func (o *Orchestrator) verificationDue(p *corev1.PersistentVolumeClaim) bool {
-	if o.config.VerificationInterval == 0 {
-		return false
-	}
-	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastVerificationCompletedAt])
-	return err != nil || !o.now().UTC().Before(t.Add(o.config.VerificationInterval))
-}
-func (o *Orchestrator) pruneDue(p *corev1.PersistentVolumeClaim) bool {
-	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastPruneCompletedAt])
-	return err != nil || !o.now().UTC().Before(t.Add(o.config.PruneInterval))
 }
 func refEnv(cluster string, p *corev1.PersistentVolumeClaim) repository.RepositoryRef {
 	r, _ := repository.NewRepositoryRef(cluster, p.Namespace, p.Name)

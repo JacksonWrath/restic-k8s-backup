@@ -14,15 +14,7 @@ import (
 	"time"
 )
 
-func TestBackupDueAndActiveWorkAreConservative(t *testing.T) {
-	p := &corev1.PersistentVolumeClaim{}
-	if !backupDue(p, time.Hour, time.Now()) {
-		t.Fatal("no baseline must be due")
-	}
-	p.Annotations = map[string]string{run.AnnotationLastBackupCompletedAt: "not-a-time"}
-	if backupDue(p, time.Hour, time.Now()) {
-		t.Fatal("malformed milestone must not become due")
-	}
+func TestActiveWorkIsConservative(t *testing.T) {
 	id, _ := run.ParseID("20260804t120000.000000000z-0123456789abcdef")
 	workers := []kube.ManagedWorker{{Identity: kube.ManagedIdentity{RunID: id, SourcePVC: "data", Operation: run.OperationBackup}}}
 	if !hasActiveWorker("data", workers) {
