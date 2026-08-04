@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const (
@@ -56,6 +57,10 @@ func TestFinalMetadataUsesOnlyRunContractLabels(t *testing.T) {
 
 func TestListEnabledPVCsAndManagedWorkersNarrowByIdentity(t *testing.T) {
 	identity := testIdentity(t, run.OperationBackup)
+	stable, err := StableMetadata(testInstance)
+	if err != nil {
+		t.Fatal(err)
+	}
 	metadata, err := identity.metadata()
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +73,7 @@ func TestListEnabledPVCsAndManagedWorkersNarrowByIdentity(t *testing.T) {
 		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "excluded", Namespace: "apps", Labels: map[string]string{run.LabelEnabled: "false"}}},
 		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "wanted", Namespace: "apps", Labels: metadata.Labels}},
 		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "apps", Labels: other}},
+		&batchv1.Job{ObjectMeta: stable.objectMeta("orchestrator", "apps")},
 	)
 	kubeClient := NewClient(client, nil)
 	pvcs, err := kubeClient.ListEnabledPVCs(context.Background(), "apps")
@@ -77,6 +83,19 @@ func TestListEnabledPVCsAndManagedWorkersNarrowByIdentity(t *testing.T) {
 	workers, err := kubeClient.ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data", Operation: run.OperationBackup})
 	if err != nil || len(workers) != 1 || workers[0].Job.Name != "wanted" {
 		t.Fatalf("ListManagedWorkers = %#v, %v", workers, err)
+	}
+}
+
+func TestListManagedWorkersFailsClosedForMalformedEphemeralJob(t *testing.T) {
+	stable, err := StableMetadata(testInstance)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stable.Labels[run.LabelRunID] = ""
+	client := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "malformed", Namespace: "apps", Labels: stable.Labels}})
+	_, err = NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+	if err == nil || !strings.Contains(err.Error(), "run ID") {
+		t.Fatalf("malformed ephemeral worker error = %v", err)
 	}
 }
 
@@ -155,6 +174,60 @@ func TestWorkerResultChecksRunAndOperation(t *testing.T) {
 	}
 }
 
+func TestDeleteManagedWorkerDeletesExactWorkerOnly(t *testing.T) {
+	identity := testIdentity(t, run.OperationBackup)
+	metadata, _ := identity.metadata()
+	t.Run("success", func(t *testing.T) {
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
+		pod := controlledWorkerPod("worker-pod", job)
+		client := fake.NewSimpleClientset(job, pod)
+		if err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), job.Name, metav1.GetOptions{}); err == nil {
+			t.Fatal("managed worker Job survived deletion")
+		}
+		if _, err := client.CoreV1().Pods("apps").Get(context.Background(), pod.Name, metav1.GetOptions{}); err == nil {
+			t.Fatal("managed worker Pod survived deletion")
+		}
+	})
+	t.Run("unmanaged collision", func(t *testing.T) {
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid")}}
+		client := fake.NewSimpleClientset(job)
+		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity)
+		if err == nil || !strings.Contains(err.Error(), "refuse") {
+			t.Fatalf("unmanaged collision error = %v", err)
+		}
+		assertNoDeleteActions(t, client.Actions())
+	})
+	t.Run("uncertain Pod", func(t *testing.T) {
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
+		pod := controlledWorkerPod("worker-pod", job)
+		pod.OwnerReferences[0].UID = types.UID("other-job")
+		client := fake.NewSimpleClientset(job, pod)
+		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity)
+		if err == nil || !strings.Contains(err.Error(), "uncertain") {
+			t.Fatalf("uncertain Pod error = %v", err)
+		}
+		assertNoDeleteActions(t, client.Actions())
+	})
+}
+
+func TestFinalBuildersRejectContradictorySourcePVC(t *testing.T) {
+	backup := testIdentity(t, run.OperationBackup)
+	if _, err := BuildManagedVolumeSnapshot(SnapshotSpec{Name: "snapshot", Namespace: "apps", Identity: backup, SourcePVCName: "other", SnapshotClass: "class"}); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("contradictory snapshot source error = %v", err)
+	}
+	source := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "apps"}}
+	if _, err := BuildManagedPVC(ManagedPVCSpec{Name: "clone", SourcePVC: source, Identity: backup, SnapshotName: "snapshot"}); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("contradictory clone source error = %v", err)
+	}
+	restore := testIdentity(t, run.OperationRestore)
+	if _, err := BuildWorkerJob(WorkerSpec{Name: "restore", Namespace: "apps", Identity: restore, Image: "image", ActiveDeadline: time.Minute, TargetPVCName: "other"}); err == nil || !strings.Contains(err.Error(), "restore worker") {
+		t.Fatalf("contradictory restore target error = %v", err)
+	}
+}
+
 func TestManagedNFSOnlyCreatesBothOrReusesExactPair(t *testing.T) {
 	pv, pvc, err := BuildManagedNFSInfrastructure(ManagedNFSInfrastructureSpec{Namespace: "apps", Instance: testInstance, Server: "nfs", Share: "/export", CSIDriver: "nfs.csi.k8s.io"})
 	if err != nil {
@@ -207,8 +280,12 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	nfsPV := &corev1.PersistentVolume{ObjectMeta: stable.objectMeta("nfs-pv", "")}
 	nfsPVC := &corev1.PersistentVolumeClaim{ObjectMeta: stable.objectMeta("nfs", "apps"), Spec: corev1.PersistentVolumeClaimSpec{VolumeName: nfsPV.Name}}
 	clone := &corev1.PersistentVolumeClaim{ObjectMeta: ephemeral.objectMeta("clone", "apps")}
+	workerJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("worker-job"), Labels: ephemeral.Labels}}
+	workerPod := controlledWorkerPod("worker-pod", workerJob)
+	orchestratorJob := &batchv1.Job{ObjectMeta: stable.objectMeta("orchestrator", "apps")}
+	orchestratorPod := &corev1.Pod{ObjectMeta: stable.objectMeta("orchestrator-pod", "apps")}
 	activePod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "active", Namespace: "apps"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "nfs", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: nfsPVC.Name}}}}}}
-	typed := fake.NewSimpleClientset(nfsPV, nfsPVC, clone, activePod, &corev1.Secret{ObjectMeta: stable.objectMeta("credential", "apps")})
+	typed := fake.NewSimpleClientset(nfsPV, nfsPVC, clone, workerJob, workerPod, orchestratorJob, orchestratorPod, activePod, &corev1.Secret{ObjectMeta: stable.objectMeta("credential", "apps")})
 	dynamic := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{volumeSnapshotGVR: "VolumeSnapshotList"})
 	if err := NewClient(typed, dynamic).CleanupManagedInstallation(context.Background(), "apps", testInstance); err != nil {
 		t.Fatal(err)
@@ -225,6 +302,19 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	if _, err := typed.CoreV1().Secrets("apps").Get(context.Background(), "credential", metav1.GetOptions{}); err == nil {
 		t.Fatal("managed Secret survived cleanup")
 	}
+	if _, err := typed.BatchV1().Jobs("apps").Get(context.Background(), orchestratorJob.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("stable-only orchestrator Job was deleted: %v", err)
+	}
+	if _, err := typed.CoreV1().Pods("apps").Get(context.Background(), orchestratorPod.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("stable-only orchestrator Pod was deleted: %v", err)
+	}
+	if _, err := typed.BatchV1().Jobs("apps").Get(context.Background(), workerJob.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("ephemeral worker Job survived cleanup")
+	}
+	if _, err := typed.CoreV1().Pods("apps").Get(context.Background(), workerPod.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("ephemeral worker Pod survived cleanup")
+	}
+	assertJobDeletedBeforePod(t, typed.Actions(), workerJob.Name, workerPod.Name)
 }
 
 func controlledWorkerPod(name string, job *batchv1.Job) *corev1.Pod {
@@ -256,4 +346,33 @@ func workerVolume(container corev1.Container, job *batchv1.Job, name string) (*c
 		}
 	}
 	return volume, nil
+}
+
+func assertNoDeleteActions(t *testing.T, actions []k8stesting.Action) {
+	t.Helper()
+	for _, action := range actions {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("unexpected delete action: %s %s", action.GetVerb(), action.GetResource().Resource)
+		}
+	}
+}
+
+func assertJobDeletedBeforePod(t *testing.T, actions []k8stesting.Action, jobName, podName string) {
+	t.Helper()
+	jobDelete, podDelete := -1, -1
+	for index, action := range actions {
+		deleteAction, ok := action.(k8stesting.DeleteAction)
+		if !ok {
+			continue
+		}
+		switch {
+		case action.GetResource().Resource == "jobs" && deleteAction.GetName() == jobName:
+			jobDelete = index
+		case action.GetResource().Resource == "pods" && deleteAction.GetName() == podName:
+			podDelete = index
+		}
+	}
+	if jobDelete < 0 || podDelete < 0 || jobDelete >= podDelete {
+		t.Fatalf("worker cleanup deletion order: Job action=%d Pod action=%d", jobDelete, podDelete)
+	}
 }

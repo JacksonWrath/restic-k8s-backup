@@ -215,6 +215,11 @@ func (c *Client) ListManagedWorkers(ctx context.Context, namespace string, selec
 	workers := make([]ManagedWorker, 0, len(list.Items))
 	for index := range list.Items {
 		job := &list.Items[index]
+		if !hasEphemeralRunID(job.GetLabels()) {
+			// CronJob-derived orchestrator Jobs carry only the stable labels.
+			// Their absence of run-id proves that they are not PVC workers.
+			continue
+		}
 		identity, err := identityFromJob(job, selector.Instance)
 		if err != nil {
 			return nil, fmt.Errorf("managed worker Job %s/%s: %w", job.Namespace, job.Name, err)
@@ -230,6 +235,11 @@ func (c *Client) ListManagedWorkers(ctx context.Context, namespace string, selec
 	}
 	sort.Slice(workers, func(i, j int) bool { return workers[i].Job.Name < workers[j].Job.Name })
 	return workers, nil
+}
+
+func hasEphemeralRunID(labels map[string]string) bool {
+	_, found := labels[run.LabelRunID]
+	return found
 }
 
 func stableSelector(instance string) string {
@@ -396,7 +406,7 @@ func validateWorkerVolumes(spec WorkerSpec) error {
 			return fmt.Errorf("backup worker requires a clone PVC and must not mount a restore target")
 		}
 	case run.OperationRestore:
-		if spec.TargetPVCName == "" || spec.ClonePVCName != "" || spec.VerificationPVCName != "" {
+		if spec.TargetPVCName == "" || spec.TargetPVCName != spec.Identity.SourcePVC || spec.ClonePVCName != "" || spec.VerificationPVCName != "" {
 			return fmt.Errorf("restore worker requires only its target PVC")
 		}
 	default:
@@ -448,6 +458,39 @@ func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Jo
 	return existing, nil
 }
 
+// DeleteManagedWorker removes one exact final worker and its sole controlled
+// Pod. It preflights both identities before deleting the Job first, preventing
+// a still-present controller from recreating Pod work during cleanup.
+func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string, identity ManagedIdentity) error {
+	jobs := c.typed.BatchV1().Jobs(namespace)
+	job, err := jobs.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get managed worker Job %s/%s before deletion: %w", namespace, name, err)
+	}
+	if err := validateManagedObject(job, identity.Instance, &identity); err != nil {
+		return fmt.Errorf("refuse to delete managed worker Job %s/%s: %w", namespace, name, err)
+	}
+	pod, err := c.exactWorkerPod(ctx, job)
+	if err != nil {
+		return fmt.Errorf("preflight Pod for managed worker Job %s/%s: %w", namespace, name, err)
+	}
+	if err := validateManagedObject(pod, identity.Instance, &identity); err != nil {
+		return fmt.Errorf("refuse to delete managed worker Pod %s/%s: %w", namespace, pod.Name, err)
+	}
+	jobUID := job.UID
+	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete managed worker Job %s/%s: %w", namespace, name, err)
+	}
+	podUID := pod.UID
+	if err := c.typed.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete managed worker Pod %s/%s: %w", namespace, pod.Name, err)
+	}
+	return nil
+}
+
 type SnapshotSpec struct {
 	Name          string
 	Namespace     string
@@ -462,6 +505,9 @@ func BuildManagedVolumeSnapshot(spec SnapshotSpec) (*unstructured.Unstructured, 
 	}
 	if spec.Identity.Operation != run.OperationBackup {
 		return nil, fmt.Errorf("VolumeSnapshot must belong to a backup run")
+	}
+	if spec.SourcePVCName != spec.Identity.SourcePVC {
+		return nil, fmt.Errorf("VolumeSnapshot source PVC %q does not match backup run source PVC %q", spec.SourcePVCName, spec.Identity.SourcePVC)
 	}
 	metadata, err := spec.Identity.metadata()
 	if err != nil {
@@ -513,6 +559,9 @@ func BuildManagedPVC(spec ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error)
 	}
 	if spec.Identity.Operation != run.OperationBackup {
 		return nil, fmt.Errorf("managed clone or verification PVC must belong to a backup run")
+	}
+	if spec.SourcePVC.Name != spec.Identity.SourcePVC {
+		return nil, fmt.Errorf("managed PVC source %q does not match backup run source PVC %q", spec.SourcePVC.Name, spec.Identity.SourcePVC)
 	}
 	if spec.Verification == (spec.SnapshotName != "") {
 		return nil, fmt.Errorf("clone requires a snapshot and verification PVC must not have one")
@@ -835,30 +884,38 @@ func sameVolumeMode(left, right *corev1.PersistentVolumeMode) bool {
 	return *left == *right
 }
 
-// CleanupManagedInstallation deletes only label-selected resources, rechecks
-// those labels immediately before every deletion, and intentionally leaves
-// repository data on the NFS volume untouched. Stable PVCs are NFS PVCs; they
-// are preserved while any active Pod mounts them.
+// CleanupManagedInstallation deletes only label-selected ephemeral workers and
+// stable infrastructure. It rechecks stable labels immediately before every
+// deletion and intentionally leaves repository data on the NFS volume
+// untouched. Stable-only CronJob-derived orchestrator Jobs and Pods are not
+// workers and are preserved. Stable PVCs are NFS PVCs; they are preserved
+// while any active Pod mounts them.
 func (c *Client) CleanupManagedInstallation(ctx context.Context, namespace, instance string) error {
 	if _, err := StableMetadata(instance); err != nil {
 		return err
 	}
 	selector := stableSelector(instance)
-	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil {
-		return fmt.Errorf("list managed Pods for cleanup: %w", err)
-	}
-	for index := range pods.Items {
-		if err := c.deleteStableLabeledPod(ctx, namespace, pods.Items[index].Name, instance); err != nil {
-			return err
-		}
-	}
 	jobs, err := c.typed.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return fmt.Errorf("list managed Jobs for cleanup: %w", err)
 	}
 	for index := range jobs.Items {
+		if !hasEphemeralRunID(jobs.Items[index].GetLabels()) {
+			continue
+		}
 		if err := c.deleteStableLabeledJob(ctx, namespace, jobs.Items[index].Name, instance); err != nil {
+			return err
+		}
+	}
+	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		return fmt.Errorf("list managed Pods for cleanup: %w", err)
+	}
+	for index := range pods.Items {
+		if !hasEphemeralRunID(pods.Items[index].GetLabels()) {
+			continue
+		}
+		if err := c.deleteStableLabeledPod(ctx, namespace, pods.Items[index].Name, instance); err != nil {
 			return err
 		}
 	}
