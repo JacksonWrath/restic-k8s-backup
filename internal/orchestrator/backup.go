@@ -117,11 +117,18 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if err != nil || !ready {
 		return created, err
 	}
+	// Inspection errors are not evidence that an in-progress run failed. Do
+	// not clean or replace any of its artifacts until an exact readable
+	// inspection establishes the current-run outcome.
 	if result.Status == repository.InspectionRepositoryError {
 		return false, fmt.Errorf("repository inspection: %s", result.Error)
 	}
 	if current != "" {
 		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
+			identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}
+			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, identity); err != nil {
+				return false, err
+			}
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
 				return false, err
 			}
@@ -140,18 +147,15 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if err != nil {
 		return false, err
 	}
-	if !(state.force || !state.hasBackup && !state.hasRestore || state.hasBackup && !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) && !replacingIncomplete {
+	// A restore establishes the local repository baseline but is not a backup
+	// milestone.  The first normal backup after restore is therefore due; only
+	// a recorded backup completion can defer the backup interval.
+	if !(state.force || !state.hasBackup || !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) && !replacingIncomplete {
 		return false, nil
 	}
-	baseline := state.hasBackup || state.hasRestore
-	if result.Status == repository.InspectionRepositoryAbsent && baseline {
-		return false, fmt.Errorf("repository absent for PVC with local baseline")
-	}
-	if result.Status == repository.InspectionRepositoryReadable && result.NewestComplete.Found && !baseline {
-		return false, fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
-	}
-	if result.Status == repository.InspectionRepositoryReadable && !result.NewestComplete.Found && !replacingIncomplete {
-		return false, fmt.Errorf("readable repository has no complete backup")
+	init, err := validateBackupBaseline(result, state, replacingIncomplete)
+	if err != nil {
+		return false, err
 	}
 	if !canCreate {
 		return false, nil
@@ -172,10 +176,44 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
 		return false, err
 	}
-	if err := o.createBackup(ctx, fresh, id, result.Status == repository.InspectionRepositoryAbsent, state); err != nil {
+	if err := o.createBackup(ctx, fresh, id, init, state); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// validateBackupBaseline distinguishes a genuinely absent repository from an
+// existing empty one.  It intentionally receives only validated inspection
+// facts, so the backup lifecycle cannot turn an inspection error into an
+// initialization or adoption decision.
+func validateBackupBaseline(result repository.InspectionResult, state backupState, replacingIncomplete bool) (bool, error) {
+	baseline := state.hasBackup || state.hasRestore
+	switch result.Status {
+	case repository.InspectionRepositoryAbsent:
+		if baseline {
+			return false, fmt.Errorf("repository absent for PVC with local baseline")
+		}
+		return true, nil
+	case repository.InspectionRepositoryReadable:
+		if result.NewestComplete.Found {
+			if !baseline {
+				return false, fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
+			}
+			return false, nil
+		}
+		// A readable repository with no complete snapshot is never an initial
+		// repository. The only permitted replacement is for the exact current
+		// run just resolved by this inspection; that state is not ordinary empty
+		// repository adoption.
+		if replacingIncomplete && result.CurrentRun != nil {
+			return false, nil
+		}
+		return false, fmt.Errorf("readable repository has no complete backup")
+	case repository.InspectionRepositoryError:
+		return false, fmt.Errorf("repository inspection: %s", result.Error)
+	default:
+		return false, fmt.Errorf("unsupported repository inspection status %q", result.Status)
+	}
 }
 
 func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) (returned error) {

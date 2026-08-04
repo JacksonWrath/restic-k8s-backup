@@ -39,7 +39,7 @@ func TestTerminalReconciliationReturnsKnownFailureSeparately(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := o.reconcileTerminalWorkers(context.Background(), enabledPVC("apps", "data"), workers)
-	if result != terminalEvidenceKnown || err == nil {
+	if result.evidence != terminalEvidenceKnown || err == nil {
 		t.Fatalf("result=%v err=%v", result, err)
 	}
 }

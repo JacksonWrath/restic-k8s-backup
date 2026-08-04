@@ -1,0 +1,675 @@
+package orchestrator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/restic"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+const (
+	backupCompletion = "2026-08-04T13:00:00Z"
+	recentCompletion = "2026-08-04T13:30:00Z"
+	oldCompletion    = "2026-08-04T10:00:00Z"
+)
+
+func TestBackupBaselineTable(t *testing.T) {
+	complete := repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(testRunID(t, "0123456789abcdef"), true, backupCompletion)}
+	current := &repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(testRunID(t, "fedcba9876543210"), false, backupCompletion)}
+	withBaseline := backupState{hasBackup: true}
+	withoutBaseline := backupState{}
+	for _, tc := range []struct {
+		name      string
+		result    repository.InspectionResult
+		state     backupState
+		replacing bool
+		wantInit  bool
+		wantErr   bool
+	}{
+		{name: "absent without baseline initializes", result: inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil), state: withoutBaseline, wantInit: true},
+		{name: "absent with backup baseline fails", result: inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil), state: withBaseline, wantErr: true},
+		{name: "absent with restore baseline fails", result: inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil), state: backupState{hasRestore: true}, wantErr: true},
+		{name: "complete repository with baseline backs up", result: inspectionResult(repository.InspectionRepositoryReadable, complete, nil), state: withBaseline},
+		{name: "complete repository without baseline requires restore", result: inspectionResult(repository.InspectionRepositoryReadable, complete, nil), state: withoutBaseline, wantErr: true},
+		{name: "ordinary readable empty is refused", result: inspectionResult(repository.InspectionRepositoryReadable, repository.InspectionLookup{}, nil), state: withoutBaseline, wantErr: true},
+		{name: "exact incomplete current may replace", result: inspectionResult(repository.InspectionRepositoryReadable, repository.InspectionLookup{}, current), state: withoutBaseline, replacing: true},
+		{name: "inspection error fails closed", result: inspectionErrorResult(), state: withoutBaseline, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			init, err := validateBackupBaseline(tc.result, tc.state, tc.replacing)
+			if (err != nil) != tc.wantErr || init != tc.wantInit {
+				t.Fatalf("init=%t err=%v", init, err)
+			}
+		})
+	}
+}
+
+func TestBackupStateAndDueTransitions(t *testing.T) {
+	now := time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC)
+	o := testOrchestrator(fake.NewSimpleClientset())
+	o.now = func() time.Time { return now }
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		wantDue     bool
+	}{
+		{name: "first backup", wantDue: true},
+		{name: "not due", annotations: map[string]string{run.AnnotationLastBackupRun: string(testRunID(t, "0123456789abcdef")), run.AnnotationLastBackupCompletedAt: recentCompletion}},
+		{name: "elapsed backup interval", annotations: map[string]string{run.AnnotationLastBackupRun: string(testRunID(t, "0123456789abcdef")), run.AnnotationLastBackupCompletedAt: oldCompletion}, wantDue: true},
+		{name: "backup after restore", annotations: map[string]string{run.AnnotationLastRestoreSnapshot: strings.Repeat("a", 64), run.AnnotationLastRestoreCompletedAt: backupCompletion}, wantDue: true},
+		{name: "force backup", annotations: map[string]string{run.AnnotationLastBackupRun: string(testRunID(t, "0123456789abcdef")), run.AnnotationLastBackupCompletedAt: recentCompletion, run.AnnotationForceBackup: "true"}, wantDue: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := o.parseBackupState(&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Annotations: tc.annotations}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := state.force || !state.hasBackup || !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))
+			if got != tc.wantDue {
+				t.Fatalf("due=%t", got)
+			}
+		})
+	}
+}
+
+func TestBackupPreparationPassesIndependentDueValues(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		verification bool
+		prune        bool
+	}{
+		{name: "verification and prune due", verification: true, prune: true},
+		{name: "verification and prune not due"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := enabledPVC("apps", "data")
+			client := fake.NewSimpleClientset(pvc)
+			dynamic := newDynamicClient()
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.pollInterval = time.Millisecond
+			id := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+			state := backupState{snapshotClass: "snap", policy: run.RetentionPolicy{KeepDaily: 3, KeepWeekly: 2}, verificationDue: tc.verification, pruneDue: tc.prune}
+			if err := o.createBackup(context.Background(), pvc, id, false, state); err != nil {
+				t.Fatal(err)
+			}
+			job, err := client.BatchV1().Jobs("apps").Get(context.Background(), resourceName("backup", "data", id), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, want := range map[string]string{"RESTIC_WORKER_VERIFY": fmt.Sprint(tc.verification), "RESTIC_WORKER_PRUNE": fmt.Sprint(tc.prune), "RESTIC_WORKER_KEEP_DAILY": "3", "RESTIC_WORKER_KEEP_WEEKLY": "2"} {
+				if got := environmentValue(job.Spec.Template.Spec.Containers[0].Env, key); got != want {
+					t.Fatalf("%s=%q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestBackupForcePatchIsExactAndOneShot(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*fake.Clientset)
+		wantErr   bool
+	}{
+		{name: "success"},
+		{name: "patch mismatch", configure: func(client *fake.Clientset) {
+			gets := 0
+			client.PrependReactor("get", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+				gets++
+				if gets == 2 { // GetPVC refresh, then exact compare-and-patch read.
+					object, err := client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"), "apps", "data")
+					if err != nil {
+						return true, nil, err
+					}
+					changed := object.(*corev1.PersistentVolumeClaim).DeepCopy()
+					changed.Annotations[run.AnnotationForceBackup] = "changed"
+					if err := client.Tracker().Update(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"), changed, "apps"); err != nil {
+						return true, nil, err
+					}
+				}
+				return false, nil, nil
+			})
+		}, wantErr: true},
+		{name: "patch failure", configure: func(client *fake.Clientset) {
+			client.PrependReactor("patch", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("patch failed") })
+		}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := enabledPVC("apps", "data")
+			pvc.Annotations = map[string]string{run.AnnotationForceBackup: "true"}
+			job, pod := terminalInspection(t, "inspect", "data", "", inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil))
+			client := fake.NewSimpleClientset(pvc, job, pod)
+			if tc.configure != nil {
+				tc.configure(client)
+			}
+			dynamic := newDynamicClient()
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.ids = fixedIDs()
+			o.pollInterval = time.Millisecond
+			inv, err := o.inventory(context.Background(), []string{"apps"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = o.runNamespace(context.Background(), "apps", inv)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v", err)
+			}
+			updated, getErr := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), "data", metav1.GetOptions{})
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			if tc.wantErr {
+				if _, found := updated.Annotations[run.AnnotationCurrentRun]; found || jobCount(t, client, "apps") != 0 {
+					t.Fatal("failed force patch created backup state or worker")
+				}
+				if _, found := updated.Annotations[run.AnnotationForceBackup]; !found {
+					t.Fatal("failed exact patch consumed force authorization")
+				}
+				return
+			}
+			if _, found := updated.Annotations[run.AnnotationForceBackup]; found {
+				t.Fatal("force authorization was not consumed")
+			}
+			if updated.Annotations[run.AnnotationCurrentRun] == "" || jobCount(t, client, "apps") != 1 {
+				t.Fatal("force backup did not atomically record current run and create worker")
+			}
+		})
+	}
+}
+
+func TestBackupCurrentRunTransitions(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+	for _, tc := range []struct {
+		name     string
+		lookup   repository.InspectionLookup
+		newest   repository.InspectionLookup
+		wantNext bool
+	}{
+		{name: "complete current run finalizes from exact snapshot time", lookup: repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}, newest: repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}, wantNext: true},
+		{name: "incomplete current run is cleaned and replaced once", lookup: repository.InspectionLookup{}, newest: repository.InspectionLookup{}, wantNext: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := enabledPVC("apps", "data")
+			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+			lookup := tc.lookup
+			result := inspectionResult(repository.InspectionRepositoryReadable, tc.newest, &lookup)
+			inspect, inspectPod := terminalInspection(t, "inspect-current", "data", current, result)
+			client := fake.NewSimpleClientset(pvc, inspect, inspectPod)
+			dynamic := newDynamicClient()
+			seedBackupArtifacts(t, client, dynamic, pvc, current, true)
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.ids = fixedIDs()
+			o.now = func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }
+			o.pollInterval = time.Millisecond
+			inv, err := o.inventory(context.Background(), []string{"apps"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := o.runNamespace(context.Background(), "apps", inv); err != nil {
+				t.Fatal(err)
+			}
+			updated := pvcForTest(t, client)
+			if tc.lookup.Found {
+				if got := updated.Annotations[run.AnnotationLastBackupCompletedAt]; got != oldCompletion {
+					t.Fatalf("backup completion=%q, want exact snapshot time %q", got, oldCompletion)
+				}
+			}
+			if tc.wantNext && updated.Annotations[run.AnnotationCurrentRun] != string(newRun) {
+				t.Fatalf("replacement current run=%q", updated.Annotations[run.AnnotationCurrentRun])
+			}
+			assertBackupArtifactsGone(t, client, dynamic, current)
+			if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), resourceName("backup", "data", newRun), metav1.GetOptions{}); err != nil {
+				t.Fatalf("new due backup was not created: %v", err)
+			}
+		})
+	}
+}
+
+func TestUnreadableCurrentRunInspectionPreservesEvidence(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	pvc := enabledPVC("apps", "data")
+	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+	inspect, inspectPod := terminalInspection(t, "inspect-error", "data", current, inspectionErrorResult())
+	client := fake.NewSimpleClientset(pvc, inspect, inspectPod)
+	dynamic := newDynamicClient()
+	seedBackupArtifacts(t, client, dynamic, pvc, current, true)
+	o := testOrchestratorWithDynamic(client, dynamic)
+	inv, err := o.inventory(context.Background(), []string{"apps"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.runNamespace(context.Background(), "apps", inv); err == nil {
+		t.Fatal("unreadable current-run inspection was accepted")
+	}
+	if pvcForTest(t, client).Annotations[run.AnnotationCurrentRun] != string(current) {
+		t.Fatal("unreadable inspection cleared current run")
+	}
+	for _, name := range []string{resourceName("clone", "data", current), resourceName("verify", "data", current)} {
+		if _, err := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("unreadable inspection deleted %s: %v", name, err)
+		}
+	}
+}
+
+func TestTerminalBackupResultTransitions(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	for _, tc := range []struct {
+		name                  string
+		result                run.Result
+		jobFailed             bool
+		wantBackupMilestone   bool
+		wantVerification      bool
+		wantPrune             bool
+		wantInvocationFailure bool
+	}{
+		{name: "terminal success", result: backupWorkerResult(current, true, run.ComponentResult{Attempted: true, Succeeded: true}, run.ComponentResult{Attempted: true, Succeeded: true}), wantBackupMilestone: true, wantVerification: true, wantPrune: true},
+		{name: "later component failure still projects backup", result: backupWorkerResult(current, true, run.ComponentResult{Attempted: true}, run.ComponentResult{}), jobFailed: true, wantBackupMilestone: true, wantInvocationFailure: true},
+		{name: "backup failure projects no milestone", result: backupWorkerResult(current, false, run.ComponentResult{}, run.ComponentResult{}), jobFailed: true, wantInvocationFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded, err := run.Encode(tc.result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker, pod := workerFixture(t, "backup-terminal", "data", run.OperationBackup, true, string(encoded))
+			if !tc.jobFailed {
+				worker.Status.Failed, worker.Status.Succeeded = 0, 1
+			}
+			pvc := enabledPVC("apps", "data")
+			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+			client := fake.NewSimpleClientset(worker, pod, pvc)
+			dynamic := newDynamicClient()
+			seedBackupArtifacts(t, client, dynamic, pvc, current, true)
+			o := testOrchestratorWithDynamic(client, dynamic)
+			workers, err := o.kube.ListManagedWorkers(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = o.reconcileTerminalWorkers(context.Background(), pvc, workers)
+			if (err != nil) != tc.wantInvocationFailure {
+				t.Fatalf("err=%v", err)
+			}
+			updated := pvcForTest(t, client)
+			_, gotBackup := updated.Annotations[run.AnnotationLastBackupCompletedAt]
+			if gotBackup != tc.wantBackupMilestone {
+				t.Fatalf("backup milestone=%t", gotBackup)
+			}
+			_, gotVerification := updated.Annotations[run.AnnotationLastVerificationCompletedAt]
+			if gotVerification != tc.wantVerification {
+				t.Fatalf("verification milestone=%t", gotVerification)
+			}
+			_, gotPrune := updated.Annotations[run.AnnotationLastPruneCompletedAt]
+			if gotPrune != tc.wantPrune {
+				t.Fatalf("prune milestone=%t", gotPrune)
+			}
+			assertBackupArtifactsGone(t, client, dynamic, current)
+		})
+	}
+}
+
+func TestMissingOrInvalidTerminalBackupResultRecoversOnlyThroughInspection(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	for _, tc := range []struct {
+		name     string
+		message  string
+		complete bool
+	}{
+		{name: "missing result", message: "", complete: true},
+		{name: "invalid result", message: "not-json", complete: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker, workerPod := workerFixture(t, "backup-terminal", "data", run.OperationBackup, true, tc.message)
+			pvc := enabledPVC("apps", "data")
+			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+			lookup := repository.InspectionLookup{}
+			newest := repository.InspectionLookup{}
+			if tc.complete {
+				lookup = repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}
+				newest = lookup
+			}
+			inspect, inspectPod := terminalInspection(t, "inspect-recovery", "data", current, inspectionResult(repository.InspectionRepositoryReadable, newest, &lookup))
+			client := fake.NewSimpleClientset(worker, workerPod, pvc, inspect, inspectPod)
+			dynamic := newDynamicClient()
+			seedBackupArtifacts(t, client, dynamic, pvc, current, true)
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.ids = fixedIDs()
+			o.now = func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }
+			o.pollInterval = time.Millisecond
+			inv, err := o.inventory(context.Background(), []string{"apps"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := o.runNamespace(context.Background(), "apps", inv); err == nil {
+				t.Fatal("uncertain terminal evidence must still report an invocation failure")
+			}
+			updated := pvcForTest(t, client)
+			if tc.complete {
+				if updated.Annotations[run.AnnotationLastBackupCompletedAt] != oldCompletion {
+					t.Fatal("exact repository recovery did not finalize backup")
+				}
+			} else if updated.Annotations[run.AnnotationCurrentRun] == string(current) {
+				t.Fatal("incomplete run was not safely replaced after inspection")
+			}
+			assertBackupArtifactsGone(t, client, dynamic, current)
+		})
+	}
+}
+
+func TestBackupPreparationFailuresRollBackExactArtifacts(t *testing.T) {
+	id := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+	for _, tc := range []struct {
+		name         string
+		verification bool
+		deadline     bool
+		configure    func(*fake.Clientset, *dynamicfake.FakeDynamicClient)
+	}{
+		{name: "snapshot create", configure: func(_ *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
+			dynamic.PrependReactor("create", "volumesnapshots", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("snapshot create") })
+		}},
+		{name: "snapshot readiness", deadline: true},
+		{name: "clone create", configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
+			markSnapshotsReady(dynamic)
+			client.PrependReactor("create", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("clone create") })
+		}},
+		{name: "clone bind", deadline: true, configure: func(_ *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) { markSnapshotsReady(dynamic) }},
+		{name: "verification create", verification: true, configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			client.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if strings.HasPrefix(action.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim).Name, "verify-") {
+					return true, nil, errors.New("verification create")
+				}
+				return false, nil, nil
+			})
+		}},
+		{name: "verification bind", verification: true, deadline: true, configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
+			markSnapshotsReady(dynamic)
+			client.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				claim := action.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim)
+				if strings.HasPrefix(claim.Name, "clone-") {
+					claim.Status.Phase = corev1.ClaimBound
+				}
+				return false, nil, nil
+			})
+		}},
+		{name: "retained worker delete", configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			worker, pod := workerFixture(t, "old", "data", run.OperationBackup, true, "")
+			_ = client.Tracker().Add(worker)
+			_ = client.Tracker().Add(pod)
+			client.PrependReactor("delete", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("retained worker delete")
+			})
+		}},
+		{name: "worker create", configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("worker create") })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+			client := fake.NewSimpleClientset(pvc)
+			dynamic := newDynamicClient()
+			if tc.configure != nil {
+				tc.configure(client, dynamic)
+			}
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.pollInterval = time.Millisecond
+			ctx := context.Background()
+			if tc.deadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 8*time.Millisecond)
+				defer cancel()
+			}
+			err := o.createBackup(ctx, pvc, id, false, backupState{snapshotClass: "snap", policy: run.RetentionPolicy{KeepDaily: 1, KeepWeekly: 1}, verificationDue: tc.verification})
+			if err == nil {
+				t.Fatal("pre-worker failure unexpectedly succeeded")
+			}
+			assertBackupArtifactsGone(t, client, dynamic, id)
+			if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), resourceName("backup", "data", id), metav1.GetOptions{}); err == nil {
+				t.Fatal("backup worker survived failed preparation")
+			}
+		})
+	}
+}
+
+func TestTerminalBackupHistoryIsRetainedUntilSafeReplacement(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	for _, tc := range []struct {
+		name       string
+		completed  string
+		withResult bool
+		wantDelete bool
+	}{
+		{name: "not due retains terminal history", completed: recentCompletion},
+		{name: "due deletes history immediately before replacement", completed: oldCompletion, withResult: true, wantDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := backupWorkerResult(current, true, run.ComponentResult{}, run.ComponentResult{})
+			result.BackupCompletedAt = tc.completed
+			encoded, err := run.Encode(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker, pod := workerFixture(t, "backup-old", "data", run.OperationBackup, true, string(encoded))
+			worker.Status.Failed, worker.Status.Succeeded = 0, 1
+			pvc := enabledPVC("apps", "data")
+			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+			objects := []runtime.Object{worker, pod, pvc}
+			if tc.withResult {
+				lookup := repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, tc.completed)}
+				inspection, inspectionPod := terminalInspection(t, "inspect-history", "data", "", inspectionResult(repository.InspectionRepositoryReadable, lookup, nil))
+				objects = append(objects, inspection, inspectionPod)
+			}
+			client := fake.NewSimpleClientset(objects...)
+			dynamic := newDynamicClient()
+			if tc.wantDelete {
+				markSnapshotsReady(dynamic)
+				markPVCsBound(client)
+			}
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.ids = fixedIDs()
+			o.now = func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }
+			o.pollInterval = time.Millisecond
+			inv, err := o.inventory(context.Background(), []string{"apps"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := o.runNamespace(context.Background(), "apps", inv); err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{})
+			if tc.wantDelete && err == nil {
+				t.Fatal("terminal worker survived safe replacement")
+			}
+			if !tc.wantDelete && err != nil {
+				t.Fatalf("terminal worker was deleted before replacement: %v", err)
+			}
+		})
+	}
+}
+
+func TestBackupPreparationJoinsCleanupErrors(t *testing.T) {
+	id := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps"}}
+	client := fake.NewSimpleClientset(pvc)
+	dynamic := newDynamicClient()
+	markSnapshotsReady(dynamic)
+	markPVCsBound(client)
+	workerFailure := errors.New("worker create")
+	pvcCleanupFailure := errors.New("PVC cleanup")
+	snapshotCleanupFailure := errors.New("snapshot cleanup")
+	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, workerFailure })
+	client.PrependReactor("delete", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, pvcCleanupFailure })
+	dynamic.PrependReactor("delete", "volumesnapshots", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, snapshotCleanupFailure })
+	o := testOrchestratorWithDynamic(client, dynamic)
+	err := o.createBackup(context.Background(), pvc, id, false, backupState{snapshotClass: "snap", policy: run.RetentionPolicy{KeepDaily: 1, KeepWeekly: 1}, verificationDue: true})
+	if !errors.Is(err, workerFailure) || !errors.Is(err, pvcCleanupFailure) || !errors.Is(err, snapshotCleanupFailure) {
+		t.Fatalf("cleanup failures were not joined: %v", err)
+	}
+}
+
+func inspectionSnapshot(id run.ID, complete bool, at string) repository.InspectionSnapshot {
+	return repository.InspectionSnapshot{ID: strings.Repeat("a", 64), RunID: id, BackupComplete: complete, Time: at}
+}
+
+func inspectionResult(status repository.InspectionStatus, newest repository.InspectionLookup, current *repository.InspectionLookup) repository.InspectionResult {
+	ref, _ := repository.NewRepositoryRef("home", "apps", "data")
+	return repository.InspectionResult{Version: repository.InspectionVersion, RunID: run.ID("20260804t120000.000000000z-0123456789abcdef"), Operation: run.OperationBackup, Repository: ref, Status: status, NewestComplete: newest, CurrentRun: current}
+}
+
+func inspectionErrorResult() repository.InspectionResult {
+	result := inspectionResult(repository.InspectionRepositoryError, repository.InspectionLookup{}, nil)
+	result.Error = "unreadable"
+	return result
+}
+
+func terminalInspection(t *testing.T, name, source string, current run.ID, result repository.InspectionResult) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
+	job, pod := inspectionFixture(t, name, source, run.OperationBackup, true, "")
+	ref, err := repository.NewRepositoryRef("home", "apps", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: testRunID(t, "0123456789abcdef"), Operation: run.OperationBackup, Repository: ref, CurrentRunID: current}
+	encoded, err := restic.EncodeInspectionRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ci := range job.Spec.Template.Spec.Containers {
+		for ei := range job.Spec.Template.Spec.Containers[ci].Env {
+			if job.Spec.Template.Spec.Containers[ci].Env[ei].Name == restic.InspectionRequestEnvironment {
+				job.Spec.Template.Spec.Containers[ci].Env[ei].Value = encoded
+			}
+		}
+	}
+	result.RunID, result.Operation, result.Repository = request.RunID, request.Operation, request.Repository
+	encodedResult, err := repository.EncodeInspectionResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.ContainerStatuses[0].State.Terminated.Message = string(encodedResult)
+	return job, pod
+}
+
+func environmentValue(values []corev1.EnvVar, name string) string {
+	for _, value := range values {
+		if value.Name == name {
+			return value.Value
+		}
+	}
+	return ""
+}
+
+func markPVCsBound(client *fake.Clientset) {
+	client.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		claim := action.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim)
+		claim.Status.Phase = corev1.ClaimBound
+		return false, nil, nil
+	})
+}
+
+func markSnapshotsReady(dynamic *dynamicfake.FakeDynamicClient) {
+	dynamic.PrependReactor("create", "volumesnapshots", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		snapshot := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured)
+		if err := unstructured.SetNestedField(snapshot.Object, true, "status", "readyToUse"); err != nil {
+			return true, nil, err
+		}
+		return false, nil, nil
+	})
+}
+
+func backupWorkerResult(id run.ID, backupSucceeded bool, verification, prune run.ComponentResult) run.Result {
+	result := run.Result{Version: run.ResultVersion, RunID: id, Operation: run.OperationBackup, Backup: run.ComponentResult{Attempted: true, Succeeded: backupSucceeded}, Verification: verification, Prune: prune}
+	if backupSucceeded {
+		result.BackupSnapshotID = strings.Repeat("b", 64)
+		result.BackupCompletedAt = backupCompletion
+	}
+	if verification.Succeeded {
+		result.VerificationCompletedAt = backupCompletion
+	}
+	if prune.Succeeded {
+		result.PruneCompletedAt = backupCompletion
+	}
+	return result
+}
+
+func pvcForTest(t *testing.T, client *fake.Clientset) *corev1.PersistentVolumeClaim {
+	t.Helper()
+	pvc, err := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), "data", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pvc
+}
+
+func seedBackupArtifacts(t *testing.T, client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient, source *corev1.PersistentVolumeClaim, id run.ID, verification bool) {
+	t.Helper()
+	identity := kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: source.Name, Operation: run.OperationBackup}
+	snapshot, err := kube.BuildManagedVolumeSnapshot(kube.SnapshotSpec{Name: resourceName("snapshot", source.Name, id), Namespace: source.Namespace, Identity: identity, SourcePVCName: source.Name, SnapshotClass: "snap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(snapshot.Object, true, "status", "readyToUse"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dynamic.Resource(testSnapshotGVR).Namespace(source.Namespace).Create(context.Background(), snapshot, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	clone, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: resourceName("clone", source.Name, id), SourcePVC: source, Identity: identity, SnapshotName: snapshot.GetName()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone.Status.Phase = corev1.ClaimBound
+	if _, err := client.CoreV1().PersistentVolumeClaims(source.Namespace).Create(context.Background(), clone, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if verification {
+		verify, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: resourceName("verify", source.Name, id), SourcePVC: source, Identity: identity, Verification: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify.Status.Phase = corev1.ClaimBound
+		if _, err := client.CoreV1().PersistentVolumeClaims(source.Namespace).Create(context.Background(), verify, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertBackupArtifactsGone(t *testing.T, client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient, id run.ID) {
+	t.Helper()
+	for _, name := range []string{resourceName("clone", "data", id), resourceName("verify", "data", id)} {
+		if _, err := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), name, metav1.GetOptions{}); err == nil {
+			t.Fatalf("temporary PVC %s survived terminal cleanup", name)
+		}
+	}
+	if _, err := dynamic.Resource(testSnapshotGVR).Namespace("apps").Get(context.Background(), resourceName("snapshot", "data", id), metav1.GetOptions{}); err == nil {
+		t.Fatal("temporary VolumeSnapshot survived terminal cleanup")
+	}
+}

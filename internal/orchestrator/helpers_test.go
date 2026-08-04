@@ -14,7 +14,10 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -116,4 +119,25 @@ func jobCount(t *testing.T, client *fake.Clientset, namespace string) int {
 		t.Fatal(err)
 	}
 	return len(jobs.Items)
+}
+
+var testSnapshotGVR = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}
+
+func newDynamicClient(objects ...runtime.Object) *dynamicfake.FakeDynamicClient {
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{testSnapshotGVR: "VolumeSnapshotList"}, objects...)
+}
+
+func testOrchestratorWithDynamic(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) *Orchestrator {
+	o := testOrchestrator(client)
+	o.kube = kube.NewClient(client, dynamic)
+	return o
+}
+
+func fullRunID(t *testing.T, value string) run.ID {
+	t.Helper()
+	id, err := run.ParseID(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

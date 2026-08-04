@@ -93,11 +93,11 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string, inv *invento
 		if activeInspection || hasActiveWorker(pvc.Name, items.workers) {
 			continue
 		}
-		outcome, err := o.reconcileTerminalWorkers(ctx, &pvc, items.workers)
+		reconciliation, err := o.reconcileTerminalWorkers(ctx, &pvc, items.workers)
 		if err != nil {
 			all = errors.Join(all, fmt.Errorf("%s/%s: %w", ns, pvc.Name, err))
 		}
-		if outcome == terminalEvidenceUncertain {
+		if reconciliation.evidence == terminalEvidenceUncertain && (o.config.Mode != config.ModeNormal || !o.canRecoverUncertainBackup(&pvc, reconciliation.uncertain)) {
 			continue
 		}
 		refreshed, err := o.kube.GetPVC(ctx, ns, pvc.Name)

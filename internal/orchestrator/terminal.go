@@ -18,11 +18,20 @@ const (
 	terminalEvidenceUncertain
 )
 
+// terminalReconciliation keeps the exact terminal runs whose result could not
+// be consumed.  Backup recovery may proceed only when inspection is about that
+// one current run; all other uncertain terminal evidence remains fail-closed.
+type terminalReconciliation struct {
+	evidence  terminalEvidence
+	uncertain []kube.ManagedIdentity
+}
+
 // reconcileTerminalWorkers returns uncertainty separately so callers cannot
 // delete or replace a worker whose terminal evidence could not be consumed.
-func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1.PersistentVolumeClaim, workers []kube.ManagedWorker) (terminalEvidence, error) {
+func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1.PersistentVolumeClaim, workers []kube.ManagedWorker) (terminalReconciliation, error) {
 	var all error
 	known := false
+	var uncertain []kube.ManagedIdentity
 	for _, worker := range workers {
 		if worker.Identity.SourcePVC != pvc.Name || !worker.Terminal {
 			continue
@@ -30,11 +39,15 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 		known = true
 		result, err := o.kube.WorkerResult(ctx, pvc.Namespace, worker.Job.Name, worker.Identity)
 		if err != nil {
-			return terminalEvidenceUncertain, fmt.Errorf("read terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err)
+			uncertain = append(uncertain, worker.Identity)
+			all = errors.Join(all, fmt.Errorf("read terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
+			continue
 		}
 		o.logger.Info("PVC worker terminal result", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "snapshot", result.BackupSnapshotID, "backup", result.Backup, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune, "restore", result.Restore)
 		if err := o.projectWorkerMilestones(ctx, pvc, result); err != nil {
-			return terminalEvidenceUncertain, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err)
+			uncertain = append(uncertain, worker.Identity)
+			all = errors.Join(all, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
+			continue
 		}
 		if result.Operation == run.OperationBackup {
 			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, worker.Identity); err != nil {
@@ -46,10 +59,22 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			all = errors.Join(all, fmt.Errorf("terminal %s worker %s failed", worker.Identity.Operation, worker.Job.Name))
 		}
 	}
-	if known {
-		return terminalEvidenceKnown, all
+	if len(uncertain) != 0 {
+		return terminalReconciliation{evidence: terminalEvidenceUncertain, uncertain: uncertain}, all
 	}
-	return terminalEvidenceNone, all
+	if known {
+		return terminalReconciliation{evidence: terminalEvidenceKnown}, all
+	}
+	return terminalReconciliation{evidence: terminalEvidenceNone}, all
+}
+
+func (o *Orchestrator) canRecoverUncertainBackup(pvc *corev1.PersistentVolumeClaim, uncertain []kube.ManagedIdentity) bool {
+	state, err := o.parseBackupState(pvc)
+	if err != nil || state.current == "" || len(uncertain) != 1 {
+		return false
+	}
+	id := uncertain[0]
+	return id.SourcePVC == pvc.Name && id.Operation == run.OperationBackup && id.RunID == state.current
 }
 
 func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result run.Result) error {
