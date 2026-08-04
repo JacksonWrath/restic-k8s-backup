@@ -1,7 +1,6 @@
 # Homelab Simplification Execution Plan
 
-**Status:** Approved execution record. S0 through S7 are complete; S8 is the
-remaining final-verification task.
+**Status:** Approved execution record. S0 through S8 are complete.
 
 ## 1. Objective
 
