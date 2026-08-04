@@ -1,665 +1,406 @@
+// Package orchestrator implements one finite homelab backup, restore, or cleanup invocation.
 package orchestrator
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
-	"github.com/daleajackson/restic-k8s-backup/internal/pipeline"
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
-	"github.com/daleajackson/restic-k8s-backup/internal/repositorystate"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	corev1 "k8s.io/api/core/v1"
 )
 
+const pollInterval = 2 * time.Second
+
+type Orchestrator struct {
+	kube   *kube.Client
+	config config.Config
+	logger *slog.Logger
+	ids    run.IDSource
+	now    func() time.Time
+}
+
+func New(client *kube.Client, cfg config.Config, logger *slog.Logger) *Orchestrator {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Orchestrator{kube: client, config: cfg, logger: logger, ids: run.NewIDSource(), now: time.Now}
+}
+
 func (o *Orchestrator) Run(ctx context.Context) error {
-	if o.config.CleanupManagedResources {
-		return o.cleanupAllManagedResources(ctx)
-	}
-	if o.config.RunRetentionMaintenance != "" {
-		return o.runExplicitRetentionMaintenance(ctx)
-	}
-
-	namespaces, err := o.listTargetNamespaces(ctx)
+	namespaces, err := o.namespaces(ctx)
 	if err != nil {
 		return err
 	}
-	activeRunners, err := o.inventoryActiveRunners(ctx, namespaces)
+	if o.config.Mode == config.ModeCleanup {
+		var all error
+		for _, ns := range namespaces {
+			if err := o.kube.CleanupManagedInstallation(ctx, ns, o.config.ClusterName); err != nil {
+				all = errors.Join(all, fmt.Errorf("cleanup %s: %w", ns, err))
+			}
+		}
+		return all
+	}
+	password, err := o.kube.SecretValue(ctx, o.config.ResticSecretNamespace, o.config.ResticSecretName, o.config.ResticSecretKey)
 	if err != nil {
 		return err
 	}
-	pvcs, err := o.listBackupPVCsInNamespaces(ctx, namespaces)
-	if err != nil {
-		return err
-	}
-
-	if len(pvcs.Items) == 0 && len(activeRunners) == 0 {
-		o.logger.Info("no PVCs matched backup selector", "scope", o.scanScope())
-		return nil
-	}
-
-	type runStats struct {
-		succeeded int
-		failed    int
-		skipped   int
-	}
-
-	work, reservedActive, inventoryProblems, err := o.preparePipelineWork(ctx, pvcs.Items, activeRunners)
-	if err != nil {
-		return err
-	}
-	if err := o.ensureRunnerPrerequisites(ctx, work); err != nil {
-		return err
-	}
-	var runErrs error
-	stats := runStats{failed: len(inventoryProblems)}
-	for _, problem := range inventoryProblems {
-		o.logger.Error("active runner inventory needs attention", "error", problem)
-		runErrs = errors.Join(runErrs, problem)
-	}
-	scheduler := pipelineScheduler{maxActive: o.config.MaxConcurrentJobs, reservedActive: reservedActive, reconcile: o.reconcilePVC}
-	for _, result := range scheduler.Run(ctx, work) {
-		if result.err != nil {
-			o.logger.Error("PVC reconciliation failed", "namespace", result.work.pvc.Namespace, "pvc", result.work.pvc.Name, "error", result.err)
-			stats.failed++
-			runErrs = errors.Join(runErrs, result.err)
+	var all error
+	for _, ns := range namespaces {
+		if err := o.prepareNamespace(ctx, ns, password); err != nil {
+			all = errors.Join(all, err)
 			continue
 		}
-		if result.work.state.Phase() == pipeline.PhaseSkipped {
-			stats.skipped++
-		} else {
-			stats.succeeded++
+		if err := o.runNamespace(ctx, ns); err != nil {
+			all = errors.Join(all, err)
 		}
 	}
-	o.logger.Info("backup reconciliation summary", "scope", o.scanScope(), "succeeded", stats.succeeded, "failed", stats.failed, "skipped", stats.skipped, "activeReservations", reservedActive, "total", len(work)+reservedActive)
-	if runErrs != nil {
-		return runErrs
-	}
-
-	return nil
+	return all
 }
-
-func (o *Orchestrator) ensureRunnerPrerequisites(ctx context.Context, work []pipelineWork) error {
-	targetNamespaces := runnerPrerequisiteNamespaces(work)
-	if len(targetNamespaces) == 0 {
-		return nil
-	}
-
-	var resticPassword string
-	if !o.config.DryRun {
-		password, err := o.loadResticPassword(ctx)
-		if err != nil {
-			return err
-		}
-		resticPassword = password
-	}
-	if err := o.ensureRunnerCredentialsForNamespaces(ctx, targetNamespaces, resticPassword); err != nil {
-		return fmt.Errorf("ensure runner credentials: %w", err)
-	}
-	if err := o.ensureNFSVolumesForNamespaces(ctx, targetNamespaces); err != nil {
-		return fmt.Errorf("ensure static NFS storage: %w", err)
-	}
-	return nil
-}
-
-func (o *Orchestrator) listBackupPVCsInNamespaces(ctx context.Context, namespaces []string) (*corev1.PersistentVolumeClaimList, error) {
-	result := &corev1.PersistentVolumeClaimList{}
-	for _, namespace := range namespaces {
-		pvcs, err := o.kubeClient.ListPVCs(ctx, namespace, backupEnabledLabel+"=true")
-		if err != nil {
-			if kube.IsAccessDenied(err) {
-				o.logger.Info("skipping namespace without PVC list access", "namespace", namespace, "error", err)
-				continue
-			}
-			return nil, fmt.Errorf("list backup PVCs in namespace %s: %w", namespace, err)
-		}
-		result.Items = append(result.Items, pvcs.Items...)
-	}
-
-	return result, nil
-}
-
-func (o *Orchestrator) listTargetNamespaces(ctx context.Context) ([]string, error) {
+func (o *Orchestrator) namespaces(ctx context.Context) ([]string, error) {
 	if o.config.Namespace != "" {
 		return []string{o.config.Namespace}, nil
 	}
-
-	namespaces, err := o.kubeClient.ListNamespaces(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list namespaces for PVC scan: %w", err)
-	}
-
-	return namespaces, nil
+	return o.kube.ListNamespaces(ctx)
 }
-
-func (o *Orchestrator) scanScope() string {
-	if o.config.Namespace != "" {
-		return o.config.Namespace
-	}
-	return "all-namespaces"
-}
-
-func (o *Orchestrator) reconcilePVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
-	hasRestoreTrigger := pvc.Annotations != nil && pvc.Annotations[restoreTriggerAnnotation] != ""
-	pendingRestore := ""
-	if pvc.Annotations != nil {
-		pendingRestore = strings.TrimSpace(pvc.Annotations[restoreRequestAnnotation])
-	}
-	if state.Phase() == pipeline.PhaseNeedsAttention {
-		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
-	}
-	if state.Phase() == pipeline.PhaseCleanupOnly {
-		return o.reconcileFinalizedCleanup(ctx, pvc, state)
-	}
-	if state.RepositoryStage() == pipeline.StageRetention {
-		return o.reconcileRetentionJob(ctx, pvc, state)
-	}
-	if state.Identity().Operation == pipeline.OperationBackup && state.Identity().PipelineID != "" {
-		return o.reconcileBackup(ctx, pvc, state)
-	}
-	if pipeline.IsRestoreOperation(state.Identity().Operation) && state.RepositoryStage() == pipeline.StageRepositoryRestoreValidate {
-		return o.reconcileRestoreValidation(ctx, pvc, state)
-	}
-	// A reconstructed restore resolver must be observed as an active helper
-	// before it can be resumed to publish its durable selection. Treating an
-	// active resolver as ready would release its scheduler slot and could start
-	// a conflicting pipeline while the exact snapshot proof is unresolved.
-	if state.RepositoryStage() != "" && !(pipeline.IsRestoreOperation(state.Identity().Operation) && state.RepositoryStage() == pipeline.StageRepositoryRestoreResolve && !state.ActiveRunner()) {
-		return o.reconcileRepositoryHelper(ctx, pvc, state)
-	}
-	if pipeline.IsRestoreOperation(state.Identity().Operation) {
-		selector := state.Artifacts().RestoreSelector
-		if state.RepositoryStage() == pipeline.StageRepositoryRestoreResolve {
-			request, err := repositorystate.ParseRequest([]byte(state.Artifacts().RepositoryRestoreResolveRequest))
-			if err != nil || request.Restore == nil {
-				return fmt.Errorf("restore-resolution reconstruction is missing its canonical selector: %w", err)
-			}
-			selector = request.Restore.RequestedSelector
-			state, err = pipeline.Ready(state.Identity())
-			if err != nil {
-				return err
-			}
-		}
-		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
-			operation: state.Identity().Operation,
-			selector:  selector,
-		})
-	}
-	if pendingRestore != "" {
-		request, err := repositorystate.ParseRestoreRequest([]byte(pendingRestore))
-		if err != nil {
-			return fmt.Errorf("pending restore request for PVC %s needs attention: %w", pvc.Name, err)
-		}
-		identity := pipeline.Identity{PipelineID: request.RequestID, SourcePVC: pvc.Name, Operation: request.Operation}
-		if pvc.Annotations[lastRestoreStatusAnnotation] == attemptFailed && pvc.Annotations[lastRestoreRequestIDAnnotation] == request.RequestID {
-			expected, projectionErr := exactFailedRestoreProjection(pvc, request)
-			if projectionErr != nil {
-				return fmt.Errorf("failed pending restore request for PVC %s needs attention: %w", pvc.Name, projectionErr)
-			}
-			freshID := strings.TrimSpace(pvc.Annotations[restoreRequestIDAnnotation])
-			if freshID == request.RequestID {
-				return fmt.Errorf("failed restore request %s for PVC %s cannot replay automatically; explicit cleanup and a fresh %s are required", request.RequestID, pvc.Name, restoreRequestIDAnnotation)
-			}
-			if err := repository.ValidatePipelineID(freshID); err != nil {
-				return fmt.Errorf("fresh %s is invalid: %w", restoreRequestIDAnnotation, err)
-			}
-			expected[restoreRequestAnnotation] = ptr(pendingRestore)
-			expected[restoreRequestIDAnnotation] = ptr(freshID)
-			selector := strings.TrimSpace(pvc.Annotations[restoreTriggerAnnotation])
-			if _, _, err := restoreSelector(selector); err != nil {
-				if request.Operation == pipeline.OperationBootstrapRestore {
-					return fmt.Errorf("a failed bootstrap restore requires an explicit restore trigger plus a fresh request ID: %w", err)
-				}
-				return fmt.Errorf("fresh restore trigger is invalid: %w", err)
-			}
-			expected[restoreTriggerAnnotation] = ptr(selector)
-			updated, err := o.kubeClient.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, nil, restoreRequestAnnotation)
-			if err != nil {
-				return fmt.Errorf("replace failed restore request authorization: %w", err)
-			}
-			pvc = updated
-			identity.PipelineID = freshID
-			identity.Operation = pipeline.OperationRestore
-			restored, err := pipeline.Ready(identity)
-			if err != nil {
-				return err
-			}
-			return o.reconcileRestore(ctx, pvc, restored, restoreRequest{operation: identity.Operation, selector: selector})
-		}
-		if err := o.validatePendingRestoreRequest(pvc, identity, request); err != nil {
-			return fmt.Errorf("pending restore request for PVC %s needs attention: %w", pvc.Name, err)
-		}
-		restored, err := pipeline.Ready(identity)
-		if err != nil {
-			return err
-		}
-		return o.reconcileRestore(ctx, pvc, restored, restoreRequest{operation: request.Operation, selector: request.RequestedSelector})
-	}
-	if pvc.Annotations != nil && strings.TrimSpace(pvc.Annotations[restoreRequestIDAnnotation]) != "" && !hasRestoreTrigger {
-		return fmt.Errorf("PVC %s has %s without a restore trigger or pending request", pvc.Name, restoreRequestIDAnnotation)
-	}
-	if state.Identity().Operation == pipeline.OperationBootstrapProbe {
-		return o.reconcileBootstrapProbe(ctx, pvc, state)
-	}
-	if hasRestoreTrigger {
-		return o.reconcileRestore(ctx, pvc, state, restoreRequest{
-			operation: pipeline.OperationRestore,
-			selector:  pvc.Annotations[restoreTriggerAnnotation],
-		})
-	}
-	if o.config.RestoreOnly {
-		return o.reconcileBootstrapProbe(ctx, pvc, state)
-	}
-	return o.reconcileBackup(ctx, pvc, state)
-}
-
-func (o *Orchestrator) reconcileRepositoryHelper(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
-	stage := state.RepositoryStage()
-	jobName := state.Artifacts().RepositoryJob
-	if state.ActiveRunner() {
-		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, jobName)
-		if err != nil {
-			return err
-		}
-		state = state.RunnerCompleted(jobSucceeded)
-	}
-
-	result, err := o.readRunnerResult(ctx, pvc.Namespace, jobName, "repository-state", stage)
+func (o *Orchestrator) prepareNamespace(ctx context.Context, ns, password string) error {
+	pv, pvc, err := kube.BuildManagedNFSInfrastructure(kube.ManagedNFSInfrastructureSpec{Namespace: ns, Instance: o.config.ClusterName, Server: o.config.NFSServer, Share: joinNFS(o.config.NFSPath, o.config.NFSSubpath), CSIDriver: o.config.NFSCSIDriver})
 	if err != nil {
 		return err
 	}
-	if state.Outcome() != pipeline.OutcomeSucceeded || result.Outcome == pipeline.OutcomeNeedsAttention || result.Outcome == pipeline.OutcomeFailed {
-		detail := strings.TrimSpace(result.Detail)
-		if detail == "" {
-			detail = fmt.Sprintf("repository-state runner returned outcome %q", result.Outcome)
-		}
-		return fmt.Errorf("repository-state Job %s for PVC %s needs attention: %s", jobName, pvc.Name, detail)
+	if err = o.kube.EnsureManagedNFSInfrastructure(ctx, pv, pvc, o.config.ClusterName); err != nil {
+		return err
 	}
-
-	o.logger.Info(
-		"repository-state Job completed; preserving terminal evidence for the next durable lifecycle phase",
-		"namespace", pvc.Namespace,
-		"pvc", pvc.Name,
-		"pipelineID", state.Identity().PipelineID,
-		"stage", stage,
-		"job", jobName,
-		"repositoryStatus", result.RepositoryStatus,
-	)
-	return nil
+	return o.kube.CreateManagedCredentialSecret(ctx, ns, o.config.ClusterName, password)
 }
-
-func (o *Orchestrator) reconcileFinalizedCleanup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
-	status := state.FinalizationStatus()
-	if state.PreserveEvidence() {
-		o.logger.Warn(
-			"preserving durably recorded pipeline evidence until explicit managed cleanup",
-			"namespace", pvc.Namespace,
-			"pvc", pvc.Name,
-			"pipelineID", state.Identity().PipelineID,
-		)
-		return fmt.Errorf("pipeline %s for PVC %s has durable status %s; evidence is preserved for explicit managed cleanup", state.Identity().PipelineID, pvc.Name, status)
+func joinNFS(root, sub string) string {
+	root = strings.TrimRight(root, "/")
+	sub = strings.Trim(strings.TrimSpace(sub), "/")
+	if sub == "" {
+		return root
 	}
-
-	o.logger.Info(
-		"resuming cleanup for durably finalized pipeline",
-		"namespace", pvc.Namespace,
-		"pvc", pvc.Name,
-		"pipelineID", state.Identity().PipelineID,
-		"operation", state.Identity().Operation,
-		"status", status,
-	)
-	var err error
-	switch {
-	case state.Identity().Operation == pipeline.OperationBackup:
-		err = o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{})
-	case pipeline.IsRestoreOperation(state.Identity().Operation):
-		if state.Artifacts().RepositoryRestoreResolveJob != "" {
-			err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryRestoreResolve, state.Artifacts().RepositoryRestoreResolveJob)
-		}
-		if err == nil && state.Artifacts().RepositoryRestoreValidateJob != "" {
-			err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryRestoreValidate, state.Artifacts().RepositoryRestoreValidateJob)
-		}
-		if err == nil && state.Artifacts().RestoreJob != "" {
-			err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRestore, state.Artifacts().RestoreJob)
-		}
-	case state.Identity().Operation == pipeline.OperationBootstrapProbe:
-		err = o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageBootstrapProbe, state.Artifacts().BootstrapProbeJob)
-	default:
-		return fmt.Errorf("cleanup-only pipeline %s has unsupported operation %q", state.Identity().PipelineID, state.Identity().Operation)
-	}
-	if err != nil {
-		return fmt.Errorf("resume cleanup for finalized pipeline %s: %w", state.Identity().PipelineID, err)
-	}
-
-	switch status {
-	case pipeline.FinalizationFailed, pipeline.FinalizationSafetyLockRejected:
-		return fmt.Errorf("pipeline %s for PVC %s was durably finalized with status %s; remaining evidence was cleaned", state.Identity().PipelineID, pvc.Name, status)
-	default:
-		return nil
-	}
+	return root + "/" + sub
 }
-
-func (o *Orchestrator) reconcileBootstrapProbe(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
-	if state.Phase() == pipeline.PhaseReady && state.Identity().PipelineID == "" {
-		var err error
-		state, err = o.newPipelineState(pvc.Name, pipeline.OperationBootstrapProbe)
-		if err != nil {
-			return fmt.Errorf("create bootstrap probe pipeline identity for PVC %s: %w", pvc.Name, err)
-		}
-	}
-
-	if state.Phase() == pipeline.PhaseReady {
-		jobName := o.resourceName("bootstrap-probe", state.Identity())
-		if err := o.runBootstrapProbeJob(ctx, pvc, state.Identity(), jobName); err != nil {
-			return err
-		}
-		state = state.BootstrapProbeJobCreated(jobName)
-	}
-
-	if state.Phase() == pipeline.PhaseBootstrapProbeActive {
-		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.Artifacts().BootstrapProbeJob)
-		if err != nil {
-			return err
-		}
-		state = state.RunnerCompleted(jobSucceeded)
-	}
-
-	if state.Phase() != pipeline.PhaseBootstrapProbeCompleted {
-		return fmt.Errorf("bootstrap probe for PVC %s is in unsupported phase %q", pvc.Name, state.Phase())
-	}
-
-	result, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().BootstrapProbeJob, "restic-probe", pipeline.StageBootstrapProbe)
-	if resultErr != nil {
-		return resultErr
-	}
-
-	status := attemptFailed
-	switch result.ProbeStatus {
-	case restic.BootstrapProbeRepositoryMissing:
-		status = attemptRepositoryMissing
-	case restic.BootstrapProbeEligible:
-		status = attemptBootstrapRequired
-	case restic.BootstrapProbeSafetyLockRejected:
-		status = attemptSafetyLockRejected
-	case restic.BootstrapProbeFailed, restic.BootstrapProbeUnknown:
-		status = attemptFailed
-	default:
-		return fmt.Errorf("bootstrap probe Job %s returned unsupported status %q", state.Artifacts().BootstrapProbeJob, result.ProbeStatus)
-	}
-	failureDetail := ""
-	if result.ProbeStatus == restic.BootstrapProbeFailed || result.ProbeStatus == restic.BootstrapProbeUnknown {
-		failureDetail = o.describeJobFailure(ctx, pvc.Namespace, state.Artifacts().BootstrapProbeJob)
-	}
-	if err := o.persistBootstrapProbeAttempt(ctx, pvc, state, status); err != nil {
-		return fmt.Errorf("persist bootstrap probe attempt before cleanup: %w", err)
-	}
-	if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageBootstrapProbe, state.Artifacts().BootstrapProbeJob); err != nil {
-		return fmt.Errorf("clean up bootstrap probe Job %s: %w", state.Artifacts().BootstrapProbeJob, err)
-	}
-	if selector := strings.TrimSpace(pvc.Annotations[restoreTriggerAnnotation]); selector != "" {
-		restoreState, err := o.newPipelineState(pvc.Name, pipeline.OperationRestore)
-		if err != nil {
-			return fmt.Errorf("create explicit restore pipeline identity for PVC %s: %w", pvc.Name, err)
-		}
-		return o.reconcileRestore(ctx, pvc, restoreState, restoreRequest{operation: pipeline.OperationRestore, selector: selector})
-	}
-
-	switch result.ProbeStatus {
-	case restic.BootstrapProbeRepositoryMissing:
-		o.logger.Info("restore-only bootstrap skipped because the Restic repository is missing", "namespace", pvc.Namespace, "pvc", pvc.Name)
-		return nil
-	case restic.BootstrapProbeEligible:
-		restoreState, err := o.newPipelineState(pvc.Name, pipeline.OperationBootstrapRestore)
-		if err != nil {
-			return fmt.Errorf("create bootstrap restore pipeline identity for PVC %s: %w", pvc.Name, err)
-		}
-		return o.reconcileRestore(ctx, pvc, restoreState, restoreRequest{operation: pipeline.OperationBootstrapRestore, selector: "latest"})
-	case restic.BootstrapProbeSafetyLockRejected:
-		return fmt.Errorf("safety lock: Restic repository exists and target PVC %s/%s is not empty; refusing bootstrap restore", pvc.Namespace, pvc.Name)
-	default:
-		return fmt.Errorf("bootstrap eligibility probe Job %s failed for PVC %s: %s", state.Artifacts().BootstrapProbeJob, pvc.Name, failureDetail)
-	}
-}
-
-func (o *Orchestrator) reconcileBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, state pipeline.State) error {
-	if state.Phase() == pipeline.PhaseNeedsAttention {
-		return fmt.Errorf("pipeline for PVC %s needs attention: %s", pvc.Name, strings.Join(state.Reasons(), "; "))
-	}
-	if state.Phase() == pipeline.PhaseSkipped {
-		o.logger.Info("skipping PVC already completed in this orchestrator run", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", o.config.CurrentJobName)
-		return nil
-	}
-	if state.Phase() == pipeline.PhaseReady && state.Identity().PipelineID == "" {
-		var err error
-		state, err = o.newPipelineState(pvc.Name, pipeline.OperationBackup)
-		if err != nil {
-			return fmt.Errorf("create backup pipeline identity for PVC %s: %w", pvc.Name, err)
-		}
-	}
-
-	settings, err := o.settingsFromPVC(pvc)
-	if err != nil {
-		return fmt.Errorf("parse annotations for %s: %w", pvc.Name, err)
-	}
-	state, repositoryInspection, err := o.reconcileBackupRepository(ctx, pvc, state)
+func (o *Orchestrator) runNamespace(ctx context.Context, ns string) error {
+	workers, err := o.kube.ListManagedWorkers(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
 	if err != nil {
 		return err
 	}
-	state = state.RepositoryReadyForData()
-	if repositoryInspection.RepositoryStatus == repositorystate.StatusCommitted {
-		backupMismatches := validateCommittedHistoryAgreement(pvc, repositoryInspection, o.config.RepositoryScope)
-		restoreMismatches := validateSuccessfulRestoreBaseline(pvc, repositoryInspection, o.config.RepositoryScope)
-		if len(backupMismatches) != 0 && len(restoreMismatches) != 0 {
-			// A recreated PVC has no durable Kubernetes finalization at all. The
-			// repository proof may select recovery data, but the target probe still
-			// owns the empty/non-empty safety decision before a bootstrap request.
-			if durableFinalizationRecord(pvc) == nil {
-				if state.Artifacts().RepositoryInspectJob != "" {
-					if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryInspect, state.Artifacts().RepositoryInspectJob); err != nil {
-						return fmt.Errorf("clean repository inspection before bootstrap recovery handoff: %w", err)
-					}
-				}
-				bootstrap, err := o.newPipelineState(pvc.Name, pipeline.OperationBootstrapProbe)
-				if err != nil {
-					return fmt.Errorf("create bootstrap probe identity for PVC %s: %w", pvc.Name, err)
-				}
-				return o.reconcileBootstrapProbe(ctx, pvc, bootstrap)
-			}
-			if err := o.persistBackupAttempt(ctx, pvc, state, repositoryInspection, attemptNeedsAttention, false); err != nil {
-				return fmt.Errorf("persist repository/PVC history contradiction: %w", err)
-			}
-			return fmt.Errorf("NeedsAttention: repository HEAD has neither matching accepted history nor restore baseline for PVC %s/%s: accepted=%s; restore=%s", pvc.Namespace, pvc.Name, strings.Join(backupMismatches, "; "), strings.Join(restoreMismatches, "; "))
-		}
-		retentionRequest, retentionIdentity, started, retentionErr := o.automaticRetentionRequest(pvc, repositoryInspection, settings)
-		if retentionErr != nil {
-			return retentionErr
-		}
-		if started {
-			if state.Artifacts().RepositoryInspectJob != "" {
-				if err := o.deleteRunnerBounded(ctx, pvc.Namespace, state, pipeline.StageRepositoryInspect, state.Artifacts().RepositoryInspectJob); err != nil {
-					return fmt.Errorf("clean repository inspection before retention handoff: %w", err)
-				}
-			}
-			return o.reconcileRetentionRequest(ctx, pvc, retentionRequest, retentionIdentity)
+	inspections, err := o.kube.ListManagedInspections(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
+	if err != nil {
+		return err
+	}
+	active := 0
+	for _, w := range workers {
+		if !w.Terminal {
+			active++
 		}
 	}
-
-	if state.Phase() == pipeline.PhaseReady {
-		snapshotName := o.resourceName("backup-snap", state.Identity())
-		if err := o.createSnapshot(ctx, pvc, settings, state.Identity(), snapshotName); err != nil {
-			return err
+	for _, i := range inspections {
+		if !i.Terminal {
+			active++
 		}
-		state = state.SnapshotCreated(snapshotName)
 	}
-
-	if state.Phase() == pipeline.PhaseSnapshotReady {
-		if err := o.waitForSnapshotReady(ctx, pvc.Namespace, state.Artifacts().Snapshot); err != nil {
-			return err
-		}
-		cloneName := o.resourceName("backup-clone", state.Identity())
-		if err := o.createClonePVC(ctx, pvc, state.Identity(), state.Artifacts().Snapshot, cloneName); err != nil {
-			return err
-		}
-		state = state.CloneCreated(cloneName)
+	pvcs, err := o.kube.ListEnabledPVCs(ctx, ns)
+	if err != nil {
+		return err
 	}
-
-	if state.Phase() == pipeline.PhaseCloneReady {
-		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.Artifacts().ClonePVC); err != nil {
-			return err
+	var all error
+	for i := range pvcs {
+		p := pvcs[i]
+		if err := o.reconcileTerminalWorker(ctx, &p, workers); err != nil {
+			all = errors.Join(all, err)
+			continue
 		}
-		backupJobName := o.resourceName("backup-job", state.Identity())
-		if err := o.runResticJob(ctx, pvc, state.Identity(), state.Artifacts().Snapshot, state.Artifacts().ClonePVC, backupJobName); err != nil {
-			return err
+		if active >= o.config.MaxWorkers {
+			continue
 		}
-		state = state.BackupJobCreated(backupJobName)
-	}
-
-	if state.Phase() == pipeline.PhaseBackupJobActive {
-		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.Artifacts().BackupJob)
-		if err != nil {
-			return err
-		}
-		state = state.RunnerCompleted(jobSucceeded)
-	}
-
-	if state.Phase() == pipeline.PhaseBackupJobCompleted {
-		runnerResult, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().BackupJob, "restic", pipeline.StageBackup)
-		if resultErr != nil {
-			return resultErr
-		}
-		if state.Outcome() != pipeline.OutcomeSucceeded {
-			failureDetail := o.describeJobFailure(ctx, pvc.Namespace, state.Artifacts().BackupJob)
-			o.logger.Error("backup Job failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "job", state.Artifacts().BackupJob, "detail", failureDetail)
-			if err := o.persistBackupAttempt(ctx, pvc, state, runnerResult, attemptFailed, false); err != nil {
-				return fmt.Errorf("persist backup failure before cleanup: %w", err)
-			}
-			if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{}); err != nil {
-				return err
-			}
-			return fmt.Errorf("backup job %s failed for PVC %s: %s", state.Artifacts().BackupJob, pvc.Name, failureDetail)
-		}
-		if !o.config.DryRun {
-			if err := validateCandidateIdentity(runnerResult, pvc, state.Identity(), o.config.RepositoryScope); err != nil {
-				return fmt.Errorf("validate candidate backup result: %w", err)
-			}
-		}
-
-		verifyDue, err := o.verificationDue(pvc)
-		if err != nil {
-			return err
-		}
-
-		if verifyDue {
-			verificationPVCName := o.resourceName("verify-restore", state.Identity())
-			if err := o.createVerificationRestorePVC(ctx, pvc, state.Identity(), state.Artifacts().Snapshot, state.Artifacts().ClonePVC, runnerResult.SnapshotID, verificationPVCName); err != nil {
-				return err
-			}
-			state = state.VerificationPVCCreated(verificationPVCName, runnerResult.SnapshotID)
+		var e error
+		if o.config.Mode == config.ModeRestoreOnly {
+			e = o.restore(ctx, &p, inspections)
 		} else {
-			return o.reconcileRepositoryCommit(ctx, pvc, state, repositoryInspection, runnerResult, "")
+			e = o.backup(ctx, &p, inspections)
+		}
+		if e != nil {
+			all = errors.Join(all, fmt.Errorf("%s/%s: %w", ns, p.Name, e))
+		} else {
+			active++
 		}
 	}
-
-	if state.Phase() == pipeline.PhaseVerificationVolumeReady || state.Phase() == pipeline.PhaseVerificationJobActive || state.Phase() == pipeline.PhaseVerificationJobCompleted {
-		backupResult, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().BackupJob, "restic", pipeline.StageBackup)
-		if resultErr != nil {
-			return resultErr
+	return all
+}
+func (o *Orchestrator) reconcileTerminalWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, workers []kube.ManagedWorker) error {
+	for _, w := range workers {
+		if w.Identity.SourcePVC != pvc.Name || !w.Terminal {
+			continue
 		}
-		if backupResult.Outcome != pipeline.OutcomeSucceeded || backupResult.SnapshotID != state.Artifacts().ResticSnapshotID {
-			return fmt.Errorf("verification pipeline references Restic snapshot %q, but backup Job %s produced %q", state.Artifacts().ResticSnapshotID, state.Artifacts().BackupJob, backupResult.SnapshotID)
-		}
-		if !o.config.DryRun {
-			if err := validateCandidateIdentity(backupResult, pvc, state.Identity(), o.config.RepositoryScope); err != nil {
-				return fmt.Errorf("validate candidate backup result: %w", err)
-			}
-		}
-	}
-
-	if state.Phase() == pipeline.PhaseVerificationVolumeReady {
-		if err := o.waitForPVCBound(ctx, pvc.Namespace, state.Artifacts().VerificationPVC); err != nil {
-			return err
-		}
-		verificationJobName := o.resourceName("verify-job", state.Identity())
-		if err := o.runRestoreVerificationJob(ctx, pvc, state.Identity(), state.Artifacts().Snapshot, state.Artifacts().ClonePVC, state.Artifacts().ResticSnapshotID, state.Artifacts().VerificationPVC, verificationJobName); err != nil {
-			return err
-		}
-		state = state.VerificationJobCreated(verificationJobName)
-	}
-
-	if state.Phase() == pipeline.PhaseVerificationJobActive {
-		jobSucceeded, err := o.observeRunnerCompletion(ctx, pvc.Namespace, state.Artifacts().VerificationJob)
+		result, err := o.kube.WorkerResult(ctx, pvc.Namespace, w.Job.Name, w.Identity)
 		if err != nil {
 			return err
 		}
-		state = state.RunnerCompleted(jobSucceeded)
-	}
-
-	if state.Phase() == pipeline.PhaseVerificationJobCompleted {
-		verificationResult, resultErr := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().VerificationJob, "verify-restore", pipeline.StageVerification)
-		if resultErr != nil {
-			return resultErr
-		}
-		if state.Outcome() == pipeline.OutcomeSucceeded && verificationResult.SnapshotID != state.Artifacts().ResticSnapshotID {
-			return fmt.Errorf("verification Job %s restored Restic snapshot %q, expected %q", state.Artifacts().VerificationJob, verificationResult.SnapshotID, state.Artifacts().ResticSnapshotID)
-		}
-		if state.Outcome() == pipeline.OutcomeSucceeded {
-			if !o.config.DryRun {
-				if err := validateCandidateIdentity(verificationResult, pvc, state.Identity(), o.config.RepositoryScope); err != nil {
-					return fmt.Errorf("validate verification result identity: %w", err)
-				}
-			}
-			backupResult, err := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().BackupJob, "restic", pipeline.StageBackup)
-			if err != nil {
+		if result.Operation == run.OperationBackup && result.Backup.Succeeded {
+			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(result.RunID))}, map[string]string{run.AnnotationLastBackupRun: string(result.RunID), run.AnnotationLastBackupCompletedAt: result.BackupCompletedAt}, run.AnnotationCurrentRun); err != nil {
 				return err
 			}
-			return o.reconcileRepositoryCommit(ctx, pvc, state, repositoryInspection, backupResult, verificationResult.CompletedAt)
-		} else if err := o.persistBackupAttempt(ctx, pvc, state, verificationResult, attemptVerificationFailed, false); err != nil {
-			return fmt.Errorf("persist verification failure before cleanup: %w", err)
+			if result.Verification.Succeeded {
+				_ = o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastVerificationCompletedAt: result.VerificationCompletedAt})
+			}
+			if result.Prune.Succeeded {
+				_ = o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastPruneCompletedAt: result.PruneCompletedAt})
+			}
 		}
-		failureDetail := ""
-		if state.Outcome() != pipeline.OutcomeSucceeded {
-			failureDetail = o.describeJobFailure(ctx, pvc.Namespace, state.Artifacts().VerificationJob)
-			o.logger.Error(
-				"restore verification failed",
-				"namespace", pvc.Namespace,
-				"pvc", pvc.Name,
-				"verificationJob", state.Artifacts().VerificationJob,
-				"verificationRestorePVC", state.Artifacts().VerificationPVC,
-				"clonePVC", state.Artifacts().ClonePVC,
-				"snapshot", state.Artifacts().Snapshot,
-				"detail", failureDetail,
-			)
+		if result.Operation == run.OperationRestore && result.Restore.Succeeded {
+			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, nil, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt}, run.AnnotationRestoreSnapshot); err != nil {
+				return err
+			}
 		}
-		if err := o.cleanupCompletedResources(ctx, pvc.Namespace, state, cleanupOptions{
-			PreserveVerificationArtifacts: state.Outcome() != pipeline.OutcomeSucceeded,
-		}); err != nil {
-			return err
+		if w.Identity.Operation == run.OperationBackup {
+			_ = o.cleanupBackupArtifacts(ctx, pvc.Namespace, w.Identity)
 		}
-		if state.Outcome() != pipeline.OutcomeSucceeded {
-			return fmt.Errorf("restore verification job %s failed for PVC %s: %s", state.Artifacts().VerificationJob, pvc.Name, failureDetail)
+		if !w.Succeeded {
+			return fmt.Errorf("terminal %s worker %s failed", w.Identity.Operation, w.Job.Name)
 		}
 	}
-
-	if state.Phase() == pipeline.PhaseRepositoryCommitActive || state.Phase() == pipeline.PhaseRepositoryCommitCompleted {
-		candidate, err := o.readRunnerResult(ctx, pvc.Namespace, state.Artifacts().BackupJob, "restic", pipeline.StageBackup)
-		if err != nil {
-			return err
-		}
-		request, err := repositorystate.ParseRequest([]byte(state.Artifacts().RepositoryCommitRequest))
-		if err != nil {
-			return fmt.Errorf("parse repository commit request for resumption: %w", err)
-		}
-		if request.Commit == nil {
-			return fmt.Errorf("repository commit request for resumption is missing commit")
-		}
-		verificationCompletedAt := ""
-		if request.Commit.Verification.Status == repository.VerificationSucceeded && request.Commit.Verification.CompletedAt != nil {
-			verificationCompletedAt = string(*request.Commit.Verification.CompletedAt)
-		}
-		return o.reconcileRepositoryCommit(ctx, pvc, state, repositoryInspection, candidate, verificationCompletedAt)
-	}
-
 	return nil
+}
+func ptr(s string) *string { return &s }
+func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection) error {
+	ref, err := repository.NewRepositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
+	if err != nil {
+		return err
+	}
+	current := run.ID(pvc.Annotations[run.AnnotationCurrentRun])
+	if current != "" {
+		if err := current.Validate(); err != nil {
+			return err
+		}
+	}
+	result, ready, err := o.inspect(ctx, pvc, ref, run.OperationBackup, current, "", inspections)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return nil
+	}
+	if result.Status == repository.InspectionRepositoryError {
+		return fmt.Errorf("repository inspection: %s", result.Error)
+	}
+	if current != "" {
+		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
+			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
+				return err
+			}
+		} else {
+			_ = o.cleanupBackupArtifacts(ctx, pvc.Namespace, kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup})
+			return nil
+		}
+	}
+	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
+	if err != nil {
+		return err
+	}
+	if !backupDue(fresh, o.config.BackupInterval, o.now().UTC()) {
+		return nil
+	}
+	baseline := hasBaseline(fresh)
+	if result.Status == repository.InspectionRepositoryAbsent && baseline {
+		return fmt.Errorf("repository absent for PVC with local baseline")
+	}
+	if result.Status == repository.InspectionRepositoryReadable && result.NewestComplete.Found && !baseline {
+		return fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
+	}
+	id, err := o.ids.New()
+	if err != nil {
+		return err
+	}
+	expected := map[string]*string{run.AnnotationCurrentRun: nil}
+	if _, ok := fresh.Annotations[run.AnnotationForceBackup]; ok {
+		v := fresh.Annotations[run.AnnotationForceBackup]
+		expected[run.AnnotationForceBackup] = &v
+	}
+	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
+		return err
+	}
+	return o.createBackup(ctx, fresh, id, result.Status == repository.InspectionRepositoryAbsent)
+}
+func hasBaseline(p *corev1.PersistentVolumeClaim) bool {
+	a := p.Annotations
+	return a[run.AnnotationLastBackupCompletedAt] != "" || a[run.AnnotationLastRestoreCompletedAt] != ""
+}
+func backupDue(p *corev1.PersistentVolumeClaim, interval time.Duration, now time.Time) bool {
+	if p.Annotations[run.AnnotationForceBackup] == "true" || !hasBaseline(p) {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastBackupCompletedAt])
+	return err != nil || !now.Before(t.Add(interval))
+}
+func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string, items []kube.ManagedInspection) (repository.InspectionResult, bool, error) {
+	for _, i := range items {
+		if i.Identity.SourcePVC != pvc.Name || i.Identity.Operation != op {
+			continue
+		}
+		request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: i.Identity.RunID, Operation: op, Repository: ref, CurrentRunID: current, RequestedSnapshotID: requested}
+		encoded, err := restic.EncodeInspectionRequest(request)
+		if err != nil {
+			return repository.InspectionResult{}, false, err
+		}
+		spec := kube.InspectionJobSpec{Name: i.Job.Name, Namespace: pvc.Namespace, Identity: i.Identity, Request: request, Image: o.config.ResticImage, Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: o.config.WorkerActiveDeadline}
+		if !i.Terminal {
+			return repository.InspectionResult{}, false, nil
+		}
+		r, err := o.kube.InspectionResult(ctx, spec)
+		if err != nil {
+			return repository.InspectionResult{}, false, err
+		}
+		if err := o.kube.DeleteInspectionJob(ctx, spec); err != nil {
+			return repository.InspectionResult{}, false, err
+		}
+		return r, true, nil
+	}
+	id, err := o.ids.New()
+	if err != nil {
+		return repository.InspectionResult{}, false, err
+	}
+	request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: id, Operation: op, Repository: ref, CurrentRunID: current, RequestedSnapshotID: requested}
+	encoded, err := restic.EncodeInspectionRequest(request)
+	if err != nil {
+		return repository.InspectionResult{}, false, err
+	}
+	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: op}
+	_, err = o.kube.CreateInspectionJob(ctx, kube.InspectionJobSpec{Name: resourceName("inspect", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Request: request, Image: o.config.ResticImage, Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: o.config.WorkerActiveDeadline})
+	return repository.InspectionResult{}, false, err
+}
+func resourceName(prefix, pvc string, id run.ID) string {
+	n := prefix + "-" + pvc + "-" + string(id)[len(id)-16:]
+	if len(n) > 63 {
+		n = prefix + "-" + pvc[:63-len(prefix)-18] + "-" + string(id)[len(id)-16:]
+	}
+	return n
+}
+func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool) error {
+	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}
+	snap := resourceName("snapshot", pvc.Name, id)
+	clone := resourceName("clone", pvc.Name, id)
+	expected, err := kube.BuildManagedVolumeSnapshot(kube.SnapshotSpec{Name: snap, Namespace: pvc.Namespace, Identity: identity, SourcePVCName: pvc.Name, SnapshotClass: snapshotClass(pvc, o.config.DefaultSnapshotClass)})
+	if err != nil {
+		return err
+	}
+	if err = o.kube.CreateManagedVolumeSnapshot(ctx, expected, identity); err != nil {
+		return err
+	}
+	if err = o.kube.WaitForManagedVolumeSnapshotReady(ctx, pvc.Namespace, snap, identity, pollInterval); err != nil {
+		return err
+	}
+	cp, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: clone, SourcePVC: pvc, Identity: identity, SnapshotName: snap})
+	if err != nil {
+		return err
+	}
+	if err = o.kube.CreateManagedPVC(ctx, cp, identity); err != nil {
+		return err
+	}
+	if err = o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, clone, identity, pollInterval); err != nil {
+		return err
+	}
+	verification := ""
+	if o.verificationDue(pvc) {
+		verification = resourceName("verify", pvc.Name, id)
+		verifyPVC, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: verification, SourcePVC: pvc, Identity: identity, Verification: true})
+		if err != nil {
+			return err
+		}
+		if err := o.kube.CreateManagedPVC(ctx, verifyPVC, identity); err != nil {
+			return err
+		}
+		if err := o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, verification, identity, pollInterval); err != nil {
+			return err
+		}
+	}
+	policy, err := o.config.ResolveRetentionPolicy(pvc.Annotations)
+	if err != nil {
+		return err
+	}
+	args := []string{"backup"}
+	env := workerEnv(refEnv(o.config.ClusterName, pvc), id, init, verification != "", policy, o.pruneDue(pvc), "", false)
+	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: args, Env: env, ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification})
+	return err
+}
+func snapshotClass(p *corev1.PersistentVolumeClaim, d string) string {
+	if v := p.Annotations[run.AnnotationSnapshotClass]; v != "" {
+		return v
+	}
+	return d
+}
+func (o *Orchestrator) verificationDue(p *corev1.PersistentVolumeClaim) bool {
+	if o.config.VerificationInterval == 0 {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastVerificationCompletedAt])
+	return err != nil || !o.now().UTC().Before(t.Add(o.config.VerificationInterval))
+}
+func (o *Orchestrator) pruneDue(p *corev1.PersistentVolumeClaim) bool {
+	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastPruneCompletedAt])
+	return err != nil || !o.now().UTC().Before(t.Add(o.config.PruneInterval))
+}
+func refEnv(cluster string, p *corev1.PersistentVolumeClaim) repository.RepositoryRef {
+	r, _ := repository.NewRepositoryRef(cluster, p.Namespace, p.Name)
+	return r
+}
+func workerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool, snapshot string, allowNonEmpty bool) []corev1.EnvVar {
+	return []corev1.EnvVar{{Name: "RESTIC_WORKER_REPOSITORY", Value: ref.ClusterName + "/" + ref.Namespace + "/" + ref.PVC}, {Name: "RESTIC_WORKER_RUN_ID", Value: string(id)}, {Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, {Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, {Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, {Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, {Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)}, {Name: "RESTIC_WORKER_SNAPSHOT", Value: snapshot}, {Name: "RESTIC_WORKER_ALLOW_NON_EMPTY", Value: fmt.Sprint(allowNonEmpty)}}
+}
+func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection) error {
+	ref, err := repository.NewRepositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
+	if err != nil {
+		return err
+	}
+	requested, err := config.RestoreSnapshotOverride(pvc.Annotations)
+	if err != nil {
+		return err
+	}
+	result, ready, err := o.inspect(ctx, pvc, ref, run.OperationRestore, "", requested, inspections)
+	if err != nil || !ready {
+		return err
+	}
+	if result.Status != repository.InspectionRepositoryReadable {
+		return fmt.Errorf("restore inspection did not find readable repository")
+	}
+	lookup := result.NewestComplete
+	if requested != "" {
+		lookup = *result.RequestedSnapshot
+	}
+	if !lookup.Found {
+		return fmt.Errorf("no requested complete restore snapshot")
+	}
+	if err = o.kube.AssertPVCUnmounted(ctx, pvc.Namespace, pvc.Name); err != nil {
+		return err
+	}
+	allow := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty] == "true"
+	if allow {
+		v := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty]
+		if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreAllowNonEmpty: &v}, nil, run.AnnotationRestoreAllowNonEmpty); err != nil {
+			return err
+		}
+	}
+	id, err := o.ids.New()
+	if err != nil {
+		return err
+	}
+	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationRestore}
+	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("restore", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"restore"}, Env: workerEnv(ref, id, false, false, run.RetentionPolicy{KeepDaily: 1}, false, lookup.Snapshot.ID, allow), ActiveDeadline: o.config.WorkerActiveDeadline, TargetPVCName: pvc.Name})
+	return err
+}
+func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {
+	for _, n := range []string{resourceName("verify", id.SourcePVC, id.RunID), resourceName("clone", id.SourcePVC, id.RunID)} {
+		if err := o.kube.DeleteManagedPVC(ctx, ns, n, id); err != nil {
+			return err
+		}
+	}
+	return o.kube.DeleteManagedVolumeSnapshot(ctx, ns, resourceName("snapshot", id.SourcePVC, id.RunID), id)
 }

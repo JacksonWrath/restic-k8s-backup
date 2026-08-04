@@ -117,7 +117,14 @@ func (c *Client) SecretValue(ctx context.Context, namespace, name, key string) (
 }
 
 func (c *Client) PatchPVCAnnotations(ctx context.Context, namespace, name string, set map[string]string, remove ...string) error {
-	body, err := BuildAnnotationMergePatch(set, remove...)
+	annotations := make(map[string]any, len(set)+len(remove))
+	for key, value := range set {
+		annotations[key] = value
+	}
+	for _, key := range remove {
+		annotations[key] = nil
+	}
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
 	if err != nil {
 		return err
 	}

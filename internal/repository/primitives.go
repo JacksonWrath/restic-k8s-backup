@@ -62,8 +62,7 @@ func (ref RepositoryRef) Validate() error {
 }
 
 // Root returns this PVC's canonical repository root below mountRoot. The
-// caller supplies the NFS-backed PVC mount; no project-owned layout prefix or
-// repository-scope layer is inserted.
+// caller supplies the NFS-backed PVC mount; no extra layout prefix is inserted.
 func (ref RepositoryRef) Root(mountRoot string) (string, error) {
 	if err := ref.Validate(); err != nil {
 		return "", err

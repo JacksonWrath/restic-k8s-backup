@@ -18,6 +18,14 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
+func copyStringMap(source map[string]string) map[string]string {
+	copy := make(map[string]string, len(source))
+	for key, value := range source {
+		copy[key] = value
+	}
+	return copy
+}
+
 const (
 	testInstance = "homelab"
 	testRunID    = "20260804t120000.000000000z-0123456789abcdef"
