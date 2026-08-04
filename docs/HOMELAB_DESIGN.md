@@ -76,7 +76,7 @@ The global configuration defines:
   disabled.
 - Maximum concurrent PVC workers, defaulting to one.
 - Worker active deadline.
-- Normal or restore-only operating mode.
+- Normal, restore-only, or explicit managed-resource cleanup mode.
 
 The cluster name is the sole repository-scope identifier. A separate
 repository-scope concept is not required.
@@ -119,8 +119,12 @@ A deliberately destructive restore to a non-empty PVC additionally requires:
 backup.restic.io/restore-allow-non-empty=true
 ```
 
-This annotation is ignored outside restore-only mode and is cleared after a
-successful restore together with the optional snapshot override.
+This annotation is ignored outside restore-only mode. When a restore attempt
+observes it, the orchestrator removes it with an exact compare-and-patch before
+creating the Restore Job, whether the target is currently empty or non-empty.
+If that patch fails, the restore does not start. The authorization is therefore
+one-shot and must be added again after any failed or interrupted restore. The
+optional snapshot override is cleared after a successful restore.
 
 Invalid global configuration fails before work begins. Invalid PVC-specific
 configuration fails only that PVC and does not stop independent PVCs from
@@ -223,10 +227,13 @@ After resolving current work, a new backup is due when any of these is true:
   `backup.restic.io/last-backup-completed-at`.
 - `backup.restic.io/force-backup=true` is present.
 
-The completion time used by this calculation is the time reported by the
-worker that created the backup, not the later time at which an interrupted run
-was finalized. Consequently, finalizing old work during a later wake-up does
-not postpone a backup that is already due.
+The completion time used by this calculation is the Restic snapshot time read
+from the exact run-tagged snapshot after `backup-complete` is added. The worker
+includes that value as `backupCompletedAt` in its structured result. If the
+worker result is missing during crash recovery, the orchestrator reads the same
+time from the exact `backup-complete` snapshot. It never substitutes the later
+PVC finalization time. Consequently, finalizing old work during a later wake-up
+does not postpone a backup that is already due.
 
 The CronJob schedule controls how often the finite orchestrator wakes to check
 PVCs; it is not itself the backup schedule. A backup starts on the first wake
@@ -305,8 +312,9 @@ The worker:
    `backup-complete` snapshots.
 10. If verification was not due or succeeded, runs prune when the global prune
     interval is due.
-11. Writes one small structured termination result containing separate backup,
-    verification, retention, and prune outcomes.
+11. Writes one small structured termination result containing the exact backup
+    snapshot ID and completion time plus separate verification, retention, and
+    prune outcomes.
 
 The worker uses Restic's locking. No additional repository writer protocol is
 needed because a repository has one live cluster writer and one serial worker.
@@ -328,7 +336,7 @@ The same PVC patch clears `backup.restic.io/current-run`. On restart, exactly
 one `backup-complete` snapshot with the PVC's current run tag is sufficient to
 finalize that run after its source tags are validated, even if the worker died
 before emitting its final structured result. After finalization, the
-orchestrator evaluates the worker-reported completion time against the backup
+orchestrator evaluates the exact snapshot completion time against the backup
 interval and may start one newly due backup in the same invocation. A current
 run with no complete snapshot is failed or incomplete work and is replaced
 from the beginning.
@@ -444,8 +452,9 @@ For every enabled PVC in scope, restore-only mode:
 5. Requires the target PVC to be empty, apart from an allowed filesystem root
    directory such as `lost+found`, unless the PVC carries the explicit
    non-empty restore annotation.
-6. Runs one Restore Job with the exact resolved snapshot ID and the target PVC
-   mounted read-write.
+6. If `backup.restic.io/restore-allow-non-empty` is present, consumes it with an
+   exact compare-and-patch. It then runs one Restore Job with the exact resolved
+   snapshot ID and the target PVC mounted read-write.
 7. On success, records:
 
    ```text
@@ -453,18 +462,19 @@ For every enabled PVC in scope, restore-only mode:
    backup.restic.io/last-restore-completed-at=<timestamp>
    ```
 
-8. Clears `backup.restic.io/restore-snapshot` and
-   `backup.restic.io/restore-allow-non-empty` after successful readback of the
-   PVC update.
+8. Clears `backup.restic.io/restore-snapshot` after successful readback of the
+   PVC update. The non-empty authorization was already consumed before Job
+   creation.
 
 A successful restore milestone is a valid local baseline for later normal
 backups. It does not claim that restore created a backup or that the restored
 snapshot was verified.
 
 A failed restore may have partially written the target. It is not
-automatically retried when the target is non-empty unless the operator again
-supplies the deliberate non-empty override. The operator normally recreates or
-cleans the PVC and explicitly runs restore-only mode again.
+automatically retried when the target is non-empty because any prior non-empty
+authorization has already been consumed. The operator must recreate or clean
+the PVC, or deliberately add the override again, before explicitly running
+restore-only mode again.
 
 ## 12. Stable NFS and credential infrastructure
 
@@ -589,8 +599,8 @@ Local tests must cover:
   and current-run cleanup are patched.
 - Minimal PVC milestone patches.
 - Empty-only restore, default selection, exact-ID rollback, active-mount
-  refusal, explicit non-empty override, partial restore failure, and successful
-  baseline creation.
+  refusal, one-shot non-empty authorization, refusal after a partial restore
+  failure until fresh authorization, and successful baseline creation.
 - Minimal NFS create-or-validate behavior and refusal of partial, unmanaged, or
   incompatible pairs.
 - Label-authorized explicit cleanup and repository-data preservation.

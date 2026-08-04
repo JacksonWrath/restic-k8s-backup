@@ -6,813 +6,581 @@ Reshape the repository around the behavioral contract in
 `docs/HOMELAB_DESIGN.md` and remove the pre-deployment architecture that is no
 longer part of the product.
 
-This is a clean cutover. Backwards compatibility, dual reads, dual writes,
-repository migration, resource adoption, and preservation of pre-release test
-fixtures are explicitly out of scope.
+This is a clean cutover. The final implementation does not retain backwards
+compatibility, dual reads, dual writes, repository migration, resource
+adoption, or pre-release fixtures. It becomes smaller by deleting obsolete
+protocols rather than hiding them behind adapters or compatibility flags.
 
-The implementation should become smaller by deleting obsolete protocols, not
-by hiding them behind new interfaces or compatibility flags.
+The supported operating modes are:
 
-## 2. Change strategy
+- Normal backup.
+- Explicit restore-only.
+- Explicit managed-resource cleanup.
 
-### 2.1 Prefer replacement over adaptation
+Dry-run mode is removed.
 
-- Introduce a small shared run contract first.
-- Build the simple repository, worker, Kubernetes, and configuration pieces
-  against that contract in parallel.
-- Wire the new orchestration after those pieces compile independently.
-- Delete old subsystems immediately after cutover instead of leaving dormant
-  branches.
-- Rebuild the integrated suite around a disposable cluster.
+## 2. Execution model
 
-### 2.2 File ownership rule for parallel agents
+### 2.1 Serial agent handoffs
 
-Each task below owns an explicit set of files. During a parallel wave, only the
-integration owner may edit shared wiring such as `service.go`, `main.go`, or
-package-wide public interfaces. Other agents expose narrow functions and types
-from their owned files and use fakes in focused tests until integration.
+Run the tasks below strictly in order. Use one fresh sub-agent for each task so
+its implementation context is isolated from the main coordination thread, but
+never run two implementation agents at the same time.
 
-An agent that discovers a necessary edit outside its ownership reports it to
-the integration owner rather than making a cross-workstream change.
+- Create every task agent with the `gpt-5.6-terra` model and high reasoning
+  effort.
+- Never assign one sub-agent to more than one task. A task agent may receive
+  follow-up instructions only while completing its current task; after its
+  handoff is accepted, do not reuse it for implementation, review, remediation,
+  or a later task.
+- Give the agent only its task ID, this plan, `docs/HOMELAB_DESIGN.md`, and the
+  repository guidance it must read.
+- Do not start the next task until the current task's focused checks and
+  repository-wide compile gate pass.
+- An agent must report a needed out-of-scope change in its handoff instead of
+  silently expanding its task.
 
-## 3. Target package boundaries
+The main thread remains the coordinator. It reviews each diff, verifies the
+handoff, and dispatches the next task. It does not carry implementation detail
+between agents unless that detail changes a frozen contract.
 
-The intended implementation has these concrete responsibilities:
+Before dispatching S0, the coordinator must update `AGENTS.md` so it names
+`docs/HOMELAB_DESIGN.md` as the approved target contract for this cutover while
+`docs/DESIGN.md` continues to describe the pre-cutover implementation. Without
+that explicit guidance, an implementation agent must stop when the two designs
+conflict. S7 removes the temporary distinction by promoting the homelab design
+to `docs/DESIGN.md`.
 
-- `internal/run`: run IDs, stable resource labels, decision annotations,
-  retention policy values, and the structured worker result.
-- `internal/config`: CLI/environment loading and validation.
-- `internal/repository`: per-PVC path construction, Restic tags, full snapshot
-  ID validation, and snapshot selection helpers.
-- `internal/restic`: one serial backup worker and one restore worker, with
-  direct Restic execution and structured results.
-- `internal/kube`: concrete Kubernetes operations for discovery, snapshots,
-  PVCs, workers, observation, minimal infrastructure, credentials, and
-  explicit cleanup.
-- `internal/orchestrator`: finite scheduling, restart classification,
-  milestone projection, backup preparation, restore preparation, and
-  aggregate exit status.
-- `cmd/backup-orchestrator`: process wiring and worker subcommand dispatch.
-- `jsonnet`: CronJob, RBAC, configuration rendering, and fixtures.
+### 2.2 Keep every handoff buildable
 
-There is no repository-state subsystem and no general workflow framework.
+Before the runtime cutover, foundation tasks add the final narrow APIs and
+tests while leaving symbols used by the current runtime intact. They do not add
+adapters, dual runtime behavior, or compatibility branches. The old path is
+left untouched only so the repository continues to compile until the single
+cutover task switches callers and deletes it.
 
-## 4. Shared contracts to freeze first
+Every pre-cutover task must leave these commands passing:
 
-### F0 — Establish the slim run contract
+```sh
+go test ./...
+go vet ./...
+```
 
-**Execution:** Sequential foundation task.
+The cutover task removes the old runtime, its compile-only vocabulary, and its
+tests in the same change. No obsolete API or dormant path survives that task.
 
-**Exclusive ownership:**
+### 2.3 Required handoff
+
+Every task returns:
+
+1. Files added, changed, and deleted.
+2. The exact focused and repository-wide commands run.
+3. Any intentionally retained old symbols that the cutover task must delete.
+4. Any contract ambiguity or failed check. A failed gate blocks the next task.
+
+Add the narrowest useful unit or real-Restic integration test in the task that
+introduces the behavior.
+
+### 2.4 E2E exclusion and stop boundary
+
+E2E work is deliberately outside this plan. No task or coordinator executing
+this plan may:
+
+- Run `make e2e` or invoke `jsonnet/environments/minikube/run-e2e.sh`.
+- Start or use minikube, run an ad hoc Kubernetes workflow, or substitute any
+  other cluster integration check for E2E.
+- Use an existing E2E result as an interim acceptance checkpoint.
+- Modify the E2E harness, scenarios, assertions, or test-only fixtures to make
+  an interim runtime change pass.
+- Treat a failure from the current E2E suite as evidence that production code
+  should be changed.
+
+The current E2E suite describes the obsolete architecture and requires its own
+audit and simplification. That work is specified separately in
+`docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md`.
+
+After the final task in this plan passes, the coordinator must stop. It must not
+dispatch the E2E plan, reuse any agent from this plan, or continue into E2E
+work. The user will start a fresh coordinator thread for that plan.
+
+## 3. Frozen product contract
+
+The implementation tasks use these decisions without reopening them:
+
+- The repository root is exactly
+  `<cluster-name>/<namespace>/<pvc>/` within the configured NFS-backed PVC.
+- Restic tags are exactly `cluster:<cluster-name>`,
+  `namespace:<namespace>`, `pvc:<pvc>`, `run:<run-id>`,
+  `backup-complete`, and optional `verified`.
+- Restic tags are the only repository-side workflow markers. There are no
+  project HEAD files, commits, ledgers, initialization intents, or writer
+  locks.
+- Operations are limited to `backup` and `restore`.
+- Resource labels are exactly `managed-by`, `instance`, and, for ephemeral
+  work, `run-id`, `source-pvc`, and `operation` under
+  `backup.restic.io/`.
+- There is no resource-kind label. Kubernetes kind, the presence of `run-id`,
+  and validated resource relationships distinguish workers, temporary
+  resources, credentials, and stable NFS infrastructure.
+- `current-run` is written before backup resource creation. A replacement uses
+  a new run ID and atomically replaces the prior incomplete run ID.
+- The backup completion time is the Restic snapshot `time` read from the exact
+  run-tagged snapshot after `backup-complete` is added. The worker returns that
+  value as `backupCompletedAt`; crash recovery reads the same value from the
+  exact snapshot when no result exists. Finalization time is never substituted.
+- `restore-allow-non-empty` is one-shot authorization. Whenever an accepted
+  restore attempt observes it, the orchestrator removes it with an exact
+  compare-and-patch before creating the Restore Job, even if the target is
+  currently empty. A failed or interrupted restore requires fresh
+  authorization.
+- The global backup, verification, and prune intervals are configured once but
+  evaluated independently for each PVC repository.
+- Policy resolution produces one resolved daily/weekly value pair. Only the
+  Restic backup worker applies retention.
+- A due verification failure leaves the backup complete, skips retention and
+  prune for that invocation, and does not advance their milestones.
+- One serial worker performs backup, optional verification, retention, and due
+  prune. A separate serial worker performs restore.
+- Normal cleanup retains the most recent terminal worker Job/Pod for each PVC
+  operation until its replacement is about to be created.
+- Explicit cleanup selects with both stable management labels, validates again
+  before deletion, and never removes repository data.
+
+Changing any item in this section is a design change. Stop and ask for approval
+instead of implementing a local interpretation.
+
+## 4. S0 — Freeze the shared run contract
+
+**Owner:** One foundation agent.
+
+**Files:**
 
 - New `internal/run/identity.go`
 - New `internal/run/metadata.go`
 - New `internal/run/result.go`
 - New `internal/run/policy.go`
-- Corresponding tests
+- Their tests
 
-**Deliverables:**
+**Tasks:**
 
-1. Run ID generation and validation.
-2. Full lowercase 64-character Restic snapshot ID validation.
-3. Operations limited to `backup` and `restore`.
-4. Stable labels:
-   - `backup.restic.io/managed-by`
-   - `backup.restic.io/instance`
-   - `backup.restic.io/run-id`
-   - `backup.restic.io/source-pvc`
-   - `backup.restic.io/operation`
-   - A small resource-kind label if discovery requires it.
-5. Decision annotations:
-   - `current-run`
-   - `last-backup-run`
-   - `last-backup-completed-at`
-   - `last-verification-completed-at`
-   - `last-prune-completed-at`
-   - `last-restore-snapshot`
-   - `last-restore-completed-at`
-   - `restore-snapshot`
-   - `restore-allow-non-empty`
-   - `force-backup`
-   - Existing snapshot-class and retention override keys.
-6. One typed worker result with independent fields for:
-   - Backup completion and final current snapshot ID.
-   - Verification attempted/succeeded/completed time.
-   - Retention attempted/succeeded.
-   - Prune attempted/succeeded/completed time.
-   - Restore completion and selected snapshot ID.
-   - Overall error/exit suitable for logs, not PVC projection.
-7. Daily and weekly retention values with global defaults and per-PVC
-   overrides.
-
-**Contract decisions:**
-
-- Repository root is exactly `<cluster-name>/<namespace>/<pvc>/` within the
-  configured NFS-backed PVC. There is no additional application, repository,
-  or metadata directory.
-- One Pod performs backup, optional verification, retention, and due prune
-  serially.
-- Verification does not gate backup completion, but a due verification failure
-  skips retention and prune for that invocation. Maintenance resumes after a
-  later backup when verification is not due or succeeds.
-- `current-run` is written before pipeline resource creation. A matching
-  `backup-complete` run can be finalized after a crash even when the worker
-  result was not written.
-- The global backup interval and the worker-reported completion time determine
-  when each PVC is due. The CronJob schedule is only a wake-up cadence.
-- `force-backup=true` is consumed atomically with current-run creation and
-  makes one backup due regardless of the interval calculation.
+1. Keep the existing run-ID lexical form and move its generation and validation
+   into `internal/run`.
+2. Define full lowercase 64-character Restic snapshot-ID validation once.
+   Downstream packages call it rather than reimplementing it.
+3. Define exact operation, label, annotation, and stable managed-by values from
+   the homelab design. Do not add a resource-kind label.
+4. Define one resolved retention-policy value with validated daily and weekly
+   counts. Configuration resolves it; Restic applies it.
+5. Define a versioned worker result written as one JSON object to
+   `/dev/termination-log`, bounded to Kubernetes' 4096-byte termination-message
+   limit.
+6. The result identifies the run and operation and carries independent backup,
+   verification, retention, prune, and restore outcomes. Attempted, succeeded,
+   and not-attempted must be distinguishable.
+7. Backup success requires the final current snapshot ID and
+   `backupCompletedAt`. Verification, prune, and restore successes carry their
+   completion times; restore also carries the selected full snapshot ID.
+8. A bounded overall error is for logs only and is never projected onto a PVC.
+9. Reject contradictory combinations, including a successful component with
+   missing identity or completion fields.
 
 **Verification:**
 
 ```sh
 go test ./internal/run
+go test ./...
+go vet ./...
 ```
 
-All parallel implementation tasks depend on F0.
+## 5. S1 — Add the final configuration model
 
-## 5. Parallel wave 1: independent foundations
+**Owner:** One configuration agent after S0.
 
-The following tasks can start concurrently after F0.
-
-### C1 — Configuration and CLI model
-
-**Area:** Configuration.
-
-**Exclusive ownership:**
-
-- `internal/config/config.go`
-- `internal/config/config_test.go`
-- Other files under `internal/config`
+**Files:** `internal/config` and its tests.
 
 **Tasks:**
 
-1. Remove repository scope; cluster name supplies the repository path and
-   instance label.
-2. Remove repository-state, explicit retention-maintenance, bootstrap,
-   canonical restore-request, compatibility, and repository fault-injection
-   settings.
-3. Keep normal and restore-only modes.
-4. Require full snapshot IDs for restore overrides.
-5. Add worker active deadline and global prune interval.
-6. Add a required positive global backup interval independent of the Cron
-   wake-up schedule.
-7. Keep maximum concurrent workers and default it to one.
-8. Keep global daily/weekly retention defaults and per-PVC overrides.
-9. Keep an optional global verification interval.
-10. Require one immutable combined image setting.
-11. Ensure dry-run or cleanup-only validation requires only inputs used by
-    those modes.
+1. Add the final normal, restore-only, and explicit-cleanup configuration.
+2. Add a required positive global backup interval, global verification and
+   prune intervals, maximum workers defaulting to one, and worker active
+   deadline.
+3. Keep cluster name as the sole repository-scope identity.
+4. Keep global daily/weekly retention defaults and validated per-PVC override
+   parsing.
+5. Require full snapshot IDs for restore overrides.
+6. Require one immutable combined image for worker-creating modes. Preserve the
+   explicit local minikube image exception only.
+7. Ensure cleanup validation requires only cleanup inputs and never requires
+   historical NFS configuration to authorize label-selected cleanup.
+8. Add the final flags and validation now. Leave compile-required obsolete
+   fields and flags untouched and list them in the handoff for deletion by S5;
+   do not render or document them as supported behavior.
+9. The S5 deletion list must include dry-run, repository scope,
+   repository-state, explicit retention-maintenance, bootstrap, compatibility,
+   canonical restore-request, and repository fault-injection settings.
 
-**Focused verification:**
+**Verification:**
 
 ```sh
 go test ./internal/config
+go test ./...
+go vet ./...
 ```
 
-### R1 — Repository path and tag primitives
+## 6. S2 — Add simple repository primitives
 
-**Area:** Restic repository identity.
+**Owner:** One repository agent after S1.
 
-**Exclusive ownership:**
-
-- `internal/repository/locator.go`
-- `internal/repository/tags.go`
-- New `internal/repository/policy.go` if needed
-- Focused repository tests
+**Files:** `internal/repository` and its tests.
 
 **Tasks:**
 
-1. Replace the versioned locator with the direct per-PVC repository root.
-2. Retain canonical path joining, traversal rejection, and path-component
-   validation.
-3. Remove layout versions, flat-layout compatibility, metadata directories,
-   commit paths, initialization intents, maintenance paths, and writer-lock
-   paths.
-4. Implement stable project/source/run tags plus `backup-complete` and
-   `verified`.
-5. Provide helpers to:
-   - Recognize project-owned snapshots.
-   - Locate exactly one snapshot by stable run tag.
-   - Select the newest `backup-complete` snapshot.
-   - Recognize abandoned run-tagged candidates.
-6. Keep full ID and run ID validation.
+1. Add direct per-PVC repository-root construction with canonical joining,
+   traversal rejection, and Kubernetes-compatible component validation.
+2. Add exact construction and parsing for the frozen tag vocabulary.
+3. Add helpers to validate project-owned snapshots, locate exactly one snapshot
+   by run tag, select the newest `backup-complete` snapshot, and identify
+   abandoned incomplete candidates.
+4. Use `internal/run` for run and full snapshot-ID validation.
+5. Add retention argument construction from an already resolved policy. Do not
+   parse PVC annotations or duplicate policy resolution here.
+6. Cover path collisions, traversal, malformed or contradictory tags,
+   duplicate run matches, tag-induced ID replacement, and newest-complete
+   selection.
+7. Leave old locator, record, and maintenance symbols intact only where the
+   current runtime still needs them. List every such file for S5 deletion.
 
-**Focused verification:**
+**Verification:**
 
 ```sh
 go test ./internal/repository
+go test ./...
+go vet ./...
 ```
 
-Tests must include path collisions, traversal, malformed tags, duplicate run
-matches, tag-induced ID replacement, and newest-complete selection.
+## 7. S3 — Add the complete Kubernetes facade
 
-### K1 — Worker, snapshot, and PVC Kubernetes facade
+**Owner:** One Kubernetes agent after S2.
 
-**Area:** Kubernetes data-path primitives.
-
-**Exclusive ownership:**
-
-- `internal/kube/jobs.go`
-- `internal/kube/discovery.go`
-- `internal/kube/ownership.go`
-- `internal/kube/builders.go`
-- `internal/kube/snapshots.go`
-- `internal/kube/volumes.go`
-- Corresponding tests
+**Files:** `internal/kube`, including shared metadata and client helpers, plus
+their tests.
 
 **Tasks:**
 
-1. Stamp stable installation labels on all created resources.
-2. Retain run/source/operation/resource labels for normal grouping.
-3. List active and terminal workers by stable instance and source identity.
-4. Observe the single Pod controlled by the exact worker Job UID.
-5. Validate only the worker identity and mounts necessary to resume it; remove
-   full script, environment, and historical stage reconstruction.
-6. Add `activeDeadlineSeconds` and retain `backoffLimit: 0`.
-7. Keep concrete VolumeSnapshot, clone PVC, verification PVC, wait, and delete
-   operations.
-8. Remove repository-helper, bootstrap-probe, verification-only, and
-   retention-only Job kinds.
+1. Add final metadata construction using only `internal/run` constants.
+2. Add enabled-PVC and managed-worker discovery by both stable installation
+   labels. Source identity and operation further narrow ephemeral work.
+3. Observe only the Pod controlled by the exact worker Job UID. Zero, multiple,
+   or uncertain matches are observation failures, not permission to mutate.
+4. Add worker creation with `activeDeadlineSeconds`, `backoffLimit: 0`, exact
+   mounts, Secret references, and structured termination-message handling.
+5. Keep concrete VolumeSnapshot, clone PVC, verification PVC, wait, mount-check,
+   and ownership-validated delete operations.
+6. Implement only the documented NFS create, validate-and-reuse, or fail states.
+   Do not repair partial pairs, bindings, claim UIDs, or unmanaged collisions.
+7. Create or update matching managed credentials and refuse unmanaged
+   collisions.
+8. Add explicit cleanup by both stable installation labels, with label
+   revalidation, dependency ordering, active-NFS-mount preservation, and no NFS
+   data deletion.
+9. Leave old facade calls intact only where the current runtime still needs
+   them. List them for S5 deletion.
 
-**Focused verification:**
+**Verification:**
 
 ```sh
-go test ./internal/kube -run 'Job|Pod|Snapshot|Volume|Discovery|Ownership'
+go test ./internal/kube
+go test ./...
+go vet ./...
 ```
 
-### K2 — Minimal NFS, credentials, and explicit cleanup
+## 8. S4 — Add both serial Restic workers
 
-**Area:** Stable infrastructure and destructive maintenance.
+**Owner:** One Restic agent after S3.
 
-**Exclusive ownership:**
+**Files:**
 
-- `internal/kube/infrastructure.go`
-- `internal/kube/credentials.go`
-- New `internal/kube/explicit_cleanup.go`
-- Their tests
+- New focused worker files under `internal/restic`
+- Restic worker tests
+- A Docker-backed real-Restic integration target and its test assets
+- The narrow Makefile wiring for that target
 
 **Tasks:**
 
-1. Implement only these NFS states:
-   - Neither object exists: create the pair.
-   - Both matching managed objects exist: validate export and relationship,
-     then reuse.
-   - Partial, unmanaged, stale, or incompatible pair: fail without repair.
-2. Remove stale claim-UID repair, partial-pair creation, legacy label
-   acceptance, binding surgery, and comparison of irrelevant defaulted fields.
-3. Create the namespace credential when absent, update its password when the
-   matching managed Secret exists, and refuse unmanaged collisions.
-4. Select explicit cleanup targets by stable management and instance labels.
-5. Re-read those labels before each deletion.
-6. Delete workers, temporary PVCs, snapshots, credentials, NFS PVCs, and NFS
-   PVs in dependency order.
-7. Preserve NFS while any non-terminal Pod mounts the claim.
-8. Never require the old NFS configuration to authorize cleanup.
-9. Never delete repository directories or force finalizers.
-
-**Focused verification:**
-
-```sh
-go test ./internal/kube -run 'Infrastructure|Credential|Cleanup|NFS'
-```
-
-### D1 — Deployment and RBAC rendering
-
-**Area:** Jsonnet deployment.
-
-**Exclusive ownership:**
-
-- `jsonnet/backup.libsonnet`
-- `jsonnet/main.jsonnet`
-- Environment `main.jsonnet` configuration files
-- Deployment-rendering tests or snapshots
-
-**Tasks:**
-
-1. Render cluster name without a separate repository scope.
-2. Render backup interval, global retention defaults, verification interval,
-   prune interval, maximum workers, worker deadline, and restore-only mode.
-3. Remove explicit retention mode, bootstrap settings, obsolete recovery
-   settings, and test-only durable-recovery controls.
-4. Collapse multiple image settings into one required immutable combined
-   image. Remove contradictory floating defaults.
-5. Stamp stable installation labels on CronJob resources.
-6. Keep `concurrencyPolicy: Forbid`.
-7. Set the orchestrator Job template to `backoffLimit: 0` and
-   `restartPolicy: Never`; later Cron wakes perform recovery.
-8. Treat the Cron schedule as polling cadence and document that it should not
-   exceed the backup interval.
-9. Reduce RBAC after comparison with K1 and K2's final API calls. Expected
-   removals include PV update and whole-PVC update. Keep only verbs actually
-   exercised.
-10. Preserve a retain-style NFS PV reclaim policy.
-
-**Focused verification:**
-
-```sh
-TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show jsonnet/environments/minikube \
-  --ext-str imageTag=local
-```
-
-Inspect the rendered arguments, labels, image, history limits, reclaim policy,
-and exact RBAC verbs.
-
-### E1 — Disposable E2E harness foundation
-
-**Area:** Integrated test infrastructure.
-
-**Exclusive ownership:**
-
-- `jsonnet/environments/minikube/run-e2e.sh`
-- `jsonnet/environments/minikube/e2e/config.sh`
-- `jsonnet/environments/minikube/e2e/common.sh`
-- `jsonnet/environments/minikube/e2e/cluster.sh`
-- New minimal suite entrypoint
-
-**Tasks:**
-
-1. Make the full suite recreate its dedicated minikube profile before setup.
-2. Pass the explicit profile and context to every minikube and kubectl call.
-3. Never modify the caller's current kube context.
-4. Remove the bespoke historical resource scrub list, stale-PV patching,
-   legacy fixture cleanup, and repository-record mutation helpers.
-5. Preserve bounded diagnostics and explicit image-ID verification.
-6. Leave scenario assertions for E2 after runtime integration.
-
-**Focused verification:**
-
-```sh
-bash -n jsonnet/environments/minikube/run-e2e.sh \
-  jsonnet/environments/minikube/e2e/*.sh
-shellcheck -x jsonnet/environments/minikube/run-e2e.sh
-```
-
-## 6. Parallel wave 2: runtime behavior
-
-Wave 2 begins after the necessary Wave 1 interfaces compile. Tasks remain
-file-separated and may run concurrently.
-
-### R2 — Serial Restic backup worker
-
-**Depends on:** F0, R1, C1 configuration types.
-
-**Exclusive ownership:**
-
-- `internal/restic/job.go`
-- `internal/restic/contract.go`
-- `internal/restic/protocol.go`
-- Embedded backup/verification/maintenance scripts, or a new focused Go worker
-  implementation under `internal/restic`
-- Corresponding tests
-
-**Tasks:**
-
-1. Remove repository-state, bootstrap-probe, separate verification, and
-   retention-only contracts.
-2. Prefer a small Go worker subcommand over a growing shell protocol when it
-   materially simplifies exit-code handling and typed JSON output.
-3. After the orchestrator proves no prior worker is active, run bounded stale
-   Restic lock cleanup.
-4. List and forget exact abandoned project/run candidates without
-   `backup-complete`; do not prune solely for candidate cleanup.
-5. Resolve the newest `backup-complete` full ID and pass it as the explicit
+1. Implement the backup worker and restore worker together. No later task owns
+   worker code in `internal/restic`.
+2. Use Restic 0.18.1 from the combined image for deterministic integration
+   tests. Add `make restic-integration`; it must execute the tests and fail when
+   Docker, the image, or Restic is unavailable. It must never silently skip.
+3. After the orchestrator has proved no older worker for the repository is
+   active, run bounded stale Restic lock cleanup.
+4. Forget exact abandoned run-tagged candidates without `backup-complete`; do
+   not prune solely for candidate cleanup.
+5. Resolve the newest complete full ID and pass it as the explicit backup
    parent.
-6. Run backup with stable source and run tags.
-7. Handle Restic exit statuses distinctly:
-   - 0: validate and mark `backup-complete`.
-   - 1: no completed backup.
-   - 3: incomplete candidate, never completion.
-8. Re-resolve exactly one full ID by run tag after every tag mutation.
-9. When due, restore that exact current ID into the verification PVC, run the
-   content/tree comparison, and add `verified` on success.
-10. Skip retention and due prune when verification was due and failed. Leave
-    their scheduling milestones unchanged so they are retried after a later
-    backup whose verification is not due or succeeds.
-11. Apply retention only to `backup-complete`, keep the current run, and avoid
-    grouping by the `verified` tag.
-12. Emit the independent component result even when the overall worker exits
-    unsuccessfully.
+6. Treat Restic backup exit statuses 0, 1, and 3 distinctly. Only 0 can become
+   complete; 3 remains an incomplete candidate.
+7. Validate the new snapshot, add `backup-complete`, re-resolve exactly one full
+   ID by run tag, and read its exact Restic snapshot time into
+   `backupCompletedAt`.
+8. When verification is due, restore that exact current ID, compare file
+   contents and directory structure with the clone, and add `verified` only on
+   success.
+9. Skip retention and due prune after a due verification failure. Otherwise
+   retain only `backup-complete`, always keep the current run, do not group by
+   `verified`, and prune only when due.
+10. Always emit the strongest valid structured result, including when a later
+    component makes the worker exit unsuccessfully.
+11. Restore accepts only the already selected full ID and never resolves raw
+    `latest` or a prefix.
+12. Keep the old runner contracts and scripts only while the current runtime
+    imports them. List them for S5 deletion.
 
 **Focused verification:**
 
 ```sh
 go test ./internal/restic ./internal/repository
+make restic-integration
+go test ./...
+go vet ./...
 ```
 
-Include real-Restic integration tests for exit 3, tag-induced ID changes,
-explicit parent selection, abandoned candidate forgetting, and retention
-filtering. Fake argv tests alone are insufficient for these boundaries.
+The real-Restic target covers exit 3, tag-induced ID changes and snapshot time,
+explicit parent selection, abandoned-candidate forgetting, retention
+filtering, exact restore, and content/tree comparison. Fake argv tests alone
+are insufficient for those boundaries.
 
-### O1 — Milestone projection and artifact cleanup
+## 9. S5 — Cut over the Go runtime and delete the old architecture
 
-**Depends on:** F0 worker result.
+**Owner:** One integration agent after S4. This is the only large runtime task.
 
-**Exclusive ownership:**
+**Files:**
 
-- `internal/orchestrator/finalization.go`
-- `internal/orchestrator/cleanup.go`
-- Focused tests for those files
-
-**Tasks:**
-
-1. Patch only achieved PVC milestones.
-2. Write and clear `current-run` with exact compare-and-patch behavior.
-3. Finalize backup completion even when the worker later reports verification,
-   retention, or prune failure.
-4. Recover the crash boundary where the exact current run already has one
-   `backup-complete` snapshot but the PVC milestone is missing.
-5. Remove generic attempt status, error text, repository proof, commit,
-   acceptance, and maintenance annotations.
-6. Always delete terminal-run snapshot, clone, and verification PVC.
-7. Retain the most recent terminal Job/Pod and delete it immediately before its
-   replacement is created.
-8. Project the worker-reported backup completion time rather than finalization
-   time so delayed crash recovery cannot postpone the next due backup.
-
-**Focused verification:**
-
-```sh
-go test ./internal/orchestrator -run 'Final|Milestone|Cleanup'
-```
-
-### O2 — Active-worker inventory and scheduling
-
-**Depends on:** F0 and the K1 discovery interface.
-
-**Exclusive ownership:**
-
-- `internal/orchestrator/inventory.go`
-- `internal/orchestrator/scheduler.go`
-- Their tests
-
-**Tasks:**
-
-1. Count only active backup and restore workers with matching instance labels.
-2. Count active workers even when their source PVC is disabled or missing.
-3. Reattach active work before dispatching new work.
-4. Treat terminal Jobs as not consuming capacity.
-5. Reserve capacity on uncertain observation; never start a second worker for
-   the same PVC.
-6. Permit at most one fresh replacement attempt per PVC per orchestrator
-   invocation.
-
-**Focused verification:**
-
-```sh
-go test ./internal/orchestrator -run 'Inventory|Schedul|Concurrent'
-```
-
-### O3 — Normal backup orchestration
-
-**Depends on:** F0, C1, K1, R1, and the R2 worker interface.
-
-**Exclusive ownership:**
-
-- New `internal/orchestrator/backup_simple.go`
-- New focused backup tests
-
-**Tasks:**
-
-1. Discover enabled PVCs and resolve global/per-PVC policy.
-2. Enforce the no-baseline/existing-complete-repository safety rule.
-3. Finalize current work before deciding whether another backup is due.
-4. Compare the worker-reported last completion time with the global backup
-   interval for each PVC.
-5. Accept `force-backup=true` as a one-shot per-PVC override and consume it
-   atomically with current-run creation.
-6. Persist `current-run` before resource creation.
-7. Prepare snapshot, clone, and optional verification PVC.
-8. Create one worker.
-9. Reattach an active worker.
-10. Finalize a terminal worker or exact current-run completion.
-11. Clean and replace partial preparation or failed/expired work in the same
-   invocation.
-12. Treat every manually created Job from the CronJob as a normal poll: back up
-    only PVCs that are due or forced.
-13. Never adopt a repository or automatically restore.
-
-The task uses fakes for O1/O2/K1/R2 until integration. It must not edit
-`service.go`.
-
-**Focused verification:**
-
-```sh
-go test ./internal/orchestrator -run 'Backup|Baseline|CurrentRun|Replace'
-```
-
-### O4 — Restore-only orchestration and worker
-
-**Depends on:** F0, C1, K1, R1, and Restic command primitives from R2.
-
-**Exclusive ownership:**
-
-- New `internal/orchestrator/restore_simple.go`
-- Restore-specific worker code under a pre-agreed file in `internal/restic`
-- New focused restore tests
-
-**Tasks:**
-
-1. Remove automatic bootstrap and adoption behavior.
-2. Default to the newest `backup-complete` snapshot.
-3. Accept only a full-ID override and require that snapshot to be
-   `backup-complete` with the expected source tags.
-4. Refuse active target mounts.
-5. Require an empty target unless the explicit non-empty restore annotation is
-   present.
-6. Restore the exact full ID.
-7. Project a successful restore baseline and clear restore-control annotations.
-8. Do not automatically retry a possibly partial restore into a now non-empty
-   target.
-
-This task must not edit `service.go` or the backup worker's owned files.
-
-**Focused verification:**
-
-```sh
-go test ./internal/orchestrator ./internal/restic -run 'Restore'
-```
-
-## 7. Integration wave
-
-### I1 — Cut over top-level orchestration and CLI
-
-**Execution:** One integration owner after Wave 2 interfaces are ready.
-
-**Exclusive ownership during integration:**
-
-- `internal/orchestrator/service.go`
-- `internal/orchestrator/state.go`
-- `internal/orchestrator/job.go`
-- `internal/orchestrator/types.go`
-- Remaining shared orchestrator helpers
+- All of `internal/orchestrator`
 - `cmd/backup-orchestrator/main.go`
+- Obsolete files and tests in `internal/config`, `internal/repository`,
+  `internal/kube`, and `internal/restic` listed by S1 through S4
+- Delete `internal/pipeline`
+- Delete `internal/repositorystate`
 
 **Tasks:**
 
-1. Wire C1, K1, K2, R2, O1, O2, O3, and O4.
-2. Replace the large phase model with four observable states:
-   - No run artifacts.
-   - Preparation artifacts only.
-   - Worker active.
-   - Worker terminal.
-3. Keep operations limited to backup and restore.
-4. Continue independent PVCs after a failure and aggregate a final nonzero
-   result when any component failed.
-5. Remove `JOB_NAME`-based ownership, pipeline identity, and scheduling logic,
-   plus repository-state subcommand dispatch.
-6. Preserve finite execution, signal handling, logging, and client creation.
+1. Wire the final configuration, run contract, repository helpers, Kubernetes
+   facade, and both workers.
+2. Discover enabled PVCs, resolve per-PVC policy, inventory active workers
+   before dispatch, and continue independent PVCs after one fails.
+3. Count all active managed backup and restore workers, including work for a
+   disabled or missing source PVC. Terminal workers do not consume capacity;
+   uncertain observation reserves it.
+4. For backup, resolve current work before baseline and due checks. Due-ness is
+   based on no prior success, the global interval from exact snapshot
+   completion time, or one-shot force authorization.
+5. Atomically persist a new `current-run` before resource creation and consume
+   `force-backup` in the same patch. A failed or partial run is cleaned and
+   replaced once per PVC per invocation with a new run ID.
+6. Enforce the absent-repository/no-local-baseline and
+   complete-repository/local-baseline rules. Never adopt or automatically
+   restore.
+7. Prepare snapshot, clone, optional verification PVC, and one backup worker;
+   reattach active work and finalize terminal work.
+8. Project only achieved milestones. Finalize backup success even when a later
+   component failed, and use the exact snapshot completion time from the result
+   or exact run snapshot.
+9. Always delete terminal-run temporary snapshot and PVC artifacts. Retain the
+   latest terminal Job/Pod until immediately before its replacement.
+10. In restore-only mode, select newest complete by default or validate one full
+    ID override, refuse active mounts, and require an empty target unless the
+    one-shot non-empty authorization is present.
+11. Consume a present non-empty authorization before Restore Job creation,
+    even if the target is currently empty. A failed patch starts no Job; a
+    failed restore requires the operator to add authorization again.
+12. Restore the exact ID, project a successful restore baseline, and clear the
+    optional snapshot override after successful projection.
+13. Wire explicit managed-resource cleanup as its own finite mode.
+14. Remove dry-run and every obsolete repository-state, bootstrap, automatic
+    restore, explicit retention-maintenance, canonical request, generic attempt,
+    compatibility, fault-injection, legacy metadata, and phase-model path.
+15. Remove `JOB_NAME` as application identity and keep finite execution, signal
+    handling, concise logging, Kubernetes client creation, and aggregate exit
+    status.
+16. Delete obsolete production files and their tests in this same task. Do not
+    keep compile shims, dead exports, or ignored compatibility tests.
 
 **Focused verification:**
 
 ```sh
 go test ./internal/orchestrator ./cmd/backup-orchestrator
+go test ./...
+go vet ./...
 ```
 
-### I2 — Delete obsolete subsystems and compatibility tests
-
-**Execution:** One deletion owner after I1 compiles. Avoid parallel deletion
-while other agents still edit the affected packages.
-
-**Delete entirely:**
-
-- `internal/repositorystate`
-- Repository record, commit, HEAD, initialization-intent, maintenance-ledger,
-  canonical hashing, and writer-lock implementations and tests
-- Old repository lifecycle orchestration
-- Canonical restore-request orchestration
-- Explicit retention-maintenance orchestration
-- Bootstrap probe and automatic restore scripts, stages, and tests
-- Legacy pipeline phase/state implementations replaced by `internal/run`
-- Legacy ownership compatibility and NFS repair tests
-- Fault injection that exists only for removed repository transaction
-  boundaries
-
-**Remove configuration and metadata vocabulary:**
-
-- `repository-scope`
-- `repository-inspect`, `repository-initialize`, and `repository-commit`
-- Restore resolve/validate helper stages
-- `bootstrap-probe` and `bootstrap-restore`
-- `retention-maintenance`, maintenance IDs, attempts, intents, and results
-- `HEAD`, commit, acceptance-mode, repository-ID, canonical-hash, restore
-  request, `NeedsAttention`, and generic last-attempt annotations
-- Legacy resource label generations and upgrade boundaries
-
-**Verification:**
+**Deletion sweep:**
 
 ```sh
-rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|bootstrap-probe|repository-scope|restore-request-id|repository-state' \
-  cmd internal jsonnet
-go test ./...
+rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|repository-state|repository-scope|bootstrap-probe|bootstrap-restore|restore-request-id|retention-maintenance|NeedsAttention|dry-run' \
+  cmd internal
 ```
 
-Every remaining match must be reviewed and justified; compatibility-only code
-is not retained.
+Every remaining match must be required by the simplified design. Unsupported
+compatibility code is not retained.
 
-### I3 — Final deployment integration
+## 10. S6 — Final deployment and RBAC
 
-**Depends on:** C1, D1, I1, and K2.
+**Owner:** One deployment agent after S5.
+
+**Files:** `jsonnet` deployment libraries, non-E2E environment configuration,
+and rendering tests. This task must not edit
+`jsonnet/environments/minikube/run-e2e.sh`, files under
+`jsonnet/environments/minikube/e2e`, or test-only E2E fixtures.
 
 **Tasks:**
 
-1. Reconcile Jsonnet flags with the final CLI.
-2. Confirm one combined image contains the orchestrator and worker entrypoints.
-3. Reduce RBAC from actual client calls rather than historical requirements.
-4. Render and inspect normal, verification-enabled, restore-only, and cleanup
-   configurations.
-5. Ensure CronJob history and Job retention settings implement the agreed
-   most-recent-Pod rule without a TTL controller deleting evidence early.
-
-## 8. Parallel wave 3: tests and operator documentation
-
-After I1 establishes the runtime, E2 and DOC1 can proceed concurrently.
-
-### E2 — Rebuild integrated scenarios
-
-**Area:** E2E behavior.
-
-**Exclusive ownership:**
-
-- Scenario files under `jsonnet/environments/minikube/e2e`
-- Minikube fixture YAML
-- E2E assertions in the suite entrypoint
-
-**Delete or replace:**
-
-- Recovery-matrix scenarios.
-- Retention-ledger crash scenarios.
-- Canonical identity/HEAD corruption scenarios.
-- Restore-request replay scenarios.
-- Bootstrap and prefix-selection scenarios.
-- Dirty-cluster NFS repair scenarios.
-
-**Required clean-cluster scenarios:**
-
-1. Fresh backup creates one `backup-complete` snapshot, records its milestone,
-   and cleans temporary storage.
-2. Verification not due avoids restore churn.
-3. Verification due restores the exact new snapshot, compares content/tree,
-   adds `verified`, and updates the scheduling timestamp.
-4. Verification failure leaves the backup complete and unverified, fails the
-   invocation, skips retention/prune without advancing their milestones, and
-   permits the next backup. A later eligible backup retries due maintenance.
-5. Restic exit 3 leaves an unaccepted candidate that the replacement run
-   forgets; deferred prune later reclaims data.
-6. Crash after `backup-complete` but before PVC finalization recovers through
-   `current-run`.
-7. Finalizing an old run uses its worker completion time and starts one new
-   backup in the same invocation when the global interval is already due.
-8. A one-shot per-PVC force annotation starts an immediate backup, is consumed
-   with current-run creation, and is not duplicated after interruption.
-9. A manually created Job from the CronJob backs up only due or forced PVCs;
-   it does not force the entire discovered set.
-10. Active worker is reobserved; expired or terminal failed work is replaced in
-   the same invocation.
-11. Global retention and one per-PVC override both work; due prune is global and
-   maintenance failure does not revoke backup completion.
-12. Restore-only selects newest complete by default and an older complete
-   snapshot by full ID.
-13. Restore refuses active mounts and non-empty targets without the explicit
-    override.
-14. Normal mode refuses an existing repository without a local baseline.
-15. NFS create/reuse, partial-pair refusal, incompatible-pair refusal, and no
-    repair.
-16. Explicit cleanup deletes matching-instance Kubernetes resources, preserves
-    unmatched resources and active NFS mounts, and leaves NFS repository data.
-17. A completed worker Job/Pod remains until its replacement is about to be
-    created.
+1. Render only the final CLI flags and supported modes.
+2. Render backup, verification, prune, worker deadline, concurrency, retention,
+   restore-only, image, NFS, Secret, and cleanup settings.
+3. Remove dry-run and every obsolete repository, bootstrap, recovery,
+   compatibility, and test-only durable-recovery setting.
+4. Use one required immutable combined image, with the explicit minikube local
+   exception.
+5. Stamp stable installation labels on the CronJob and its Pod template.
+6. Keep `concurrencyPolicy: Forbid`, orchestrator `backoffLimit: 0`, and
+   `restartPolicy: Never`.
+7. Treat the Cron schedule as polling cadence rather than backup due-ness.
+8. Derive RBAC once from the final Kubernetes facade calls. Remove PV update and
+   whole-PVC update unless a final call proves they are still required.
+9. Preserve retain-style NFS PV reclaim behavior.
+10. Configure history without a TTL controller that would delete the retained
+    worker Job/Pod early.
+11. Render and inspect normal, verification-enabled, restore-only, and cleanup
+    configurations.
 
 **Verification:**
 
 ```sh
-bash -n jsonnet/environments/minikube/run-e2e.sh \
-  jsonnet/environments/minikube/e2e/*.sh
-shellcheck -x jsonnet/environments/minikube/run-e2e.sh
-make e2e
+TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show jsonnet/environments/minikube \
+  --ext-str imageTag=local
+go test ./...
+go vet ./...
 ```
 
-The full suite recreates the dedicated profile. Package tests remain the
-primary inner loop.
+## 11. S7 — Reset operator and implementation documentation
 
-### DOC1 — Reset user and implementation documentation
+**Owner:** One documentation agent after S6.
 
-**Area:** Documentation.
-
-**Exclusive ownership:**
+**Files:**
 
 - `README.md`
-- Implementation guide
-- Testing guide
-- Recovery guide
-- Obsolete design and phase-plan files
+- `AGENTS.md` documentation references
+- `docs/DESIGN.md`
+- `docs/IMPLEMENTATION.md`
+- `docs/TESTING.md`
+- Recovery guidance
+- Obsolete pre-release design and rollout files
 
 **Tasks:**
 
 1. Preserve every section explicitly marked as a human comment.
-2. Rewrite AI-authored README sections around the simple installation,
-   labeling, status, restore-only, and cleanup workflows.
-3. Describe the final package boundaries and flags only after I1/I3 names are
-   stable.
-4. Replace recovery guidance with:
-   - Recreate PVCs from the external manifest source.
-   - Deploy restore-only mode.
-   - Select newest complete or annotate a full snapshot ID.
-   - Require empty targets unless deliberately overridden.
-   - Return to normal mode after successful baselines are recorded.
-5. Document focused package tests and the disposable-profile E2E suite.
-6. Delete obsolete pre-release proposals, remediation plans, phase audits, and
-   durable-recovery rollout documents.
-7. Remove instructions for custom HEAD, commits, canonical JSON, writer locks,
-   maintenance ledgers, bootstrap probing, automatic restore, adoption,
-   prefix selection, and NFS binding repair.
+2. Promote the finalized homelab design to `docs/DESIGN.md` and update
+   repository guidance to name it as the approved behavioral contract. Do not
+   leave two competing design specifications.
+3. Describe only normal backup, restore-only, and explicit cleanup workflows.
+4. Document final package boundaries, flags, annotations, scheduling, status,
+   one-shot restore authorization, and exact snapshot completion time.
+5. Document the Docker-backed Restic integration target. Replace active E2E
+   instructions with a short warning that E2E validation is deferred to
+   `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md`; do not design, repair, or run the
+   E2E suite in this task.
+6. Replace recovery guidance with recreate PVCs, deploy restore-only, select
+   newest complete or one full ID, require empty targets unless deliberately
+   authorized, and return to normal mode after successful baselines.
+7. Delete obsolete proposals, remediation plans, phase audits, and
+   durable-recovery rollout documents after checking for human comments.
+8. Remove instructions for dry-run, custom HEAD, commits, canonical JSON,
+   writer locks, maintenance ledgers, bootstrap probing, automatic restore,
+   adoption, prefix selection, and NFS binding repair.
 
-**Documentation verification:**
+**Verification:**
 
 ```sh
-rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|bootstrap-probe|repository-scope|restore-request-id|stale claim|adopt' \
+rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|bootstrap-probe|repository-scope|restore-request-id|retention-maintenance|dry-run|stale claim|adopt' \
   README.md docs
 ```
 
 Any remaining match must be an intentional statement that the behavior is
-unsupported, not an operational instruction.
+unsupported or historical context in the homelab cutover documents, not an
+operator instruction.
 
-## 9. Concurrency map
+## 12. S8 — Final verification
 
-| Wave | Tasks that may run concurrently | Barrier |
-| --- | --- | --- |
-| 0 | F0 only | Contract types, names, result schema, and repository path compile |
-| 1 | C1, R1, K1, K2, D1, E1 | Each owned package passes focused tests or rendering |
-| 2 | R2, O1, O2, O3, O4 | Worker and orchestration interfaces compile independently with fakes |
-| Integration | I1, then I2; I3 may overlap I2 only outside shared files | Repository-wide Go build and focused tests pass |
-| 3 | E2 and DOC1 | Final CLI and package names are stable |
-| Final | One verification owner | All local, render, static, and clean-cluster gates pass |
+**Owner:** One verification agent after S7. It does not redesign behavior.
 
-Suggested agent assignments should follow task IDs exactly. If fewer agents are
-available, combine tasks only when their file ownership does not overlap.
-
-## 10. Final verification gates
-
-### 10.1 Local correctness
+Run gates from narrowest to broadest and preserve the first failure:
 
 ```sh
 go test ./...
 go vet ./...
 go test -race ./...
-```
-
-### 10.2 Shell and deployment correctness
-
-```sh
-bash -n jsonnet/environments/minikube/run-e2e.sh \
-  jsonnet/environments/minikube/e2e/*.sh
-shellcheck -x jsonnet/environments/minikube/run-e2e.sh
+make restic-integration
 TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show jsonnet/environments/minikube \
   --ext-str imageTag=local
+git diff --check
 ```
 
-### 10.3 Obsolete-concept sweep
+Finally sweep removed runtime concepts:
 
 ```sh
-rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|repository-state|repository-scope|bootstrap-probe|bootstrap-restore|restore-request-id|retention-maintenance|NeedsAttention' \
+rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|repository-state|repository-scope|bootstrap-probe|bootstrap-restore|restore-request-id|retention-maintenance|NeedsAttention|dry-run' \
   cmd internal jsonnet README.md docs
 ```
 
-Review all matches. Removed runtime concepts must not survive in dead code,
-fixtures, flags, or user instructions.
+Review every match. If a focused gate fails, return the exact failure to the
+owning task instead of making a broad speculative fix. Do not run E2E while
+diagnosing or closing this plan.
 
-### 10.4 Integrated behavior
+## 13. Serial dispatch table
 
-```sh
-make e2e
-```
+| Order | Task | Fresh owner | Start gate |
+| --- | --- | --- | --- |
+| 1 | S0 shared contract | Foundation agent | Homelab design approved and `AGENTS.md` aligned |
+| 2 | S1 configuration | Configuration agent | S0 checks pass |
+| 3 | S2 repository | Repository agent | S1 checks pass |
+| 4 | S3 Kubernetes | Kubernetes agent | S2 checks pass |
+| 5 | S4 Restic workers | Restic agent | S3 checks pass |
+| 6 | S5 runtime cutover | Integration agent | S4 and real-Restic checks pass |
+| 7 | S6 deployment/RBAC | Deployment agent | Repository-wide Go checks pass |
+| 8 | S7 documentation | Documentation agent | Runtime, CLI, and render names are stable |
+| 9 | S8 final verification | Verification agent | Documentation sweep passes |
 
-The run must start from a recreated dedicated minikube profile, verify the
-loaded image ID, preserve the first failure for diagnostics, and complete the
-full simplified scenario set once.
+There is no concurrency wave and no parallel exception.
 
-## 11. Completion criteria
+Completion of S8 ends this coordinator thread. Do not continue into the E2E
+plan; wait for the user to start a fresh coordinator thread.
+
+## 14. Completion criteria
 
 The simplification is complete when:
 
-- Only normal backup, explicit restore-only, dry-run, and explicit Kubernetes
+- Only normal backup, explicit restore-only, and explicit managed-resource
   cleanup modes remain.
 - Restic tags are the sole repository-side workflow markers.
-- No custom repository metadata or locking protocol remains.
-- No automatic restore or adoption behavior remains.
+- No custom repository metadata, locking, adoption, automatic restore,
+  compatibility, or dry-run path remains.
 - Failed or incomplete work cannot block later scheduled backups indefinitely.
-- Backup due-ness is based on a global interval and the original worker
-  completion time, not CronJob identity or delayed finalization time.
-- The CronJob is a finite polling mechanism and manual CronJob-derived Jobs do
-  not force every PVC.
-- A per-PVC force annotation safely creates one immediate backup.
+- Backup due-ness uses the exact Restic snapshot time, not CronJob identity or
+  delayed finalization time.
+- Manual CronJob-derived Jobs perform ordinary due/force polling.
+- Force-backup and non-empty restore authorization are safely one-shot.
 - Backup completion remains truthful when verification or maintenance fails.
-- A due verification failure skips retention and prune without revoking the
-  backup or blocking later backup and maintenance attempts.
-- Global retention defaults and per-PVC overrides work.
-- Prune cadence is global and best-effort.
-- Infrastructure behavior is create, minimally validate, use, or explicitly
-  clean up—never repair.
-- Explicit cleanup relies on stable labels and never deletes repository data.
-- The package test suite and disposable-cluster E2E suite pass.
-- Operator documentation describes only the simplified product.
+- Global retention defaults, per-PVC overrides, and per-repository prune
+  scheduling work.
+- Infrastructure is created, minimally validated, used, or explicitly cleaned
+  up; it is never repaired or adopted.
+- Explicit cleanup relies on both stable labels and never deletes repository
+  data.
+- Local, race, vet, real-Restic, render, and documentation gates pass.
+- Operator documentation describes the simplified product and clearly marks
+  E2E validation as deferred.
+
+Completion of this plan does not claim that the current E2E harness or suite is
+valid or passing. That claim belongs only to the separate E2E simplification
+plan executed from a fresh coordinator thread.
