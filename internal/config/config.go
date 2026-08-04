@@ -4,9 +4,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 )
 
@@ -45,7 +47,7 @@ type Config struct {
 }
 
 func Load(args []string, lookup func(string) (string, bool)) (Config, error) {
-	var cfg Config
+	cfg := Config{Mode: ModeNormal}
 	flags := newFlagSet(&cfg, io.Discard)
 	if err := flags.Parse(args); err != nil {
 		return Config{}, err
@@ -76,8 +78,15 @@ func Load(args []string, lookup func(string) (string, bool)) (Config, error) {
 }
 
 func (cfg Config) Validate() error {
-	if cfg.ClusterName == "" {
-		return fmt.Errorf("--cluster-name is required")
+	if _, err := repository.NewRepositoryRef(cfg.ClusterName, "default", "validation"); err != nil {
+		return fmt.Errorf("--cluster-name: %w", err)
+	}
+	for _, item := range []struct{ name, value string }{{"--namespace", cfg.Namespace}, {"--restic-secret-namespace", cfg.ResticSecretNamespace}} {
+		if item.value != "" {
+			if _, err := repository.NewRepositoryRef("validation", item.value, "validation"); err != nil {
+				return fmt.Errorf("%s: %w", item.name, err)
+			}
+		}
 	}
 	if cfg.Mode != ModeNormal && cfg.Mode != ModeRestoreOnly && cfg.Mode != ModeCleanup {
 		return fmt.Errorf("unsupported mode %q", cfg.Mode)
@@ -122,7 +131,24 @@ func (cfg Config) Validate() error {
 }
 
 func validImage(image string) bool {
-	return strings.Contains(image, "@sha256:") || (strings.Contains(image, ":") && !strings.HasSuffix(image, ":latest") && (strings.HasPrefix(image, "homelab/") || !strings.HasSuffix(image, ":local")))
+	if strings.Contains(image, "@sha256:") {
+		_, digest, ok := strings.Cut(image, "@sha256:")
+		return ok && len(digest) == 64 && strings.Trim(digest, "0123456789abcdef") == ""
+	}
+	lastSlash := strings.LastIndex(image, "/")
+	name := image[lastSlash+1:]
+	tag := strings.LastIndex(name, ":")
+	if tag < 1 {
+		return false
+	}
+	value := name[tag+1:]
+	if value == "" || value == "latest" {
+		return false
+	}
+	if value == "local" {
+		return strings.HasPrefix(image, "homelab/")
+	}
+	return true
 }
 func (cfg Config) DefaultRetentionPolicy() (run.RetentionPolicy, error) {
 	return run.NewRetentionPolicy(cfg.DefaultKeepDaily, cfg.DefaultKeepWeekly)
@@ -131,18 +157,30 @@ func (cfg Config) ResolveRetentionPolicy(a map[string]string) (run.RetentionPoli
 	d, w := cfg.DefaultKeepDaily, cfg.DefaultKeepWeekly
 	var err error
 	if v, ok := a[run.AnnotationRetentionKeepDaily]; ok {
-		_, err = fmt.Sscanf(strings.TrimSpace(v), "%d", &d)
-		if err != nil || d < 0 {
+		d, err = strictNonNegative(v)
+		if err != nil {
 			return run.RetentionPolicy{}, fmt.Errorf("%s must be a non-negative integer", run.AnnotationRetentionKeepDaily)
 		}
 	}
 	if v, ok := a[run.AnnotationRetentionKeepWeekly]; ok {
-		_, err = fmt.Sscanf(strings.TrimSpace(v), "%d", &w)
-		if err != nil || w < 0 {
+		w, err = strictNonNegative(v)
+		if err != nil {
 			return run.RetentionPolicy{}, fmt.Errorf("%s must be a non-negative integer", run.AnnotationRetentionKeepWeekly)
 		}
 	}
 	return run.NewRetentionPolicy(d, w)
+}
+
+func strictNonNegative(value string) (int, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || strings.ContainsAny(value, "+-") {
+		return 0, fmt.Errorf("not a non-negative integer")
+	}
+	number, err := strconv.Atoi(value)
+	if err != nil || number < 0 {
+		return 0, fmt.Errorf("not a non-negative integer")
+	}
+	return number, nil
 }
 func RestoreSnapshotOverride(a map[string]string) (string, error) {
 	v := a[run.AnnotationRestoreSnapshot]

@@ -14,6 +14,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -52,13 +53,35 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	active := 0
+	for _, ns := range namespaces {
+		workers, err := o.kube.ListManagedWorkers(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
+		if err != nil {
+			return err
+		}
+		inspections, err := o.kube.ListManagedInspections(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
+		if err != nil {
+			return err
+		}
+		for _, w := range workers {
+			if !w.Terminal {
+				active++
+			}
+		}
+		for _, i := range inspections {
+			if !i.Terminal {
+				active++
+			}
+		}
+	}
+	remaining := o.config.MaxWorkers - active
 	var all error
 	for _, ns := range namespaces {
 		if err := o.prepareNamespace(ctx, ns, password); err != nil {
 			all = errors.Join(all, err)
 			continue
 		}
-		if err := o.runNamespace(ctx, ns); err != nil {
+		if err := o.runNamespace(ctx, ns, &remaining); err != nil {
 			all = errors.Join(all, err)
 		}
 	}
@@ -88,7 +111,7 @@ func joinNFS(root, sub string) string {
 	}
 	return root + "/" + sub
 }
-func (o *Orchestrator) runNamespace(ctx context.Context, ns string) error {
+func (o *Orchestrator) runNamespace(ctx context.Context, ns string, remaining *int) error {
 	workers, err := o.kube.ListManagedWorkers(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
 	if err != nil {
 		return err
@@ -97,17 +120,6 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string) error {
 	if err != nil {
 		return err
 	}
-	active := 0
-	for _, w := range workers {
-		if !w.Terminal {
-			active++
-		}
-	}
-	for _, i := range inspections {
-		if !i.Terminal {
-			active++
-		}
-	}
 	pvcs, err := o.kube.ListEnabledPVCs(ctx, ns)
 	if err != nil {
 		return err
@@ -115,11 +127,14 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string) error {
 	var all error
 	for i := range pvcs {
 		p := pvcs[i]
+		if hasActiveWork(p.Name, workers, inspections) {
+			continue
+		}
 		if err := o.reconcileTerminalWorker(ctx, &p, workers); err != nil {
 			all = errors.Join(all, err)
 			continue
 		}
-		if active >= o.config.MaxWorkers {
+		if *remaining <= 0 {
 			continue
 		}
 		var e error
@@ -131,38 +146,68 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string) error {
 		if e != nil {
 			all = errors.Join(all, fmt.Errorf("%s/%s: %w", ns, p.Name, e))
 		} else {
-			active++
+			*remaining--
 		}
 	}
 	return all
+}
+
+func hasActiveWork(name string, workers []kube.ManagedWorker, inspections []kube.ManagedInspection) bool {
+	for _, w := range workers {
+		if w.Identity.SourcePVC == name && !w.Terminal {
+			return true
+		}
+	}
+	for _, i := range inspections {
+		if i.Identity.SourcePVC == name && !i.Terminal {
+			return true
+		}
+	}
+	return false
 }
 func (o *Orchestrator) reconcileTerminalWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, workers []kube.ManagedWorker) error {
 	for _, w := range workers {
 		if w.Identity.SourcePVC != pvc.Name || !w.Terminal {
 			continue
 		}
+		var cleanupErr error
+		if w.Identity.Operation == run.OperationBackup {
+			cleanupErr = o.cleanupBackupArtifacts(ctx, pvc.Namespace, w.Identity)
+		}
 		result, err := o.kube.WorkerResult(ctx, pvc.Namespace, w.Job.Name, w.Identity)
 		if err != nil {
-			return err
+			return errors.Join(err, cleanupErr)
 		}
+		o.logger.Info("PVC worker terminal result", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "snapshot", result.BackupSnapshotID, "backup", result.Backup, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune, "restore", result.Restore)
 		if result.Operation == run.OperationBackup && result.Backup.Succeeded {
-			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(result.RunID))}, map[string]string{run.AnnotationLastBackupRun: string(result.RunID), run.AnnotationLastBackupCompletedAt: result.BackupCompletedAt}, run.AnnotationCurrentRun); err != nil {
-				return err
+			if pvc.Annotations[run.AnnotationCurrentRun] == string(result.RunID) {
+				if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(result.RunID))}, map[string]string{run.AnnotationLastBackupRun: string(result.RunID), run.AnnotationLastBackupCompletedAt: result.BackupCompletedAt}, run.AnnotationCurrentRun); err != nil {
+					return err
+				}
 			}
 			if result.Verification.Succeeded {
-				_ = o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastVerificationCompletedAt: result.VerificationCompletedAt})
+				if err := o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastVerificationCompletedAt: result.VerificationCompletedAt}); err != nil {
+					return errors.Join(err, cleanupErr)
+				}
 			}
 			if result.Prune.Succeeded {
-				_ = o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastPruneCompletedAt: result.PruneCompletedAt})
+				if err := o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastPruneCompletedAt: result.PruneCompletedAt}); err != nil {
+					return errors.Join(err, cleanupErr)
+				}
 			}
 		}
 		if result.Operation == run.OperationRestore && result.Restore.Succeeded {
-			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, nil, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt}, run.AnnotationRestoreSnapshot); err != nil {
+			if err := o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt}); err != nil {
 				return err
 			}
+			if value := pvc.Annotations[run.AnnotationRestoreSnapshot]; value == result.RestoreSnapshotID {
+				if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreSnapshot: &value}, nil, run.AnnotationRestoreSnapshot); err != nil {
+					return err
+				}
+			}
 		}
-		if w.Identity.Operation == run.OperationBackup {
-			_ = o.cleanupBackupArtifacts(ctx, pvc.Namespace, w.Identity)
+		if cleanupErr != nil {
+			return cleanupErr
 		}
 		if !w.Succeeded {
 			return fmt.Errorf("terminal %s worker %s failed", w.Identity.Operation, w.Job.Name)
@@ -181,6 +226,14 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		if err := current.Validate(); err != nil {
 			return err
 		}
+	}
+	if value := pvc.Annotations[run.AnnotationLastBackupCompletedAt]; value != "" {
+		if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
+			return fmt.Errorf("invalid %s: %w", run.AnnotationLastBackupCompletedAt, err)
+		}
+	}
+	if value, present := pvc.Annotations[run.AnnotationForceBackup]; present && value != "true" {
+		return fmt.Errorf("%s must be exactly true when present", run.AnnotationForceBackup)
 	}
 	result, ready, err := o.inspect(ctx, pvc, ref, run.OperationBackup, current, "", inspections)
 	if err != nil {
@@ -216,6 +269,9 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if result.Status == repository.InspectionRepositoryReadable && result.NewestComplete.Found && !baseline {
 		return fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
 	}
+	if result.Status == repository.InspectionRepositoryReadable && !result.NewestComplete.Found {
+		return fmt.Errorf("readable repository has no complete backup")
+	}
 	id, err := o.ids.New()
 	if err != nil {
 		return err
@@ -239,20 +295,32 @@ func backupDue(p *corev1.PersistentVolumeClaim, interval time.Duration, now time
 		return true
 	}
 	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastBackupCompletedAt])
-	return err != nil || !now.Before(t.Add(interval))
+	return err == nil && !now.Before(t.Add(interval))
 }
 func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string, items []kube.ManagedInspection) (repository.InspectionResult, bool, error) {
+	matching := 0
 	for _, i := range items {
-		if i.Identity.SourcePVC != pvc.Name || i.Identity.Operation != op {
+		if i.Identity.SourcePVC != pvc.Name {
 			continue
 		}
-		request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: i.Identity.RunID, Operation: op, Repository: ref, CurrentRunID: current, RequestedSnapshotID: requested}
-		encoded, err := restic.EncodeInspectionRequest(request)
+		matching++
+		if matching > 1 {
+			return repository.InspectionResult{}, false, fmt.Errorf("multiple inspection Jobs exist for PVC")
+		}
+		request, err := inspectionRequestFromJob(i.Job)
 		if err != nil {
 			return repository.InspectionResult{}, false, err
 		}
+		if request.Operation != i.Identity.Operation || request.Repository.PVC != i.Identity.SourcePVC {
+			return repository.InspectionResult{}, false, fmt.Errorf("inspection request does not match Job identity")
+		}
+		encoded, _ := restic.EncodeInspectionRequest(request)
 		spec := kube.InspectionJobSpec{Name: i.Job.Name, Namespace: pvc.Namespace, Identity: i.Identity, Request: request, Image: o.config.ResticImage, Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: o.config.WorkerActiveDeadline}
-		if !i.Terminal {
+		observed, _, err := o.kube.ObserveInspectionJob(ctx, spec)
+		if err != nil {
+			return repository.InspectionResult{}, false, err
+		}
+		if !observed.Terminal {
 			return repository.InspectionResult{}, false, nil
 		}
 		r, err := o.kube.InspectionResult(ctx, spec)
@@ -261,6 +329,9 @@ func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolume
 		}
 		if err := o.kube.DeleteInspectionJob(ctx, spec); err != nil {
 			return repository.InspectionResult{}, false, err
+		}
+		if request.Operation != op || request.Repository != ref || request.CurrentRunID != current || request.RequestedSnapshotID != requested {
+			return repository.InspectionResult{}, false, nil
 		}
 		return r, true, nil
 	}
@@ -276,6 +347,17 @@ func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolume
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: op}
 	_, err = o.kube.CreateInspectionJob(ctx, kube.InspectionJobSpec{Name: resourceName("inspect", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Request: request, Image: o.config.ResticImage, Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: o.config.WorkerActiveDeadline})
 	return repository.InspectionResult{}, false, err
+}
+
+func inspectionRequestFromJob(job *batchv1.Job) (repository.InspectionRequest, error) {
+	for _, container := range job.Spec.Template.Spec.Containers {
+		for _, env := range container.Env {
+			if env.Name == restic.InspectionRequestEnvironment && env.ValueFrom == nil {
+				return restic.DecodeInspectionRequest(env.Value)
+			}
+		}
+	}
+	return repository.InspectionRequest{}, fmt.Errorf("inspection Job %s has no structured request", job.Name)
 }
 func resourceName(prefix, pvc string, id run.ID) string {
 	n := prefix + "-" + pvc + "-" + string(id)[len(id)-16:]
@@ -382,6 +464,9 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 		return err
 	}
 	allow := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty] == "true"
+	if value, present := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty]; present && value != "true" {
+		return fmt.Errorf("%s must be exactly true when present", run.AnnotationRestoreAllowNonEmpty)
+	}
 	if allow {
 		v := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty]
 		if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreAllowNonEmpty: &v}, nil, run.AnnotationRestoreAllowNonEmpty); err != nil {
