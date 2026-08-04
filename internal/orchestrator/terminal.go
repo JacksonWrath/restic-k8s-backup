@@ -96,10 +96,15 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 		}
 	}
 	if result.Operation == run.OperationRestore && result.Restore.Succeeded {
-		if err := o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt}); err != nil {
+		// The successful restore baseline is one atomic PVC projection.  Its
+		// returned object is the readback that authorizes any later removal of a
+		// matching rollback request; never clear an override based solely on the
+		// stale PVC read that preceded worker reconciliation.
+		projected, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, nil, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt})
+		if err != nil {
 			return err
 		}
-		if value := pvc.Annotations[run.AnnotationRestoreSnapshot]; value == result.RestoreSnapshotID {
+		if value := projected.Annotations[run.AnnotationRestoreSnapshot]; value == result.RestoreSnapshotID {
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreSnapshot: &value}, nil, run.AnnotationRestoreSnapshot); err != nil {
 				return err
 			}

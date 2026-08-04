@@ -28,17 +28,31 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 	if err != nil || !ready {
 		return created, err
 	}
+	// A terminal inspection is preflight evidence, not a concurrency exemption.
+	// In particular, consuming it may not consume a one-shot authorization or
+	// replace retained restore history when another active operation owns the
+	// final available slot.
+	if !canCreate {
+		return false, nil
+	}
 	if result.Status != repository.InspectionRepositoryReadable {
 		return false, fmt.Errorf("restore inspection did not find readable repository")
 	}
 	lookup := result.NewestComplete
 	if requested != "" {
+		if result.RequestedSnapshot == nil {
+			return false, fmt.Errorf("restore inspection omitted requested snapshot")
+		}
 		lookup = *result.RequestedSnapshot
 	}
 	if !lookup.Found {
 		return false, fmt.Errorf("no requested complete restore snapshot")
 	}
 	if err = o.kube.AssertPVCUnmounted(ctx, pvc.Namespace, pvc.Name); err != nil {
+		return false, err
+	}
+	id, err := o.ids.New()
+	if err != nil {
 		return false, err
 	}
 	allow := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty] == "true"
@@ -50,10 +64,6 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 		if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreAllowNonEmpty: &v}, nil, run.AnnotationRestoreAllowNonEmpty); err != nil {
 			return false, err
 		}
-	}
-	id, err := o.ids.New()
-	if err != nil {
-		return false, err
 	}
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationRestore}
 	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationRestore); err != nil {
