@@ -618,7 +618,11 @@ func BuildManagedVolumeSnapshot(spec SnapshotSpec) (*unstructured.Unstructured, 
 	if err != nil {
 		return nil, err
 	}
-	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot", "metadata": map[string]any{"name": spec.Name, "namespace": spec.Namespace, "labels": metadata.Labels}, "spec": map[string]any{"source": map[string]any{"persistentVolumeClaimName": spec.SourcePVCName}, "volumeSnapshotClassName": spec.SnapshotClass}}}, nil
+	labels := make(map[string]any, len(metadata.Labels))
+	for key, value := range metadata.Labels {
+		labels[key] = value
+	}
+	return &unstructured.Unstructured{Object: map[string]any{"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshot", "metadata": map[string]any{"name": spec.Name, "namespace": spec.Namespace, "labels": labels}, "spec": map[string]any{"source": map[string]any{"persistentVolumeClaimName": spec.SourcePVCName}, "volumeSnapshotClassName": spec.SnapshotClass}}}, nil
 }
 
 func (c *Client) CreateManagedVolumeSnapshot(ctx context.Context, expected *unstructured.Unstructured, identity ManagedIdentity) error {

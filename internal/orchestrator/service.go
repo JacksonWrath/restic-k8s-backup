@@ -531,7 +531,7 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 		}
 	}
 	args := []string{"backup"}
-	env := workerEnv(refEnv(o.config.ClusterName, pvc), id, init, verification != "", state.policy, state.pruneDue, "", false)
+	env := backupWorkerEnv(refEnv(o.config.ClusterName, pvc), id, init, verification != "", state.policy, state.pruneDue)
 	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationBackup); err != nil {
 		return err
 	}
@@ -559,8 +559,16 @@ func refEnv(cluster string, p *corev1.PersistentVolumeClaim) repository.Reposito
 	r, _ := repository.NewRepositoryRef(cluster, p.Namespace, p.Name)
 	return r
 }
-func workerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool, snapshot string, allowNonEmpty bool) []corev1.EnvVar {
-	return []corev1.EnvVar{{Name: "RESTIC_WORKER_REPOSITORY", Value: ref.ClusterName + "/" + ref.Namespace + "/" + ref.PVC}, {Name: "RESTIC_WORKER_RUN_ID", Value: string(id)}, {Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, {Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, {Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, {Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, {Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)}, {Name: "RESTIC_WORKER_SNAPSHOT", Value: snapshot}, {Name: "RESTIC_WORKER_ALLOW_NON_EMPTY", Value: fmt.Sprint(allowNonEmpty)}}
+func backupWorkerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool) []corev1.EnvVar {
+	return append(workerIdentityEnv(ref, id), corev1.EnvVar{Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, corev1.EnvVar{Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, corev1.EnvVar{Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)})
+}
+
+func restoreWorkerEnv(ref repository.RepositoryRef, id run.ID, snapshot string, allowNonEmpty bool) []corev1.EnvVar {
+	return append(workerIdentityEnv(ref, id), corev1.EnvVar{Name: "RESTIC_WORKER_SNAPSHOT", Value: snapshot}, corev1.EnvVar{Name: "RESTIC_WORKER_ALLOW_NON_EMPTY", Value: fmt.Sprint(allowNonEmpty)})
+}
+
+func workerIdentityEnv(ref repository.RepositoryRef, id run.ID) []corev1.EnvVar {
+	return []corev1.EnvVar{{Name: "RESTIC_WORKER_REPOSITORY", Value: ref.ClusterName + "/" + ref.Namespace + "/" + ref.PVC}, {Name: "RESTIC_WORKER_RUN_ID", Value: string(id)}}
 }
 func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection, canCreate bool) (bool, error) {
 	ref, err := repository.NewRepositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
@@ -606,7 +614,7 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationRestore); err != nil {
 		return false, err
 	}
-	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("restore", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"restore"}, Env: workerEnv(ref, id, false, false, run.RetentionPolicy{KeepDaily: 1}, false, lookup.Snapshot.ID, allow), ActiveDeadline: o.config.WorkerActiveDeadline, TargetPVCName: pvc.Name})
+	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("restore", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"restore"}, Env: restoreWorkerEnv(ref, id, lookup.Snapshot.ID, allow), ActiveDeadline: o.config.WorkerActiveDeadline, TargetPVCName: pvc.Name})
 	return err == nil, err
 }
 func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {

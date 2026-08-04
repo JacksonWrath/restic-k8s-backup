@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,10 @@ import (
 )
 
 const DefaultMaxWorkers = 1
+
+const localMinikubeImage = "homelab/backup-orchestrator:local"
+
+var semanticVersionTag = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 
 type Mode string
 
@@ -81,18 +86,18 @@ func (cfg Config) Validate() error {
 	if _, err := repository.NewRepositoryRef(cfg.ClusterName, "default", "validation"); err != nil {
 		return fmt.Errorf("--cluster-name: %w", err)
 	}
+	if cfg.Mode != ModeNormal && cfg.Mode != ModeRestoreOnly && cfg.Mode != ModeCleanup {
+		return fmt.Errorf("unsupported mode %q", cfg.Mode)
+	}
+	if cfg.Mode == ModeCleanup {
+		return nil
+	}
 	for _, item := range []struct{ name, value string }{{"--namespace", cfg.Namespace}, {"--restic-secret-namespace", cfg.ResticSecretNamespace}} {
 		if item.value != "" {
 			if _, err := repository.NewRepositoryRef("validation", item.value, "validation"); err != nil {
 				return fmt.Errorf("%s: %w", item.name, err)
 			}
 		}
-	}
-	if cfg.Mode != ModeNormal && cfg.Mode != ModeRestoreOnly && cfg.Mode != ModeCleanup {
-		return fmt.Errorf("unsupported mode %q", cfg.Mode)
-	}
-	if cfg.Mode == ModeCleanup {
-		return nil
 	}
 	var problems []string
 	if cfg.BackupInterval <= 0 {
@@ -122,7 +127,7 @@ func (cfg Config) Validate() error {
 		problems = append(problems, "--default-snapshot-class is required")
 	}
 	if cfg.ResticImage != "" && !validImage(cfg.ResticImage) {
-		problems = append(problems, "--restic-image must be immutable (a digest or explicit non-latest tag; homelab/*:local is allowed)")
+		problems = append(problems, "--restic-image must be a digest, semantic version tag, or "+localMinikubeImage)
 	}
 	switch cfg.LogLevel {
 	case "debug", "info", "warn", "error":
@@ -136,22 +141,32 @@ func (cfg Config) Validate() error {
 }
 
 func validImage(image string) bool {
-	if strings.Contains(image, "@sha256:") {
-		_, digest, ok := strings.Cut(image, "@sha256:")
-		return ok && len(digest) == 64 && strings.Trim(digest, "0123456789abcdef") == ""
+	if image == localMinikubeImage {
+		return true
+	}
+	if name, digest, ok := strings.Cut(image, "@sha256:"); ok {
+		return validImageName(name) && len(digest) == 64 && strings.Trim(digest, "0123456789abcdef") == "" && !strings.Contains(digest, "@")
+	}
+	if strings.Contains(image, "@") {
+		return false
 	}
 	lastSlash := strings.LastIndex(image, "/")
 	name := image[lastSlash+1:]
 	tag := strings.LastIndex(name, ":")
-	if tag < 1 {
+	if tag < 1 || !validImageName(image[:lastSlash+1]+name[:tag]) {
 		return false
 	}
-	value := name[tag+1:]
-	if value == "" || value == "latest" {
+	return semanticVersionTag.MatchString(name[tag+1:])
+}
+
+func validImageName(name string) bool {
+	if name == "" || strings.ContainsAny(name, "@ \t\n") {
 		return false
 	}
-	if value == "local" {
-		return strings.HasPrefix(image, "homelab/")
+	for _, component := range strings.Split(name, "/") {
+		if component == "" {
+			return false
+		}
 	}
 	return true
 }
@@ -188,8 +203,8 @@ func strictNonNegative(value string) (int, error) {
 	return number, nil
 }
 func RestoreSnapshotOverride(a map[string]string) (string, error) {
-	v := a[run.AnnotationRestoreSnapshot]
-	if v == "" {
+	v, ok := a[run.AnnotationRestoreSnapshot]
+	if !ok {
 		return "", nil
 	}
 	if err := run.ValidateSnapshotID(v); err != nil {

@@ -1,21 +1,139 @@
 package main
 
 import (
-	"os"
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 )
 
-func TestWorkerInputStrictEnvironment(t *testing.T) {
-	values := map[string]string{"RESTIC_WORKER_REPOSITORY": "home/apps/data", "RESTIC_WORKER_RUN_ID": "20260804t120000.000000000z-0123456789abcdef", "RESTIC_WORKER_KEEP_DAILY": "7", "RESTIC_WORKER_KEEP_WEEKLY": "4", "RESTIC_WORKER_INITIALIZE": "false", "RESTIC_WORKER_VERIFY": "false", "RESTIC_WORKER_PRUNE": "false", "RESTIC_WORKER_ALLOW_NON_EMPTY": "false", "RESTIC_WORKER_SNAPSHOT": strings.Repeat("a", 64)}
-	for k, v := range values {
-		t.Setenv(k, v)
-	}
-	if _, _, _, _, _, _, _, _, err := workerInput(); err != nil {
+func TestParseBackupWorkerInputUsesOnlyBackupFields(t *testing.T) {
+	input, err := parseBackupWorkerInput(workerEnvironment(map[string]string{
+		"RESTIC_WORKER_REPOSITORY":  "home/apps/data",
+		"RESTIC_WORKER_RUN_ID":      "20260804t120000.000000000z-0123456789abcdef",
+		"RESTIC_WORKER_KEEP_DAILY":  "7",
+		"RESTIC_WORKER_KEEP_WEEKLY": "4",
+		"RESTIC_WORKER_INITIALIZE":  "false",
+		"RESTIC_WORKER_VERIFY":      "true",
+		"RESTIC_WORKER_PRUNE":       "false",
+	}))
+	if err != nil {
 		t.Fatal(err)
 	}
-	os.Setenv("RESTIC_WORKER_KEEP_DAILY", "1x")
-	if _, _, _, _, _, _, _, _, err := workerInput(); err == nil {
-		t.Fatal("invalid worker env accepted")
+	if input.Repository.PVC != "data" || input.RetentionPolicy.KeepDaily != 7 || input.RetentionPolicy.KeepWeekly != 4 || input.InitializeIfMissing || !input.VerificationDue || input.PruneDue {
+		t.Fatalf("backup input = %+v", input)
 	}
+}
+
+func TestParseRestoreWorkerInputUsesOnlyRestoreFields(t *testing.T) {
+	snapshot := strings.Repeat("a", 64)
+	input, err := parseRestoreWorkerInput(workerEnvironment(map[string]string{
+		"RESTIC_WORKER_REPOSITORY":      "home/apps/data",
+		"RESTIC_WORKER_RUN_ID":          "20260804t120000.000000000z-0123456789abcdef",
+		"RESTIC_WORKER_SNAPSHOT":        snapshot,
+		"RESTIC_WORKER_ALLOW_NON_EMPTY": "true",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if input.Repository.PVC != "data" || input.SnapshotID != snapshot || !input.AllowNonEmpty {
+		t.Fatalf("restore input = %+v", input)
+	}
+}
+
+func TestWorkerInputRejectsNonCanonicalValues(t *testing.T) {
+	backup := map[string]string{
+		"RESTIC_WORKER_REPOSITORY":  "home/apps/data",
+		"RESTIC_WORKER_RUN_ID":      "20260804t120000.000000000z-0123456789abcdef",
+		"RESTIC_WORKER_KEEP_DAILY":  "07",
+		"RESTIC_WORKER_KEEP_WEEKLY": "4",
+		"RESTIC_WORKER_INITIALIZE":  "false",
+		"RESTIC_WORKER_VERIFY":      "false",
+		"RESTIC_WORKER_PRUNE":       "false",
+	}
+	if _, err := parseBackupWorkerInput(workerEnvironment(backup)); err == nil || !strings.Contains(err.Error(), "KEEP_DAILY") {
+		t.Fatalf("noncanonical backup integer error = %v", err)
+	}
+	backup["RESTIC_WORKER_KEEP_DAILY"] = "7"
+	backup["RESTIC_WORKER_VERIFY"] = "TRUE"
+	if _, err := parseBackupWorkerInput(workerEnvironment(backup)); err == nil || !strings.Contains(err.Error(), "VERIFY") {
+		t.Fatalf("noncanonical backup boolean error = %v", err)
+	}
+	restore := map[string]string{
+		"RESTIC_WORKER_REPOSITORY":      "home/apps/data",
+		"RESTIC_WORKER_RUN_ID":          "20260804t120000.000000000z-0123456789abcdef",
+		"RESTIC_WORKER_SNAPSHOT":        "latest",
+		"RESTIC_WORKER_ALLOW_NON_EMPTY": "false",
+	}
+	if _, err := parseRestoreWorkerInput(workerEnvironment(restore)); err == nil || !strings.Contains(err.Error(), "SNAPSHOT") {
+		t.Fatalf("nonexact restore snapshot error = %v", err)
+	}
+}
+
+func TestDispatchWorkerRoutesEachCombinedImageEntrypoint(t *testing.T) {
+	var routed string
+	entrypoints := workerEntrypoints{
+		inspect: func(_ context.Context, args []string, _ func(string) string) error {
+			if len(args) != 1 || args[0] != restic.InspectionCommand {
+				t.Fatalf("inspection args = %v", args)
+			}
+			routed = "inspect"
+			return nil
+		},
+		backup: func(_ context.Context, input backupWorkerInput) error {
+			if input.Repository.PVC != "data" {
+				t.Fatalf("backup input = %+v", input)
+			}
+			routed = "backup"
+			return nil
+		},
+		restore: func(_ context.Context, input restoreWorkerInput) error {
+			if len(input.SnapshotID) != 64 {
+				t.Fatalf("restore input = %+v", input)
+			}
+			routed = "restore"
+			return nil
+		},
+	}
+	if err := dispatchWorker(context.Background(), restic.InspectionCommand, workerEnvironment(nil), entrypoints); err != nil || routed != "inspect" {
+		t.Fatalf("inspection dispatch = %q, %v", routed, err)
+	}
+	if err := dispatchWorker(context.Background(), "backup", workerEnvironment(backupWorkerValues()), entrypoints); err != nil || routed != "backup" {
+		t.Fatalf("backup dispatch = %q, %v", routed, err)
+	}
+	if err := dispatchWorker(context.Background(), "restore", workerEnvironment(restoreWorkerValues()), entrypoints); err != nil || routed != "restore" {
+		t.Fatalf("restore dispatch = %q, %v", routed, err)
+	}
+}
+
+func TestDispatchWorkerRejectsUnknownOperation(t *testing.T) {
+	if err := dispatchWorker(context.Background(), "unknown", workerEnvironment(nil), workerEntrypoints{}); err == nil {
+		t.Fatal("unknown worker operation accepted")
+	}
+}
+
+func backupWorkerValues() map[string]string {
+	return map[string]string{
+		"RESTIC_WORKER_REPOSITORY":  "home/apps/data",
+		"RESTIC_WORKER_RUN_ID":      "20260804t120000.000000000z-0123456789abcdef",
+		"RESTIC_WORKER_KEEP_DAILY":  "7",
+		"RESTIC_WORKER_KEEP_WEEKLY": "4",
+		"RESTIC_WORKER_INITIALIZE":  "false",
+		"RESTIC_WORKER_VERIFY":      "false",
+		"RESTIC_WORKER_PRUNE":       "false",
+	}
+}
+
+func restoreWorkerValues() map[string]string {
+	return map[string]string{
+		"RESTIC_WORKER_REPOSITORY":      "home/apps/data",
+		"RESTIC_WORKER_RUN_ID":          "20260804t120000.000000000z-0123456789abcdef",
+		"RESTIC_WORKER_SNAPSHOT":        strings.Repeat("a", 64),
+		"RESTIC_WORKER_ALLOW_NON_EMPTY": "false",
+	}
+}
+
+func workerEnvironment(values map[string]string) func(string) string {
+	return func(name string) string { return values[name] }
 }

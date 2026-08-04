@@ -276,6 +276,22 @@ func TestFinalBuildersRejectContradictorySourcePVC(t *testing.T) {
 	}
 }
 
+func TestBuildManagedVolumeSnapshotCreatesWithDynamicClient(t *testing.T) {
+	identity := testIdentity(t, run.OperationBackup)
+	snapshot, err := BuildManagedVolumeSnapshot(SnapshotSpec{Name: "snapshot", Namespace: "apps", Identity: identity, SourcePVCName: identity.SourcePVC, SnapshotClass: "class"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamic := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{volumeSnapshotGVR: "VolumeSnapshotList"})
+	created, err := dynamic.Resource(volumeSnapshotGVR).Namespace(snapshot.GetNamespace()).Create(context.Background(), snapshot, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create VolumeSnapshot through dynamic client: %v", err)
+	}
+	if got := created.GetLabels()[run.LabelManagedBy]; got != run.ManagedByValue {
+		t.Fatalf("managed-by label = %q", got)
+	}
+}
+
 func TestManagedNFSOnlyCreatesBothOrReusesExactPair(t *testing.T) {
 	pv, pvc, err := BuildManagedNFSInfrastructure(ManagedNFSInfrastructureSpec{Namespace: "apps", Instance: testInstance, Server: "nfs", Share: "/export", CSIDriver: "nfs.csi.k8s.io"})
 	if err != nil {
