@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -48,6 +49,10 @@ func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, err
 
 const DefaultLockCleanupTimeout = time.Minute
 
+// BackupSourcePath is the fixed in-container clone path. Restore operations
+// select this exact snapshot subpath so PVC trees are restored at their root.
+const BackupSourcePath = "/source"
+
 // Worker owns one serial Restic invocation. The orchestrator proves that no
 // older worker is active before constructing it; this worker never attempts to
 // infer Kubernetes activity from repository contents.
@@ -82,6 +87,9 @@ type RestoreInput struct {
 	TargetPath string
 	RunID      run.ID
 	SnapshotID string
+	// AllowNonEmpty is an already-consumed one-shot authorization. When true,
+	// the restore destructively rolls back an existing target tree.
+	AllowNonEmpty bool
 }
 
 // RunBackup executes backup, optional verification, retention, and due prune
@@ -90,8 +98,8 @@ type RestoreInput struct {
 func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result run.Result, returned error) {
 	result = newResult(input.RunID, run.OperationBackup)
 	defer func() {
-		if err := worker.writeResult(result); err != nil && returned == nil {
-			returned = err
+		if err := worker.writeResult(result); err != nil {
+			returned = errors.Join(returned, fmt.Errorf("write worker termination result: %w", err))
 		}
 	}()
 
@@ -193,7 +201,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 
 	if input.VerificationDue {
 		result.Verification.Attempted = true
-		if err := worker.restore(ctx, repositoryPath, completed.ID, input.ClonePath, input.VerificationPath); err != nil {
+		if err := worker.restoreVerification(ctx, repositoryPath, completed.ID, input.ClonePath, input.VerificationPath); err != nil {
 			return worker.fail(&result, fmt.Errorf("restore exact snapshot for verification: %w", err))
 		}
 		if err := compareRestoredTree(input.ClonePath, input.VerificationPath); err != nil {
@@ -250,8 +258,8 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result run.Result, returned error) {
 	result = newResult(input.RunID, run.OperationRestore)
 	defer func() {
-		if err := worker.writeResult(result); err != nil && returned == nil {
-			returned = err
+		if err := worker.writeResult(result); err != nil {
+			returned = errors.Join(returned, fmt.Errorf("write worker termination result: %w", err))
 		}
 	}()
 	if err := input.Repository.Validate(); err != nil {
@@ -270,8 +278,15 @@ func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result
 	if err != nil {
 		return worker.fail(&result, err)
 	}
+	if err := validateRestoreTarget(input.TargetPath, input.AllowNonEmpty); err != nil {
+		return worker.fail(&result, err)
+	}
 	result.Restore.Attempted = true
-	if _, err := worker.command().Run(ctx, "-r", repositoryPath, "restore", input.SnapshotID, "--target", input.TargetPath); err != nil {
+	arguments := []string{"-r", repositoryPath, "restore", snapshotSubpath(input.SnapshotID, BackupSourcePath), "--target", input.TargetPath}
+	if input.AllowNonEmpty {
+		arguments = append(arguments, "--delete")
+	}
+	if _, err := worker.command().Run(ctx, arguments...); err != nil {
 		return worker.fail(&result, fmt.Errorf("restore exact snapshot %s: %w", input.SnapshotID, err))
 	}
 	result.Restore.Succeeded = true
@@ -316,14 +331,11 @@ func (worker Worker) snapshots(ctx context.Context, repositoryPath string) ([]re
 	return snapshots, nil
 }
 
-func (worker Worker) restore(ctx context.Context, repositoryPath, snapshotID, clonePath, verificationPath string) error {
-	if err := os.RemoveAll(verificationPath); err != nil {
-		return fmt.Errorf("clear verification target: %w", err)
+func (worker Worker) restoreVerification(ctx context.Context, repositoryPath, snapshotID, clonePath, verificationPath string) error {
+	if err := clearDirectoryContents(verificationPath); err != nil {
+		return fmt.Errorf("clear verification target contents: %w", err)
 	}
-	if err := os.MkdirAll(verificationPath, 0o755); err != nil {
-		return fmt.Errorf("create verification target: %w", err)
-	}
-	_, err := worker.command().Run(ctx, "-r", repositoryPath, "restore", snapshotID, "--target", verificationPath)
+	_, err := worker.command().Run(ctx, "-r", repositoryPath, "restore", snapshotSubpath(snapshotID, clonePath), "--target", verificationPath)
 	return err
 }
 
@@ -373,10 +385,43 @@ func timestamp(value time.Time) string { return value.UTC().Format(time.RFC3339N
 
 func boundedError(err error) string {
 	message := strings.Join(strings.Fields(err.Error()), " ")
-	if len(message) > run.MaxOverallErrorBytes {
-		message = message[:run.MaxOverallErrorBytes]
+	for len(message) > run.MaxOverallErrorBytes || !utf8.ValidString(message) {
+		message = message[:len(message)-1]
 	}
 	return message
+}
+
+func snapshotSubpath(snapshotID, path string) string { return snapshotID + ":" + path }
+
+// clearDirectoryContents preserves the Kubernetes PVC mountpoint itself. A
+// mounted root must never be removed or recreated by a worker.
+func clearDirectoryContents(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRestoreTarget(target string, allowNonEmpty bool) error {
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return fmt.Errorf("read restore target: %w", err)
+	}
+	if allowNonEmpty {
+		return nil
+	}
+	for _, entry := range entries {
+		if entry.Name() != "lost+found" {
+			return fmt.Errorf("restore target contains %q; a non-empty restore requires explicit authorization", entry.Name())
+		}
+	}
+	return nil
 }
 
 func backupCommandError(err error) error {
@@ -397,8 +442,7 @@ func backupCommandError(err error) error {
 }
 
 func compareRestoredTree(clonePath, verificationPath string) error {
-	restoredPath := filepath.Join(verificationPath, filepath.Base(filepath.Clean(clonePath)))
-	return compareTree(clonePath, restoredPath)
+	return compareTree(clonePath, verificationPath)
 }
 
 func compareTree(expectedRoot, actualRoot string) error {

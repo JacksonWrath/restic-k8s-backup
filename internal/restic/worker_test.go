@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -124,11 +125,109 @@ func TestRestoreRejectsNonExactSelector(t *testing.T) {
 	}
 }
 
+func TestRestoreVerificationPreservesMountedRootAndClearsChildren(t *testing.T) {
+	t.Parallel()
+	verificationRoot := t.TempDir()
+	stale := filepath.Join(verificationRoot, "stale")
+	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &scriptedCommand{}
+	id := strings.Repeat("a", 64)
+	worker := Worker{Restic: fake}
+	if err := worker.restoreVerification(context.Background(), "/repository", id, BackupSourcePath, verificationRoot); err != nil {
+		t.Fatalf("restoreVerification() error = %v", err)
+	}
+	if info, err := os.Stat(verificationRoot); err != nil || !info.IsDir() {
+		t.Fatalf("verification root was not preserved: %v, %v", info, err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale verification child remains: %v", err)
+	}
+	restore := fake.callContaining("restore")
+	if !contains(restore, id+":"+BackupSourcePath) || !containsArguments(restore, "--target", verificationRoot) {
+		t.Fatalf("verification restore arguments = %q, want exact source subpath and mounted root target", restore)
+	}
+}
+
+func TestRestoreTargetSafetyAndAuthorizedDelete(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		entries   []string
+		allowed   bool
+		wantError bool
+	}{
+		{name: "empty"},
+		{name: "lost found only", entries: []string{"lost+found"}},
+		{name: "nonempty refused", entries: []string{"old.txt"}, wantError: true},
+		{name: "nonempty authorized", entries: []string{"old.txt"}, allowed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target := t.TempDir()
+			for _, entry := range test.entries {
+				if err := os.WriteFile(filepath.Join(target, entry), []byte("old"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := validateRestoreTarget(target, test.allowed)
+			if (err != nil) != test.wantError {
+				t.Fatalf("validateRestoreTarget() error = %v, want error=%t", err, test.wantError)
+			}
+		})
+	}
+
+	ref := workerRepository(t)
+	runID := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	snapshotID := strings.Repeat("d", 64)
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &scriptedCommand{}
+	var termination bytes.Buffer
+	result, err := (Worker{Restic: fake, TerminationLog: &termination}).RunRestore(context.Background(), RestoreInput{
+		Repository: ref, MountRoot: "/mnt/restic", TargetPath: target, RunID: runID, SnapshotID: snapshotID, AllowNonEmpty: true,
+	})
+	if err != nil || !result.Restore.Succeeded {
+		t.Fatalf("authorized RunRestore() = %#v, %v", result, err)
+	}
+	restore := fake.callContaining("restore")
+	if !contains(restore, snapshotID+":"+BackupSourcePath) || !contains(restore, "--delete") || !containsArguments(restore, "--target", target) {
+		t.Fatalf("authorized restore arguments = %q, want exact source subpath, target, and --delete", restore)
+	}
+}
+
+func TestBoundedErrorPreservesUTF8AndTerminationWriteFailureJoinsWorkFailure(t *testing.T) {
+	t.Parallel()
+	detail := boundedError(errors.New(strings.Repeat("界", 300)))
+	if len(detail) > run.MaxOverallErrorBytes || !utf8.ValidString(detail) {
+		t.Fatalf("boundedError() returned invalid UTF-8 or too many bytes: %d", len(detail))
+	}
+	result := newResult(workerRun(t, "20260804t020304.000000000z-2222222222222222"), run.OperationRestore)
+	result.Error = detail
+	if err := result.Validate(); err != nil {
+		t.Fatalf("unicode-bounded result is invalid: %v", err)
+	}
+
+	writeFailure := errors.New("termination write failed")
+	_, err := (Worker{TerminationLog: failingWriter{err: writeFailure}}).RunRestore(context.Background(), RestoreInput{
+		Repository: workerRepository(t), MountRoot: "/mnt/restic", TargetPath: t.TempDir(), RunID: workerRun(t, "20260804t020304.000000000z-2222222222222222"), SnapshotID: "latest",
+	})
+	if !errors.Is(err, writeFailure) || !strings.Contains(err.Error(), "restore snapshot") {
+		t.Fatalf("RunRestore() error = %v, want joined work and termination failures", err)
+	}
+}
+
 type scriptedCommand struct {
 	snapshots    [][]repository.Snapshot
 	calls        [][]string
 	restoreError error
 }
+
+type failingWriter struct{ err error }
+
+func (writer failingWriter) Write([]byte) (int, error) { return 0, writer.err }
 
 func (command *scriptedCommand) Run(_ context.Context, arguments ...string) ([]byte, error) {
 	command.calls = append(command.calls, append([]string(nil), arguments...))

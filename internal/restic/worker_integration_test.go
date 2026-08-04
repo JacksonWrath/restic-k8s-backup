@@ -37,8 +37,8 @@ func TestRealResticWorkers(t *testing.T) {
 	if firstComplete.Time.IsZero() {
 		t.Fatal("completed snapshot has no exact Restic time")
 	}
-	restic.run(t, ctx, "-r", "/work/repository", "restore", firstComplete.ID, "--target", "/work/verify")
-	restic.shell(t, ctx, "diff -r /work/clone /work/verify/work/clone")
+	restic.run(t, ctx, "-r", "/work/repository", "restore", firstComplete.ID+":/work/clone", "--target", "/work/verify")
+	restic.shell(t, ctx, "diff -r /work/clone /work/verify")
 	firstVerified := restic.tag(t, ctx, ref, firstRun, firstComplete.ID, repository.VerifiedTag)
 	if firstVerified.ID == firstComplete.ID {
 		t.Fatal("Restic tag addition did not change the snapshot ID")
@@ -89,10 +89,14 @@ func TestRealResticWorkers(t *testing.T) {
 	if _, err := restic.snapshotByRun(ctx, ref, retainedTags.RunID); err != nil {
 		t.Fatalf("retention selected incomplete candidate despite backup-complete filter: %v", err)
 	}
+	if _, err := restic.snapshotByRun(ctx, ref, secondRun); err != nil {
+		t.Fatalf("retention did not preserve the current completed run: %v", err)
+	}
 
 	restic.run(t, ctx, "-r", "/work/repository", "prune")
-	restic.run(t, ctx, "-r", "/work/repository", "restore", secondComplete.ID, "--target", "/work/restored")
-	restic.shell(t, ctx, "diff -r /work/clone /work/restored/work/clone")
+	restic.shell(t, ctx, "mkdir -p /work/restored; printf stale > /work/restored/unrelated.txt")
+	restic.run(t, ctx, "-r", "/work/repository", "restore", secondComplete.ID+":/work/clone", "--target", "/work/restored", "--delete")
+	restic.shell(t, ctx, "test ! -e /work/restored/unrelated.txt; diff -r /work/clone /work/restored")
 }
 
 func TestRealResticExitThree(t *testing.T) {
