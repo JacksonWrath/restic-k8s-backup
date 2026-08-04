@@ -322,7 +322,7 @@ func parseRetentionOverride(annotation, value string) (int, error) {
 // is present it must be the exact, lowercase Restic snapshot identity.
 func RestoreSnapshotOverride(annotations map[string]string) (string, error) {
 	value, present := annotations[run.AnnotationRestoreSnapshot]
-	if !present || value == "" {
+	if !present {
 		return "", nil
 	}
 	if err := ValidateRestoreSnapshotOverride(value); err != nil {

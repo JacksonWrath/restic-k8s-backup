@@ -156,9 +156,9 @@ func TestRestoreSnapshotOverrideRequiresExactID(t *testing.T) {
 	if value, err := RestoreSnapshotOverride(nil); err != nil || value != "" {
 		t.Fatalf("empty RestoreSnapshotOverride = %q, %v", value, err)
 	}
-	for _, invalid := range []string{"latest", full[:12], strings.ToUpper(full), " " + full} {
-		if err := ValidateRestoreSnapshotOverride(invalid); err == nil {
-			t.Errorf("ValidateRestoreSnapshotOverride(%q) unexpectedly succeeded", invalid)
+	for _, invalid := range []string{"", "latest", full[:12], strings.ToUpper(full), " " + full, full + " "} {
+		if _, err := RestoreSnapshotOverride(map[string]string{run.AnnotationRestoreSnapshot: invalid}); err == nil {
+			t.Errorf("RestoreSnapshotOverride(%q) unexpectedly succeeded", invalid)
 		}
 	}
 }
