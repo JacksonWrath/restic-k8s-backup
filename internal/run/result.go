@@ -1,0 +1,206 @@
+package run
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	ResultVersion              = 1
+	TerminationLogPath         = "/dev/termination-log"
+	MaxTerminationMessageBytes = 4096
+	// This leaves room for worst-case JSON escaping and every required result
+	// field while remaining below Kubernetes' 4096-byte message limit.
+	MaxOverallErrorBytes = 512
+)
+
+// ComponentResult records one independently observable worker component.
+// A zero value means the component was not attempted. A successful component
+// must carry its completion time; backup and restore additionally carry the
+// exact Restic snapshot they completed against.
+type ComponentResult struct {
+	Attempted   bool   `json:"attempted"`
+	Succeeded   bool   `json:"succeeded"`
+	SnapshotID  string `json:"snapshotId,omitempty"`
+	CompletedAt string `json:"completedAt,omitempty"`
+}
+
+// Result is the complete worker-to-orchestrator protocol. Error is bounded
+// diagnostic text for logs only; it is never PVC milestone state.
+type Result struct {
+	Version      int             `json:"version"`
+	RunID        ID              `json:"runId"`
+	Operation    Operation       `json:"operation"`
+	Backup       ComponentResult `json:"backup"`
+	Verification ComponentResult `json:"verification"`
+	Retention    ComponentResult `json:"retention"`
+	Prune        ComponentResult `json:"prune"`
+	Restore      ComponentResult `json:"restore"`
+	Error        string          `json:"error,omitempty"`
+}
+
+func (result Result) Validate() error {
+	if result.Version != ResultVersion {
+		return fmt.Errorf("worker result version must be %d", ResultVersion)
+	}
+	if err := result.RunID.Validate(); err != nil {
+		return fmt.Errorf("worker result run ID: %w", err)
+	}
+	if err := result.Operation.Validate(); err != nil {
+		return fmt.Errorf("worker result operation: %w", err)
+	}
+	if err := validateOverallError(result.Error); err != nil {
+		return err
+	}
+
+	if err := validateComponent("backup", result.Backup, true); err != nil {
+		return err
+	}
+	if err := validateComponent("verification", result.Verification, false); err != nil {
+		return err
+	}
+	if err := validateComponent("retention", result.Retention, false); err != nil {
+		return err
+	}
+	if err := validateComponent("prune", result.Prune, false); err != nil {
+		return err
+	}
+	if err := validateComponent("restore", result.Restore, true); err != nil {
+		return err
+	}
+
+	switch result.Operation {
+	case OperationBackup:
+		if result.Restore.Attempted {
+			return fmt.Errorf("backup result must not attempt restore")
+		}
+		if !result.Backup.Succeeded && (result.Verification.Attempted || result.Retention.Attempted || result.Prune.Attempted) {
+			return fmt.Errorf("backup result cannot attempt later components after an unsuccessful backup")
+		}
+		if result.Verification.Attempted && !result.Verification.Succeeded && (result.Retention.Attempted || result.Prune.Attempted) {
+			return fmt.Errorf("backup result cannot attempt retention or prune after a failed verification")
+		}
+	case OperationRestore:
+		if result.Backup.Attempted || result.Verification.Attempted || result.Retention.Attempted || result.Prune.Attempted {
+			return fmt.Errorf("restore result must not contain backup components")
+		}
+	}
+	return nil
+}
+
+// Encode serializes one validated JSON object suitable for Kubernetes'
+// termination-message field.
+func Encode(result Result) ([]byte, error) {
+	if err := result.Validate(); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return nil, fmt.Errorf("marshal worker result: %w", err)
+	}
+	if len(encoded) > MaxTerminationMessageBytes {
+		return nil, fmt.Errorf("worker result is %d bytes, exceeds termination-message limit of %d", len(encoded), MaxTerminationMessageBytes)
+	}
+	return encoded, nil
+}
+
+// WriteTerminationLog writes one bounded JSON object to the supplied
+// termination-log writer.
+func WriteTerminationLog(writer io.Writer, result Result) error {
+	encoded, err := Encode(result)
+	if err != nil {
+		return err
+	}
+	if _, err := writer.Write(encoded); err != nil {
+		return fmt.Errorf("write worker termination result: %w", err)
+	}
+	return nil
+}
+
+// Decode reads one bounded JSON object produced by a worker.
+func Decode(encoded []byte) (Result, error) {
+	if len(encoded) > MaxTerminationMessageBytes {
+		return Result{}, fmt.Errorf("worker termination result is %d bytes, exceeds limit of %d", len(encoded), MaxTerminationMessageBytes)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	var result Result
+	if err := decoder.Decode(&result); err != nil {
+		return Result{}, fmt.Errorf("decode worker termination result: %w", err)
+	}
+	if err := ensureJSONEOF(decoder); err != nil {
+		return Result{}, err
+	}
+	if err := result.Validate(); err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+func validateComponent(name string, component ComponentResult, permitsSnapshot bool) error {
+	if !component.Attempted {
+		if component.Succeeded || component.SnapshotID != "" || component.CompletedAt != "" {
+			return fmt.Errorf("%s result was not attempted but has outcome data", name)
+		}
+		return nil
+	}
+	if !component.Succeeded {
+		if component.SnapshotID != "" || component.CompletedAt != "" {
+			return fmt.Errorf("unsuccessful %s result must not have a snapshot ID or completion time", name)
+		}
+		return nil
+	}
+	if err := validateCompletedAt(name, component.CompletedAt); err != nil {
+		return err
+	}
+	if permitsSnapshot {
+		if err := ValidateSnapshotID(component.SnapshotID); err != nil {
+			return fmt.Errorf("successful %s result snapshot ID: %w", name, err)
+		}
+	} else if component.SnapshotID != "" {
+		return fmt.Errorf("%s result must not have a snapshot ID", name)
+	}
+	return nil
+}
+
+func validateCompletedAt(component, value string) error {
+	if value == "" {
+		return fmt.Errorf("successful %s result is missing completion time", component)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || !strings.HasSuffix(value, "Z") || parsed.UTC().Format(time.RFC3339Nano) != value {
+		return fmt.Errorf("%s completion time must be canonical UTC RFC3339Nano", component)
+	}
+	return nil
+}
+
+func validateOverallError(value string) error {
+	if value == "" {
+		return nil
+	}
+	if !utf8.ValidString(value) || len(value) > MaxOverallErrorBytes || strings.TrimSpace(value) != value {
+		return fmt.Errorf("worker result error must be trimmed valid UTF-8 of at most %d bytes", MaxOverallErrorBytes)
+	}
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			return fmt.Errorf("worker result error must not contain control characters")
+		}
+	}
+	return nil
+}
+
+func ensureJSONEOF(decoder *json.Decoder) error {
+	var extra any
+	if err := decoder.Decode(&extra); err == io.EOF {
+		return nil
+	} else if err == nil {
+		return fmt.Errorf("worker termination result contains trailing JSON")
+	} else {
+		return fmt.Errorf("decode trailing worker termination data: %w", err)
+	}
+}
