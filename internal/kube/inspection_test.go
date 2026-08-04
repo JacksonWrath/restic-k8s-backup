@@ -11,6 +11,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -149,6 +150,11 @@ func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *tes
 		{"parallelism", func(job *batchv1.Job) { value := int32(2); job.Spec.Parallelism = &value }},
 		{"suspended", func(job *batchv1.Job) { value := true; job.Spec.Suspend = &value }},
 		{"changed selector", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] = "other" }},
+		{"wrong generated UID label", func(job *batchv1.Job) { job.Spec.Template.Labels["controller-uid"] = "other" }},
+		{"wrong generated Job name label", func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "other" }},
+		{"backoff limit per index", func(job *batchv1.Job) { value := int32(1); job.Spec.BackoffLimitPerIndex = &value }},
+		{"max failed indexes", func(job *batchv1.Job) { value := int32(1); job.Spec.MaxFailedIndexes = &value }},
+		{"pod replacement policy", func(job *batchv1.Job) { value := batchv1.Failed; job.Spec.PodReplacementPolicy = &value }},
 		{"extra volume", func(job *batchv1.Job) {
 			job.Spec.Template.Spec.Volumes = append(job.Spec.Template.Spec.Volumes, corev1.Volume{Name: "extra"})
 		}},
@@ -172,6 +178,24 @@ func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *tes
 			job.Spec.Template.Spec.Containers[0].Env[2].ValueFrom.SecretKeyRef.Key = "other"
 		}},
 		{"changed deadline", func(job *batchv1.Job) { value := int64(2); job.Spec.ActiveDeadlineSeconds = &value }},
+		{"Pod active deadline", func(job *batchv1.Job) { value := int64(2); job.Spec.Template.Spec.ActiveDeadlineSeconds = &value }},
+		{"deprecated service account", func(job *batchv1.Job) { job.Spec.Template.Spec.DeprecatedServiceAccount = "other" }},
+		{"priority", func(job *batchv1.Job) { value := int32(1); job.Spec.Template.Spec.Priority = &value }},
+		{"readiness gates", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: "ready.example.test"}}
+		}},
+		{"overhead", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Overhead = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
+		}},
+		{"topology spread constraints", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.TopologySpreadConstraints = []corev1.TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: "zone", WhenUnsatisfiable: corev1.DoNotSchedule}}
+		}},
+		{"set hostname as FQDN", func(job *batchv1.Job) { value := true; job.Spec.Template.Spec.SetHostnameAsFQDN = &value }},
+		{"OS", func(job *batchv1.Job) { job.Spec.Template.Spec.OS = &corev1.PodOS{Name: corev1.Linux} }},
+		{"host users", func(job *batchv1.Job) { value := false; job.Spec.Template.Spec.HostUsers = &value }},
+		{"scheduling gates", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "wait.example.test"}}
+		}},
 		{"extra template label", func(job *batchv1.Job) { job.Spec.Template.Labels["unexpected"] = "value" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -189,16 +213,28 @@ func serverDefaultedInspectionJob(expected *batchv1.Job) *batchv1.Job {
 	job.UID = types.UID("job-uid")
 	parallelism, completions := int32(1), int32(1)
 	job.Spec.Parallelism, job.Spec.Completions = &parallelism, &completions
-	uid := "controller-uid"
-	job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"batch.kubernetes.io/controller-uid": uid}}
+	manualSelector, suspend := false, false
+	completionMode := batchv1.NonIndexedCompletion
+	podReplacementPolicy := batchv1.TerminatingOrFailed
+	job.Spec.ManualSelector, job.Spec.Suspend, job.Spec.CompletionMode, job.Spec.PodReplacementPolicy = &manualSelector, &suspend, &completionMode, &podReplacementPolicy
+	uid := string(job.UID)
+	job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"controller-uid": uid, "batch.kubernetes.io/controller-uid": uid}}
+	job.Spec.Template.Labels["controller-uid"] = uid
 	job.Spec.Template.Labels["batch.kubernetes.io/controller-uid"] = uid
+	job.Spec.Template.Labels["job-name"] = job.Name
 	job.Spec.Template.Labels["batch.kubernetes.io/job-name"] = job.Name
 	pod := &job.Spec.Template.Spec
 	pod.ServiceAccountName = "default"
+	pod.DeprecatedServiceAccount = "default"
 	pod.DNSPolicy = corev1.DNSClusterFirst
 	pod.SchedulerName = corev1.DefaultSchedulerName
 	grace := int64(30)
 	pod.TerminationGracePeriodSeconds = &grace
+	pod.SecurityContext = &corev1.PodSecurityContext{}
+	enableServiceLinks := true
+	pod.EnableServiceLinks = &enableServiceLinks
+	preemptionPolicy := corev1.PreemptLowerPriority
+	pod.PreemptionPolicy = &preemptionPolicy
 	pod.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
 	return job
 }
