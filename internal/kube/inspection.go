@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
@@ -284,7 +285,7 @@ func (c *Client) CreateInspectionJob(ctx context.Context, spec InspectionJobSpec
 	if err := validateManagedObject(existing, spec.Identity.Instance, &spec.Identity); err != nil {
 		return nil, fmt.Errorf("inspection Job collision %s/%s was left untouched: %w", spec.Namespace, spec.Name, err)
 	}
-	if !apiequality.Semantic.DeepEqual(existing.Spec, expected.Spec) {
+	if err := validateInspectionJobCompatibility(existing, expected); err != nil {
 		return nil, fmt.Errorf("managed inspection Job %s/%s has incompatible immutable configuration and was left untouched", spec.Namespace, spec.Name)
 	}
 	return existing, nil
@@ -305,7 +306,7 @@ func (c *Client) ObserveInspectionJob(ctx context.Context, spec InspectionJobSpe
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return ManagedInspection{}, nil, fmt.Errorf("validate inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
-	if !apiequality.Semantic.DeepEqual(job.Spec, expected.Spec) {
+	if err := validateInspectionJobCompatibility(job, expected); err != nil {
 		return ManagedInspection{}, nil, fmt.Errorf("inspection Job %s/%s has incompatible immutable configuration", spec.Namespace, spec.Name)
 	}
 	pod, err := c.exactWorkerPod(ctx, job)
@@ -357,7 +358,7 @@ func (c *Client) DeleteInspectionJob(ctx context.Context, spec InspectionJobSpec
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return fmt.Errorf("refuse to delete inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
-	if !apiequality.Semantic.DeepEqual(job.Spec, expected.Spec) {
+	if err := validateInspectionJobCompatibility(job, expected); err != nil {
 		return fmt.Errorf("refuse to delete inspection Job %s/%s with incompatible immutable configuration", spec.Namespace, spec.Name)
 	}
 	pod, err := c.exactWorkerPod(ctx, job)
@@ -374,6 +375,108 @@ func (c *Client) DeleteInspectionJob(ctx context.Context, spec InspectionJobSpec
 	podUID := pod.UID
 	if err := c.typed.CoreV1().Pods(spec.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete inspection Pod %s/%s: %w", spec.Namespace, pod.Name, err)
+	}
+	return nil
+}
+
+// validateInspectionJobCompatibility accepts only Kubernetes' known defaults
+// and generated controller selector/template labels. Every inspection-relevant
+// field remains exact so a same-label Job cannot be adopted after mutation.
+func validateInspectionJobCompatibility(actual, expected *batchv1.Job) error {
+	if actual == nil || expected == nil {
+		return fmt.Errorf("inspection Job is required")
+	}
+	if actual.Spec.BackoffLimit == nil || *actual.Spec.BackoffLimit != 0 || actual.Spec.ActiveDeadlineSeconds == nil || expected.Spec.ActiveDeadlineSeconds == nil || *actual.Spec.ActiveDeadlineSeconds != *expected.Spec.ActiveDeadlineSeconds {
+		return fmt.Errorf("inspection Job lifecycle differs")
+	}
+	if effectiveJobInt(actual.Spec.Parallelism, 1) != 1 || effectiveJobInt(actual.Spec.Completions, 1) != 1 || actual.Spec.ManualSelector != nil && *actual.Spec.ManualSelector || actual.Spec.Suspend != nil && *actual.Spec.Suspend {
+		return fmt.Errorf("inspection Job must remain serial and unsuspended")
+	}
+	if actual.Spec.CompletionMode != nil && *actual.Spec.CompletionMode != batchv1.NonIndexedCompletion {
+		return fmt.Errorf("inspection Job completion mode differs")
+	}
+	if actual.Spec.TTLSecondsAfterFinished != nil || actual.Spec.PodFailurePolicy != nil || actual.Spec.SuccessPolicy != nil || actual.Spec.ManagedBy != nil {
+		return fmt.Errorf("inspection Job has unsupported lifecycle configuration")
+	}
+	if err := validateGeneratedInspectionSelector(actual); err != nil {
+		return err
+	}
+	if err := validateInspectionTemplateLabels(actual, expected); err != nil {
+		return err
+	}
+	if len(actual.Spec.Template.Annotations) != 0 || !slices.Equal(actual.Spec.Template.Finalizers, expected.Spec.Template.Finalizers) {
+		return fmt.Errorf("inspection Pod template metadata differs")
+	}
+	pod := actual.Spec.Template.Spec
+	if pod.RestartPolicy != corev1.RestartPolicyNever || len(pod.InitContainers) != 0 || len(pod.EphemeralContainers) != 0 || len(pod.Containers) != 1 || len(pod.Volumes) != 1 {
+		return fmt.Errorf("inspection Pod shape differs")
+	}
+	if pod.ServiceAccountName != "" && pod.ServiceAccountName != "default" || pod.DNSPolicy != "" && pod.DNSPolicy != corev1.DNSClusterFirst || pod.SchedulerName != "" && pod.SchedulerName != corev1.DefaultSchedulerName || pod.TerminationGracePeriodSeconds != nil && *pod.TerminationGracePeriodSeconds != 30 {
+		return fmt.Errorf("inspection Pod defaults differ")
+	}
+	if pod.HostNetwork || pod.HostPID || pod.HostIPC || pod.ShareProcessNamespace != nil || pod.SecurityContext != nil || pod.Affinity != nil || pod.NodeSelector != nil || len(pod.Tolerations) != 0 || len(pod.ImagePullSecrets) != 0 || pod.PriorityClassName != "" || pod.RuntimeClassName != nil || pod.Hostname != "" || pod.Subdomain != "" || pod.NodeName != "" || len(pod.HostAliases) != 0 || pod.DNSConfig != nil || pod.AutomountServiceAccountToken != nil {
+		return fmt.Errorf("inspection Pod has unsupported scheduling or security configuration")
+	}
+	if pod.EnableServiceLinks != nil && !*pod.EnableServiceLinks || pod.PreemptionPolicy != nil && *pod.PreemptionPolicy != corev1.PreemptLowerPriority {
+		return fmt.Errorf("inspection Pod default policy differs")
+	}
+	if !apiequality.Semantic.DeepEqual(pod.Volumes, expected.Spec.Template.Spec.Volumes) {
+		return fmt.Errorf("inspection repository volume differs")
+	}
+	if err := validateInspectionContainer(pod.Containers[0], expected.Spec.Template.Spec.Containers[0]); err != nil {
+		return err
+	}
+	return nil
+}
+
+func effectiveJobInt(value *int32, defaultValue int32) int32 {
+	if value == nil {
+		return defaultValue
+	}
+	return *value
+}
+
+func validateGeneratedInspectionSelector(job *batchv1.Job) error {
+	if job.Spec.Selector == nil {
+		return nil // fake clients do not apply server defaults.
+	}
+	labels := job.Spec.Selector.MatchLabels
+	if len(labels) != 1 || labels["batch.kubernetes.io/controller-uid"] == "" || len(job.Spec.Selector.MatchExpressions) != 0 {
+		return fmt.Errorf("inspection Job selector differs")
+	}
+	return nil
+}
+
+func validateInspectionTemplateLabels(actual, expected *batchv1.Job) error {
+	labels := actual.Spec.Template.Labels
+	for key, value := range expected.Spec.Template.Labels {
+		if labels[key] != value {
+			return fmt.Errorf("inspection Pod template managed label %s differs", key)
+		}
+	}
+	for key, value := range labels {
+		if _, managed := expected.Spec.Template.Labels[key]; managed {
+			continue
+		}
+		if key != "batch.kubernetes.io/controller-uid" && key != "batch.kubernetes.io/job-name" || value == "" {
+			return fmt.Errorf("inspection Pod template has unexpected label %s", key)
+		}
+	}
+	if actual.Spec.Selector != nil && labels["batch.kubernetes.io/controller-uid"] != actual.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] {
+		return fmt.Errorf("inspection Pod template controller UID differs from selector")
+	}
+	return nil
+}
+
+func validateInspectionContainer(actual, expected corev1.Container) error {
+	if actual.Name != expected.Name || actual.Image != expected.Image || !slices.Equal(actual.Command, expected.Command) || !slices.Equal(actual.Args, expected.Args) || !apiequality.Semantic.DeepEqual(actual.Env, expected.Env) || !apiequality.Semantic.DeepEqual(actual.VolumeMounts, expected.VolumeMounts) {
+		return fmt.Errorf("inspection worker image, arguments, environment, or mounts differ")
+	}
+	if actual.TerminationMessagePath != expected.TerminationMessagePath || actual.TerminationMessagePolicy != expected.TerminationMessagePolicy || actual.WorkingDir != "" || len(actual.EnvFrom) != 0 || len(actual.Ports) != 0 || len(actual.VolumeDevices) != 0 || actual.Lifecycle != nil || actual.LivenessProbe != nil || actual.ReadinessProbe != nil || actual.StartupProbe != nil || actual.SecurityContext != nil || actual.Stdin || actual.StdinOnce || actual.TTY || len(actual.ResizePolicy) != 0 || !apiequality.Semantic.DeepEqual(actual.Resources, corev1.ResourceRequirements{}) {
+		return fmt.Errorf("inspection worker has unsupported container configuration")
+	}
+	if actual.ImagePullPolicy != "" && actual.ImagePullPolicy != corev1.PullIfNotPresent {
+		return fmt.Errorf("inspection worker image pull policy differs")
 	}
 	return nil
 }

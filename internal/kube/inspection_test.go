@@ -116,6 +116,93 @@ func TestInspectionFacadeRejectsIncompatibleCollisionResultAndDeletion(t *testin
 	assertNoDeleteActions(t, client.Actions())
 }
 
+func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *testing.T) {
+	spec := kubeInspectionSpec(t)
+	expected, err := BuildInspectionJob(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaulted := serverDefaultedInspectionJob(expected)
+	if err := validateInspectionJobCompatibility(defaulted, expected); err != nil {
+		t.Fatalf("server-defaulted Job compatibility = %v", err)
+	}
+	client := fake.NewSimpleClientset(defaulted)
+	kubeClient := NewClient(client, nil)
+	if _, err := kubeClient.CreateInspectionJob(context.Background(), spec); err != nil {
+		t.Fatalf("server-defaulted collision was not reusable: %v", err)
+	}
+	pod := controlledWorkerPod("defaulted-pod", defaulted)
+	if _, err := client.CoreV1().Pods(spec.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := kubeClient.ObserveInspectionJob(context.Background(), spec); err != nil {
+		t.Fatalf("server-defaulted observation = %v", err)
+	}
+	if err := kubeClient.DeleteInspectionJob(context.Background(), spec); err != nil {
+		t.Fatalf("server-defaulted deletion = %v", err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		mutate func(*batchv1.Job)
+	}{
+		{"parallelism", func(job *batchv1.Job) { value := int32(2); job.Spec.Parallelism = &value }},
+		{"suspended", func(job *batchv1.Job) { value := true; job.Spec.Suspend = &value }},
+		{"changed selector", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] = "other" }},
+		{"extra volume", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Volumes = append(job.Spec.Template.Spec.Volumes, corev1.Volume{Name: "extra"})
+		}},
+		{"changed claim", func(job *batchv1.Job) { job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "other" }},
+		{"changed image", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Image = "other@sha256:def" }},
+		{"changed args", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Args = []string{"backup"} }},
+		{"changed request env", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Env[0].Value = "{}" }},
+		{"extra env", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Containers[0].Env = append(job.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{Name: "EXTRA", Value: "value"})
+		}},
+		{"extra mount", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Containers[0].VolumeMounts = append(job.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "extra", MountPath: "/extra"})
+		}},
+		{"sidecar", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Containers = append(job.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar"})
+		}},
+		{"init container", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.InitContainers = append(job.Spec.Template.Spec.InitContainers, corev1.Container{Name: "init"})
+		}},
+		{"changed password secret", func(job *batchv1.Job) {
+			job.Spec.Template.Spec.Containers[0].Env[2].ValueFrom.SecretKeyRef.Key = "other"
+		}},
+		{"changed deadline", func(job *batchv1.Job) { value := int64(2); job.Spec.ActiveDeadlineSeconds = &value }},
+		{"extra template label", func(job *batchv1.Job) { job.Spec.Template.Labels["unexpected"] = "value" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			actual := serverDefaultedInspectionJob(expected)
+			test.mutate(actual)
+			if err := validateInspectionJobCompatibility(actual, expected); err == nil {
+				t.Fatal("incompatible inspection Job was accepted")
+			}
+		})
+	}
+}
+
+func serverDefaultedInspectionJob(expected *batchv1.Job) *batchv1.Job {
+	job := expected.DeepCopy()
+	job.UID = types.UID("job-uid")
+	parallelism, completions := int32(1), int32(1)
+	job.Spec.Parallelism, job.Spec.Completions = &parallelism, &completions
+	uid := "controller-uid"
+	job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"batch.kubernetes.io/controller-uid": uid}}
+	job.Spec.Template.Labels["batch.kubernetes.io/controller-uid"] = uid
+	job.Spec.Template.Labels["batch.kubernetes.io/job-name"] = job.Name
+	pod := &job.Spec.Template.Spec
+	pod.ServiceAccountName = "default"
+	pod.DNSPolicy = corev1.DNSClusterFirst
+	pod.SchedulerName = corev1.DefaultSchedulerName
+	grace := int64(30)
+	pod.TerminationGracePeriodSeconds = &grace
+	pod.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
+	return job
+}
+
 func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
 	newInspection := func(t *testing.T) (*batchv1.Job, InspectionJobSpec) {
 		t.Helper()

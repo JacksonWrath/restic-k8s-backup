@@ -101,7 +101,8 @@ func TestInspectorReadOnlyArgvAndAbsentClassification(t *testing.T) {
 }
 
 func TestBoundedInspectionErrorIsUTF8Safe(t *testing.T) {
-	for _, value := range []string{strings.Repeat("界", 300), " \xff\t", ""} {
+	request := inspectionInput(t)
+	for _, value := range []string{strings.Repeat("界", 300), " \xff\t", "", "before\x00middle\x01after\x7f"} {
 		message := boundedInspectionError(errors.New(value))
 		if message == "" || len(message) > repository.MaxInspectionErrorBytes || !utf8.ValidString(message) || strings.TrimSpace(message) != message {
 			t.Fatalf("bounded inspection error %q is invalid", message)
@@ -110,6 +111,13 @@ func TestBoundedInspectionErrorIsUTF8Safe(t *testing.T) {
 			if character < 0x20 || character == 0x7f {
 				t.Fatalf("bounded inspection error has control character: %q", message)
 			}
+		}
+		result := repository.InspectionResult{Version: repository.InspectionVersion, RunID: request.RunID, Operation: request.Operation, Repository: request.Repository, Status: repository.InspectionRepositoryError, Error: message}
+		if err := result.Validate(); err != nil {
+			t.Fatalf("sanitized inspection result is invalid: %v", err)
+		}
+		if _, err := repository.EncodeInspectionResult(result); err != nil {
+			t.Fatalf("sanitized inspection result does not encode: %v", err)
 		}
 	}
 }
