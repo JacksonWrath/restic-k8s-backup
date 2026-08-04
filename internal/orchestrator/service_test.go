@@ -58,3 +58,13 @@ func TestRunResourceNamesCarryRunSuffix(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestBackupPreflightRejectsMalformedMilestonesBeforeDispatch(t *testing.T) {
+	o := &Orchestrator{config: config.Config{DefaultKeepDaily: 7, DefaultKeepWeekly: 4, DefaultSnapshotClass: "snap", PruneInterval: time.Hour}, now: time.Now}
+	for _, annotations := range []map[string]string{{run.AnnotationLastBackupRun: "20260804t120000.000000000z-0123456789abcdef"}, {run.AnnotationLastRestoreSnapshot: "bad"}, {run.AnnotationForceBackup: "yes"}, {run.AnnotationRetentionKeepDaily: "1x"}, {run.AnnotationSnapshotClass: "INVALID"}} {
+		p := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "data", Annotations: annotations}}
+		if _, err := o.parseBackupState(p); err == nil {
+			t.Fatalf("invalid state accepted: %v", annotations)
+		}
+	}
+}
