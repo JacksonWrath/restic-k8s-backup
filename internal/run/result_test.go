@@ -11,14 +11,17 @@ func TestResultEncodeDecodeBackupWithIndependentOutcomes(t *testing.T) {
 	t.Parallel()
 
 	result := Result{
-		Version:   ResultVersion,
-		RunID:     ID(testRunID),
-		Operation: OperationBackup,
-		Backup: ComponentResult{
-			Attempted: true, Succeeded: true, SnapshotID: strings.Repeat("a", 64), CompletedAt: "2026-08-04T12:34:56.123456789Z",
-		},
-		Verification: ComponentResult{Attempted: true, Succeeded: false},
-		Error:        "verification comparison failed",
+		Version:                 ResultVersion,
+		RunID:                   ID(testRunID),
+		Operation:               OperationBackup,
+		Backup:                  ComponentResult{Attempted: true, Succeeded: true},
+		BackupSnapshotID:        strings.Repeat("a", 64),
+		BackupCompletedAt:       "2026-08-04T12:34:56.123456789Z",
+		Verification:            ComponentResult{Attempted: true, Succeeded: true},
+		VerificationCompletedAt: "2026-08-04T12:35:56Z",
+		Retention:               ComponentResult{Attempted: true, Succeeded: true},
+		Prune:                   ComponentResult{Attempted: true, Succeeded: true},
+		PruneCompletedAt:        "2026-08-04T12:36:56Z",
 	}
 
 	encoded, err := Encode(result)
@@ -27,6 +30,9 @@ func TestResultEncodeDecodeBackupWithIndependentOutcomes(t *testing.T) {
 	}
 	if len(encoded) > MaxTerminationMessageBytes {
 		t.Fatalf("encoded result is %d bytes", len(encoded))
+	}
+	if !strings.Contains(string(encoded), `"backupCompletedAt":"2026-08-04T12:34:56.123456789Z"`) {
+		t.Fatalf("encoded result does not expose backupCompletedAt: %s", encoded)
 	}
 	decoded, err := Decode(encoded)
 	if err != nil {
@@ -40,12 +46,14 @@ func TestResultEncodeDecodeBackupWithIndependentOutcomes(t *testing.T) {
 func TestResultRejectsContradictoryComponents(t *testing.T) {
 	t.Parallel()
 
-	validBackup := ComponentResult{Attempted: true, Succeeded: true, SnapshotID: strings.Repeat("a", 64), CompletedAt: "2026-08-04T12:34:56Z"}
+	validBackup := ComponentResult{Attempted: true, Succeeded: true}
 	tests := []Result{
-		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: ComponentResult{Attempted: true, Succeeded: true, CompletedAt: "2026-08-04T12:34:56Z"}},
-		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup, Retention: ComponentResult{Succeeded: true}},
-		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup, Verification: ComponentResult{Attempted: true, Succeeded: false}, Prune: ComponentResult{Attempted: true, Succeeded: true, CompletedAt: "2026-08-04T12:35:56Z"}},
-		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationRestore, Restore: ComponentResult{Attempted: true, Succeeded: true, SnapshotID: strings.Repeat("A", 64), CompletedAt: "2026-08-04T12:34:56Z"}},
+		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup},
+		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup, BackupSnapshotID: strings.Repeat("a", 64)},
+		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup, BackupCompletedAt: "2026-08-04T12:34:56Z"},
+		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup, BackupSnapshotID: strings.Repeat("a", 64), BackupCompletedAt: "2026-08-04T12:34:56Z", Retention: ComponentResult{Succeeded: true}},
+		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup, Backup: validBackup, BackupSnapshotID: strings.Repeat("a", 64), BackupCompletedAt: "2026-08-04T12:34:56Z", Verification: ComponentResult{Attempted: true, Succeeded: false}, Prune: ComponentResult{Attempted: true, Succeeded: true}, PruneCompletedAt: "2026-08-04T12:35:56Z"},
+		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationRestore, Restore: ComponentResult{Attempted: true, Succeeded: true}, RestoreSnapshotID: strings.Repeat("A", 64), RestoreCompletedAt: "2026-08-04T12:34:56Z"},
 		{Version: ResultVersion, RunID: ID(testRunID), Operation: OperationRestore, Backup: validBackup},
 	}
 	for _, result := range tests {
@@ -70,13 +78,13 @@ func TestEncodeBoundsWorstCaseDiagnosticText(t *testing.T) {
 	t.Parallel()
 
 	result := Result{
-		Version:   ResultVersion,
-		RunID:     ID(testRunID),
-		Operation: OperationBackup,
-		Backup: ComponentResult{
-			Attempted: true, Succeeded: true, SnapshotID: strings.Repeat("a", 64), CompletedAt: "2026-08-04T12:34:56Z",
-		},
-		Error: strings.Repeat("<", MaxOverallErrorBytes),
+		Version:           ResultVersion,
+		RunID:             ID(testRunID),
+		Operation:         OperationBackup,
+		Backup:            ComponentResult{Attempted: true, Succeeded: true},
+		BackupSnapshotID:  strings.Repeat("a", 64),
+		BackupCompletedAt: "2026-08-04T12:34:56Z",
+		Error:             strings.Repeat("<", MaxOverallErrorBytes),
 	}
 	encoded, err := Encode(result)
 	if err != nil {

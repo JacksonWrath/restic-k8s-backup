@@ -19,29 +19,31 @@ const (
 	MaxOverallErrorBytes = 512
 )
 
-// ComponentResult records one independently observable worker component.
-// A zero value means the component was not attempted. A successful component
-// must carry its completion time; backup and restore additionally carry the
-// exact Restic snapshot they completed against.
+// ComponentResult records one independently observable worker component. A
+// zero value means the component was not attempted.
 type ComponentResult struct {
-	Attempted   bool   `json:"attempted"`
-	Succeeded   bool   `json:"succeeded"`
-	SnapshotID  string `json:"snapshotId,omitempty"`
-	CompletedAt string `json:"completedAt,omitempty"`
+	Attempted bool `json:"attempted"`
+	Succeeded bool `json:"succeeded"`
 }
 
 // Result is the complete worker-to-orchestrator protocol. Error is bounded
 // diagnostic text for logs only; it is never PVC milestone state.
 type Result struct {
-	Version      int             `json:"version"`
-	RunID        ID              `json:"runId"`
-	Operation    Operation       `json:"operation"`
-	Backup       ComponentResult `json:"backup"`
-	Verification ComponentResult `json:"verification"`
-	Retention    ComponentResult `json:"retention"`
-	Prune        ComponentResult `json:"prune"`
-	Restore      ComponentResult `json:"restore"`
-	Error        string          `json:"error,omitempty"`
+	Version                 int             `json:"version"`
+	RunID                   ID              `json:"runId"`
+	Operation               Operation       `json:"operation"`
+	Backup                  ComponentResult `json:"backup"`
+	BackupSnapshotID        string          `json:"backupSnapshotId,omitempty"`
+	BackupCompletedAt       string          `json:"backupCompletedAt,omitempty"`
+	Verification            ComponentResult `json:"verification"`
+	VerificationCompletedAt string          `json:"verificationCompletedAt,omitempty"`
+	Retention               ComponentResult `json:"retention"`
+	Prune                   ComponentResult `json:"prune"`
+	PruneCompletedAt        string          `json:"pruneCompletedAt,omitempty"`
+	Restore                 ComponentResult `json:"restore"`
+	RestoreSnapshotID       string          `json:"restoreSnapshotId,omitempty"`
+	RestoreCompletedAt      string          `json:"restoreCompletedAt,omitempty"`
+	Error                   string          `json:"error,omitempty"`
 }
 
 func (result Result) Validate() error {
@@ -58,19 +60,31 @@ func (result Result) Validate() error {
 		return err
 	}
 
-	if err := validateComponent("backup", result.Backup, true); err != nil {
+	if err := validateComponent("backup", result.Backup); err != nil {
 		return err
 	}
-	if err := validateComponent("verification", result.Verification, false); err != nil {
+	if err := validateComponent("verification", result.Verification); err != nil {
 		return err
 	}
-	if err := validateComponent("retention", result.Retention, false); err != nil {
+	if err := validateComponent("retention", result.Retention); err != nil {
 		return err
 	}
-	if err := validateComponent("prune", result.Prune, false); err != nil {
+	if err := validateComponent("prune", result.Prune); err != nil {
 		return err
 	}
-	if err := validateComponent("restore", result.Restore, true); err != nil {
+	if err := validateComponent("restore", result.Restore); err != nil {
+		return err
+	}
+	if err := validateBackupSuccess(result.Backup, result.BackupSnapshotID, result.BackupCompletedAt); err != nil {
+		return err
+	}
+	if err := validateCompletionSuccess("verification", result.Verification, result.VerificationCompletedAt); err != nil {
+		return err
+	}
+	if err := validateCompletionSuccess("prune", result.Prune, result.PruneCompletedAt); err != nil {
+		return err
+	}
+	if err := validateRestoreSuccess(result.Restore, result.RestoreSnapshotID, result.RestoreCompletedAt); err != nil {
 		return err
 	}
 
@@ -142,30 +156,49 @@ func Decode(encoded []byte) (Result, error) {
 	return result, nil
 }
 
-func validateComponent(name string, component ComponentResult, permitsSnapshot bool) error {
+func validateComponent(name string, component ComponentResult) error {
 	if !component.Attempted {
-		if component.Succeeded || component.SnapshotID != "" || component.CompletedAt != "" {
-			return fmt.Errorf("%s result was not attempted but has outcome data", name)
+		if component.Succeeded {
+			return fmt.Errorf("%s result was not attempted but succeeded", name)
 		}
-		return nil
-	}
-	if !component.Succeeded {
-		if component.SnapshotID != "" || component.CompletedAt != "" {
-			return fmt.Errorf("unsuccessful %s result must not have a snapshot ID or completion time", name)
-		}
-		return nil
-	}
-	if err := validateCompletedAt(name, component.CompletedAt); err != nil {
-		return err
-	}
-	if permitsSnapshot {
-		if err := ValidateSnapshotID(component.SnapshotID); err != nil {
-			return fmt.Errorf("successful %s result snapshot ID: %w", name, err)
-		}
-	} else if component.SnapshotID != "" {
-		return fmt.Errorf("%s result must not have a snapshot ID", name)
 	}
 	return nil
+}
+
+func validateBackupSuccess(component ComponentResult, snapshotID, completedAt string) error {
+	if !component.Succeeded {
+		if snapshotID != "" || completedAt != "" {
+			return fmt.Errorf("unsuccessful backup result must not have a snapshot ID or backupCompletedAt")
+		}
+		return nil
+	}
+	if err := ValidateSnapshotID(snapshotID); err != nil {
+		return fmt.Errorf("successful backup result snapshot ID: %w", err)
+	}
+	return validateCompletedAt("backup", completedAt)
+}
+
+func validateCompletionSuccess(component string, result ComponentResult, completedAt string) error {
+	if !result.Succeeded {
+		if completedAt != "" {
+			return fmt.Errorf("unsuccessful %s result must not have a completion time", component)
+		}
+		return nil
+	}
+	return validateCompletedAt(component, completedAt)
+}
+
+func validateRestoreSuccess(component ComponentResult, snapshotID, completedAt string) error {
+	if !component.Succeeded {
+		if snapshotID != "" || completedAt != "" {
+			return fmt.Errorf("unsuccessful restore result must not have a snapshot ID or completion time")
+		}
+		return nil
+	}
+	if err := ValidateSnapshotID(snapshotID); err != nil {
+		return fmt.Errorf("successful restore result snapshot ID: %w", err)
+	}
+	return validateCompletedAt("restore", completedAt)
 }
 
 func validateCompletedAt(component, value string) error {
