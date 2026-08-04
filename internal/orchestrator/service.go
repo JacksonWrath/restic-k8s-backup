@@ -132,21 +132,27 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string, remaining *i
 		}
 		if err := o.reconcileTerminalWorker(ctx, &p, workers); err != nil {
 			all = errors.Join(all, err)
+		}
+		refreshed, refreshErr := o.kube.GetPVC(ctx, ns, p.Name)
+		if refreshErr != nil {
+			all = errors.Join(all, refreshErr)
 			continue
 		}
+		p = *refreshed
 		hasInspection := hasInspectionForPVC(p.Name, inspections)
 		if *remaining <= 0 && !hasInspection {
 			continue
 		}
 		var e error
+		created := false
 		if o.config.Mode == config.ModeRestoreOnly {
-			e = o.restore(ctx, &p, inspections)
+			created, e = o.restore(ctx, &p, inspections, *remaining > 0)
 		} else {
-			e = o.backup(ctx, &p, inspections)
+			created, e = o.backup(ctx, &p, inspections, *remaining > 0)
 		}
 		if e != nil {
 			all = errors.Join(all, fmt.Errorf("%s/%s: %w", ns, p.Name, e))
-		} else if !hasInspection {
+		} else if created {
 			*remaining--
 		}
 	}
@@ -215,85 +221,92 @@ func (o *Orchestrator) reconcileTerminalWorker(ctx context.Context, pvc *corev1.
 		}
 		if !w.Succeeded {
 			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", w.Identity.Operation, "job", w.Job.Name)
-			if w.Identity.Operation == run.OperationBackup && pvc.Annotations[run.AnnotationCurrentRun] == string(w.Identity.RunID) {
-				if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(w.Identity.RunID))}, nil, run.AnnotationCurrentRun); err != nil {
-					return err
-				}
-			}
 		}
 	}
 	return nil
 }
 func ptr(s string) *string { return &s }
-func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection) error {
+func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection, canCreate bool) (bool, error) {
 	ref, err := repository.NewRepositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	current := run.ID(pvc.Annotations[run.AnnotationCurrentRun])
 	if current != "" {
 		if err := current.Validate(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if value := pvc.Annotations[run.AnnotationLastBackupCompletedAt]; value != "" {
 		if _, err := time.Parse(time.RFC3339Nano, value); err != nil {
-			return fmt.Errorf("invalid %s: %w", run.AnnotationLastBackupCompletedAt, err)
+			return false, fmt.Errorf("invalid %s: %w", run.AnnotationLastBackupCompletedAt, err)
 		}
 	}
 	if value, present := pvc.Annotations[run.AnnotationForceBackup]; present && value != "true" {
-		return fmt.Errorf("%s must be exactly true when present", run.AnnotationForceBackup)
+		return false, fmt.Errorf("%s must be exactly true when present", run.AnnotationForceBackup)
 	}
-	result, ready, err := o.inspect(ctx, pvc, ref, run.OperationBackup, current, "", inspections)
+	result, ready, created, err := o.inspect(ctx, pvc, ref, run.OperationBackup, current, "", inspections, canCreate)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !ready {
-		return nil
+		return created, nil
 	}
 	if result.Status == repository.InspectionRepositoryError {
-		return fmt.Errorf("repository inspection: %s", result.Error)
+		return false, fmt.Errorf("repository inspection: %s", result.Error)
 	}
 	if current != "" {
 		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
-				return err
+				return false, err
 			}
 		} else {
-			_ = o.cleanupBackupArtifacts(ctx, pvc.Namespace, kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup})
-			return nil
+			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}); err != nil {
+				return false, err
+			}
 		}
 	}
 	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !backupDue(fresh, o.config.BackupInterval, o.now().UTC()) {
-		return nil
+		return false, nil
 	}
 	baseline := hasBaseline(fresh)
 	if result.Status == repository.InspectionRepositoryAbsent && baseline {
-		return fmt.Errorf("repository absent for PVC with local baseline")
+		return false, fmt.Errorf("repository absent for PVC with local baseline")
 	}
 	if result.Status == repository.InspectionRepositoryReadable && result.NewestComplete.Found && !baseline {
-		return fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
+		return false, fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
 	}
 	if result.Status == repository.InspectionRepositoryReadable && !result.NewestComplete.Found {
-		return fmt.Errorf("readable repository has no complete backup")
+		return false, fmt.Errorf("readable repository has no complete backup")
+	}
+	policy, err := o.config.ResolveRetentionPolicy(fresh.Annotations)
+	if err != nil {
+		return false, err
 	}
 	id, err := o.ids.New()
 	if err != nil {
-		return err
+		return false, err
 	}
 	expected := map[string]*string{run.AnnotationCurrentRun: nil}
+	if current != "" {
+		old := string(current)
+		expected[run.AnnotationCurrentRun] = &old
+	}
 	if _, ok := fresh.Annotations[run.AnnotationForceBackup]; ok {
 		v := fresh.Annotations[run.AnnotationForceBackup]
 		expected[run.AnnotationForceBackup] = &v
 	}
 	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
-		return err
+		return false, err
 	}
-	return o.createBackup(ctx, fresh, id, result.Status == repository.InspectionRepositoryAbsent)
+	if err := o.createBackup(ctx, fresh, id, result.Status == repository.InspectionRepositoryAbsent, policy); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 func hasBaseline(p *corev1.PersistentVolumeClaim) bool {
 	a := p.Annotations
@@ -306,7 +319,7 @@ func backupDue(p *corev1.PersistentVolumeClaim, interval time.Duration, now time
 	t, err := time.Parse(time.RFC3339Nano, p.Annotations[run.AnnotationLastBackupCompletedAt])
 	return err == nil && !now.Before(t.Add(interval))
 }
-func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string, items []kube.ManagedInspection) (repository.InspectionResult, bool, error) {
+func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string, items []kube.ManagedInspection, canCreate bool) (repository.InspectionResult, bool, bool, error) {
 	matching := 0
 	for _, i := range items {
 		if i.Identity.SourcePVC != pvc.Name {
@@ -314,48 +327,57 @@ func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolume
 		}
 		matching++
 		if matching > 1 {
-			return repository.InspectionResult{}, false, fmt.Errorf("multiple inspection Jobs exist for PVC")
+			return repository.InspectionResult{}, false, false, fmt.Errorf("multiple inspection Jobs exist for PVC")
 		}
 		request, err := inspectionRequestFromJob(i.Job)
 		if err != nil {
-			return repository.InspectionResult{}, false, err
+			return repository.InspectionResult{}, false, false, err
 		}
 		if request.Operation != i.Identity.Operation || request.Repository.PVC != i.Identity.SourcePVC {
-			return repository.InspectionResult{}, false, fmt.Errorf("inspection request does not match Job identity")
+			return repository.InspectionResult{}, false, false, fmt.Errorf("inspection request does not match Job identity")
 		}
 		encoded, _ := restic.EncodeInspectionRequest(request)
 		spec := kube.InspectionJobSpec{Name: i.Job.Name, Namespace: pvc.Namespace, Identity: i.Identity, Request: request, Image: o.config.ResticImage, Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: o.config.WorkerActiveDeadline}
 		observed, _, err := o.kube.ObserveInspectionJob(ctx, spec)
 		if err != nil {
-			return repository.InspectionResult{}, false, err
+			return repository.InspectionResult{}, false, false, err
 		}
 		if !observed.Terminal {
-			return repository.InspectionResult{}, false, nil
+			return repository.InspectionResult{}, false, false, nil
 		}
 		r, err := o.kube.InspectionResult(ctx, spec)
 		if err != nil {
-			return repository.InspectionResult{}, false, err
+			return repository.InspectionResult{}, false, false, err
 		}
 		if err := o.kube.DeleteInspectionJob(ctx, spec); err != nil {
-			return repository.InspectionResult{}, false, err
+			return repository.InspectionResult{}, false, false, err
 		}
 		if request.Operation != op || request.Repository != ref || request.CurrentRunID != current || request.RequestedSnapshotID != requested {
-			return repository.InspectionResult{}, false, nil
+			if !canCreate {
+				return repository.InspectionResult{}, false, false, nil
+			}
+			return o.createInspection(ctx, pvc, ref, op, current, requested)
 		}
-		return r, true, nil
+		return r, true, false, nil
 	}
+	if !canCreate {
+		return repository.InspectionResult{}, false, false, nil
+	}
+	return o.createInspection(ctx, pvc, ref, op, current, requested)
+}
+func (o *Orchestrator) createInspection(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string) (repository.InspectionResult, bool, bool, error) {
 	id, err := o.ids.New()
 	if err != nil {
-		return repository.InspectionResult{}, false, err
+		return repository.InspectionResult{}, false, false, err
 	}
 	request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: id, Operation: op, Repository: ref, CurrentRunID: current, RequestedSnapshotID: requested}
 	encoded, err := restic.EncodeInspectionRequest(request)
 	if err != nil {
-		return repository.InspectionResult{}, false, err
+		return repository.InspectionResult{}, false, false, err
 	}
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: op}
 	_, err = o.kube.CreateInspectionJob(ctx, kube.InspectionJobSpec{Name: resourceName("inspect", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Request: request, Image: o.config.ResticImage, Args: restic.InspectionArgs(), Env: []corev1.EnvVar{{Name: restic.InspectionRequestEnvironment, Value: encoded}, {Name: restic.InspectionMountRootEnvironment, Value: kube.NFSMountPath}}, ActiveDeadline: o.config.WorkerActiveDeadline})
-	return repository.InspectionResult{}, false, err
+	return repository.InspectionResult{}, false, true, err
 }
 
 func inspectionRequestFromJob(job *batchv1.Job) (repository.InspectionRequest, error) {
@@ -375,7 +397,7 @@ func resourceName(prefix, pvc string, id run.ID) string {
 	}
 	return n
 }
-func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool) error {
+func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, policy run.RetentionPolicy) error {
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}
 	snap := resourceName("snapshot", pvc.Name, id)
 	clone := resourceName("clone", pvc.Name, id)
@@ -412,10 +434,6 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 		if err := o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, verification, identity, pollInterval); err != nil {
 			return err
 		}
-	}
-	policy, err := o.config.ResolveRetentionPolicy(pvc.Annotations)
-	if err != nil {
-		return err
 	}
 	args := []string{"backup"}
 	env := workerEnv(refEnv(o.config.ClusterName, pvc), id, init, verification != "", policy, o.pruneDue(pvc), "", false)
@@ -463,52 +481,52 @@ func refEnv(cluster string, p *corev1.PersistentVolumeClaim) repository.Reposito
 func workerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool, snapshot string, allowNonEmpty bool) []corev1.EnvVar {
 	return []corev1.EnvVar{{Name: "RESTIC_WORKER_REPOSITORY", Value: ref.ClusterName + "/" + ref.Namespace + "/" + ref.PVC}, {Name: "RESTIC_WORKER_RUN_ID", Value: string(id)}, {Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, {Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, {Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, {Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, {Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)}, {Name: "RESTIC_WORKER_SNAPSHOT", Value: snapshot}, {Name: "RESTIC_WORKER_ALLOW_NON_EMPTY", Value: fmt.Sprint(allowNonEmpty)}}
 }
-func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection) error {
+func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection, canCreate bool) (bool, error) {
 	ref, err := repository.NewRepositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	requested, err := config.RestoreSnapshotOverride(pvc.Annotations)
 	if err != nil {
-		return err
+		return false, err
 	}
-	result, ready, err := o.inspect(ctx, pvc, ref, run.OperationRestore, "", requested, inspections)
+	result, ready, created, err := o.inspect(ctx, pvc, ref, run.OperationRestore, "", requested, inspections, canCreate)
 	if err != nil || !ready {
-		return err
+		return created, err
 	}
 	if result.Status != repository.InspectionRepositoryReadable {
-		return fmt.Errorf("restore inspection did not find readable repository")
+		return false, fmt.Errorf("restore inspection did not find readable repository")
 	}
 	lookup := result.NewestComplete
 	if requested != "" {
 		lookup = *result.RequestedSnapshot
 	}
 	if !lookup.Found {
-		return fmt.Errorf("no requested complete restore snapshot")
+		return false, fmt.Errorf("no requested complete restore snapshot")
 	}
 	if err = o.kube.AssertPVCUnmounted(ctx, pvc.Namespace, pvc.Name); err != nil {
-		return err
+		return false, err
 	}
 	allow := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty] == "true"
 	if value, present := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty]; present && value != "true" {
-		return fmt.Errorf("%s must be exactly true when present", run.AnnotationRestoreAllowNonEmpty)
+		return false, fmt.Errorf("%s must be exactly true when present", run.AnnotationRestoreAllowNonEmpty)
 	}
 	if allow {
 		v := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty]
 		if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreAllowNonEmpty: &v}, nil, run.AnnotationRestoreAllowNonEmpty); err != nil {
-			return err
+			return false, err
 		}
 	}
 	id, err := o.ids.New()
 	if err != nil {
-		return err
+		return false, err
 	}
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationRestore}
 	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationRestore); err != nil {
-		return err
+		return false, err
 	}
 	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("restore", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"restore"}, Env: workerEnv(ref, id, false, false, run.RetentionPolicy{KeepDaily: 1}, false, lookup.Snapshot.ID, allow), ActiveDeadline: o.config.WorkerActiveDeadline, TargetPVCName: pvc.Name})
-	return err
+	return err == nil, err
 }
 func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {
 	for _, n := range []string{resourceName("verify", id.SourcePVC, id.RunID), resourceName("clone", id.SourcePVC, id.RunID)} {
