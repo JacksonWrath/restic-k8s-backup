@@ -384,7 +384,7 @@ func newResult(id run.ID, operation run.Operation) run.Result {
 func timestamp(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
 
 func boundedError(err error) string {
-	message := strings.ToValidUTF8(strings.Join(strings.Fields(err.Error()), " "), "")
+	message := strings.Join(strings.Fields(strings.ToValidUTF8(err.Error(), "")), " ")
 	if len(message) <= run.MaxOverallErrorBytes {
 		return message
 	}

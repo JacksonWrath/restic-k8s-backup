@@ -213,6 +213,10 @@ func TestBoundedErrorPreservesUTF8AndTerminationWriteFailureJoinsWorkFailure(t *
 	if err := result.Validate(); err != nil {
 		t.Fatalf("unicode-bounded result is invalid: %v", err)
 	}
+	result.Error = boundedError(errors.New("ok \xff"))
+	if err := result.Validate(); err != nil {
+		t.Fatalf("invalid-UTF result is invalid: %v", err)
+	}
 
 	writeFailure := errors.New("termination write failed")
 	_, err := (Worker{TerminationLog: failingWriter{err: writeFailure}}).RunRestore(context.Background(), RestoreInput{
