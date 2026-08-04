@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -110,6 +113,14 @@ func TestDispatchWorkerRoutesEachCombinedImageEntrypoint(t *testing.T) {
 func TestDispatchWorkerRejectsUnknownOperation(t *testing.T) {
 	if err := dispatchWorker(context.Background(), "unknown", workerEnvironment(nil), workerEntrypoints{}); err == nil {
 		t.Fatal("unknown worker operation accepted")
+	}
+}
+
+func TestReportRunFailureUsesOperationNeutralMessage(t *testing.T) {
+	var output bytes.Buffer
+	reportRunFailure(slog.New(slog.NewTextHandler(&output, nil)), errors.New("failed"))
+	if got := output.String(); !strings.Contains(got, "orchestrator run failed") || strings.Contains(got, "backup run failed") {
+		t.Fatalf("failure log = %q", got)
 	}
 }
 

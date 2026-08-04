@@ -63,9 +63,13 @@ func main() {
 	defer cancel()
 
 	if err := service.Run(ctx); err != nil {
-		logger.Error("backup run failed", "error", err)
+		reportRunFailure(logger, err)
 		os.Exit(1)
 	}
+}
+
+func reportRunFailure(logger *slog.Logger, err error) {
+	logger.Error("orchestrator run failed", "error", err)
 }
 
 // runWorker is the combined-image endpoint for the inspection, backup, and
