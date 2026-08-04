@@ -133,6 +133,7 @@ func (tags SnapshotTagSet) Values() []string {
 func ParseSnapshotTags(values []string) (SnapshotTagSet, error) {
 	var tags SnapshotTagSet
 	seen := make(map[string]bool, 6)
+	categories := make(map[string]bool, 4)
 	for _, value := range values {
 		if seen[value] {
 			return SnapshotTagSet{}, fmt.Errorf("duplicate snapshot tag %q", value)
@@ -141,24 +142,28 @@ func ParseSnapshotTags(values []string) (SnapshotTagSet, error) {
 
 		switch {
 		case strings.HasPrefix(value, clusterTagPrefix):
-			if tags.ClusterName != "" {
+			if categories[clusterTagPrefix] {
 				return SnapshotTagSet{}, fmt.Errorf("contradictory cluster snapshot tags")
 			}
+			categories[clusterTagPrefix] = true
 			tags.ClusterName = strings.TrimPrefix(value, clusterTagPrefix)
 		case strings.HasPrefix(value, namespaceTagPrefix):
-			if tags.Namespace != "" {
+			if categories[namespaceTagPrefix] {
 				return SnapshotTagSet{}, fmt.Errorf("contradictory namespace snapshot tags")
 			}
+			categories[namespaceTagPrefix] = true
 			tags.Namespace = strings.TrimPrefix(value, namespaceTagPrefix)
 		case strings.HasPrefix(value, pvcTagPrefix):
-			if tags.PVC != "" {
+			if categories[pvcTagPrefix] {
 				return SnapshotTagSet{}, fmt.Errorf("contradictory PVC snapshot tags")
 			}
+			categories[pvcTagPrefix] = true
 			tags.PVC = strings.TrimPrefix(value, pvcTagPrefix)
 		case strings.HasPrefix(value, runTagPrefix):
-			if tags.RunID != "" {
+			if categories[runTagPrefix] {
 				return SnapshotTagSet{}, fmt.Errorf("contradictory run snapshot tags")
 			}
+			categories[runTagPrefix] = true
 			id, err := run.ParseID(strings.TrimPrefix(value, runTagPrefix))
 			if err != nil {
 				return SnapshotTagSet{}, fmt.Errorf("invalid run snapshot tag: %w", err)
@@ -243,6 +248,7 @@ func NewestCompleteSnapshot(snapshots []Snapshot, ref RepositoryRef) (Snapshot, 
 		return Snapshot{}, err
 	}
 	var newest *Snapshot
+	var tied *Snapshot
 	for i := range snapshots {
 		tags, err := ValidateProjectOwnedSnapshot(snapshots[i], ref)
 		if err != nil {
@@ -251,17 +257,24 @@ func NewestCompleteSnapshot(snapshots []Snapshot, ref RepositoryRef) (Snapshot, 
 		if !tags.BackupComplete {
 			continue
 		}
-		if newest != nil && snapshots[i].Time.Equal(newest.Time) {
-			return Snapshot{}, fmt.Errorf("%w: complete snapshots %q and %q have the same Restic time", ErrAmbiguousSnapshot, newest.ID, snapshots[i].ID)
-		}
 		if newest == nil || snapshots[i].Time.After(newest.Time) {
 			copy := snapshots[i]
 			copy.Tags = append([]string(nil), copy.Tags...)
 			newest = &copy
+			tied = nil
+			continue
+		}
+		if snapshots[i].Time.Equal(newest.Time) {
+			copy := snapshots[i]
+			copy.Tags = append([]string(nil), copy.Tags...)
+			tied = &copy
 		}
 	}
 	if newest == nil {
 		return Snapshot{}, ErrSnapshotNotFound
+	}
+	if tied != nil {
+		return Snapshot{}, fmt.Errorf("%w: complete snapshots %q and %q have the same Restic time", ErrAmbiguousSnapshot, newest.ID, tied.ID)
 	}
 	return *newest, nil
 }

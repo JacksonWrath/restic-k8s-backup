@@ -85,6 +85,9 @@ func TestSnapshotTagsRoundTripAndRejectContradictions(t *testing.T) {
 	for _, values := range [][]string{
 		{"cluster:homelab", "namespace:apps", "pvc:postgres-data", "run:" + primitiveRunID, "cluster:other"},
 		{"cluster:homelab", "namespace:apps", "pvc:postgres-data", "run:" + primitiveRunID, "run:" + primitiveRunID},
+		{"cluster:", "cluster:homelab", "namespace:apps", "pvc:postgres-data", "run:" + primitiveRunID},
+		{"cluster:homelab", "namespace:", "namespace:apps", "pvc:postgres-data", "run:" + primitiveRunID},
+		{"cluster:homelab", "namespace:apps", "pvc:", "pvc:postgres-data", "run:" + primitiveRunID},
 		{"cluster:homelab", "namespace:apps", "pvc:postgres-data", "run:too-short"},
 		{"cluster:homelab", "namespace:apps", "pvc:postgres-data", "run:" + primitiveRunID, VerifiedTag},
 		{"cluster:homelab", "namespace:apps", "pvc:postgres-data", "run:" + primitiveRunID, "scope:legacy"},
@@ -148,6 +151,34 @@ func TestNewestCompleteAndAbandonedCandidateSelection(t *testing.T) {
 	}
 	if len(candidates) != 1 || candidates[0].ID != candidate.ID {
 		t.Fatalf("abandoned candidates = %#v, want only %q", candidates, candidate.ID)
+	}
+}
+
+func TestNewestCompleteSnapshotOnlyRejectsMaximumTimeTie(t *testing.T) {
+	t.Parallel()
+	runID := mustRunID(t, primitiveRunID)
+	complete, err := BuildSnapshotTags(primitiveRef, runID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2026, 8, 4, 11, 0, 0, 0, time.UTC)
+	newTime := oldTime.Add(time.Hour)
+	olderFirst := Snapshot{ID: strings.Repeat("a", run.FullSnapshotIDLength), Time: oldTime, Tags: complete.Values()}
+	olderSecond := Snapshot{ID: strings.Repeat("b", run.FullSnapshotIDLength), Time: oldTime, Tags: complete.Values()}
+	newest := Snapshot{ID: strings.Repeat("c", run.FullSnapshotIDLength), Time: newTime, Tags: complete.Values()}
+
+	found, err := NewestCompleteSnapshot([]Snapshot{olderFirst, olderSecond, newest}, primitiveRef)
+	if err != nil {
+		t.Fatalf("older tie with unique newest = %v", err)
+	}
+	if found.ID != newest.ID {
+		t.Fatalf("newest complete = %q, want %q", found.ID, newest.ID)
+	}
+
+	newestTie := newest
+	newestTie.ID = strings.Repeat("d", run.FullSnapshotIDLength)
+	if _, err := NewestCompleteSnapshot([]Snapshot{olderFirst, newest, newestTie}, primitiveRef); !errors.Is(err, ErrAmbiguousSnapshot) {
+		t.Fatalf("newest tie error = %v, want ErrAmbiguousSnapshot", err)
 	}
 }
 
