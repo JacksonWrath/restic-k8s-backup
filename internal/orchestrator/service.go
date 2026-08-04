@@ -176,6 +176,7 @@ func hasInspectionForPVC(name string, inspections []kube.ManagedInspection) bool
 	return false
 }
 func (o *Orchestrator) reconcileTerminalWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, workers []kube.ManagedWorker) error {
+	var alert error
 	for _, w := range workers {
 		if w.Identity.SourcePVC != pvc.Name || !w.Terminal {
 			continue
@@ -221,9 +222,10 @@ func (o *Orchestrator) reconcileTerminalWorker(ctx context.Context, pvc *corev1.
 		}
 		if !w.Succeeded {
 			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", w.Identity.Operation, "job", w.Job.Name)
+			alert = errors.Join(alert, fmt.Errorf("terminal %s worker %s failed", w.Identity.Operation, w.Job.Name))
 		}
 	}
-	return nil
+	return alert
 }
 func ptr(s string) *string { return &s }
 func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection, canCreate bool) (bool, error) {
@@ -281,7 +283,12 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return false, fmt.Errorf("repository has complete backup but PVC has no local baseline; use restore-only")
 	}
 	if result.Status == repository.InspectionRepositoryReadable && !result.NewestComplete.Found {
-		return false, fmt.Errorf("readable repository has no complete backup")
+		if current == "" {
+			return false, fmt.Errorf("readable repository has no complete backup")
+		}
+	}
+	if !canCreate {
+		return false, nil
 	}
 	policy, err := o.config.ResolveRetentionPolicy(fresh.Annotations)
 	if err != nil {
@@ -529,10 +536,11 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 	return err == nil, err
 }
 func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {
+	var all error
 	for _, n := range []string{resourceName("verify", id.SourcePVC, id.RunID), resourceName("clone", id.SourcePVC, id.RunID)} {
 		if err := o.kube.DeleteManagedPVC(ctx, ns, n, id); err != nil {
-			return err
+			all = errors.Join(all, err)
 		}
 	}
-	return o.kube.DeleteManagedVolumeSnapshot(ctx, ns, resourceName("snapshot", id.SourcePVC, id.RunID), id)
+	return errors.Join(all, o.kube.DeleteManagedVolumeSnapshot(ctx, ns, resourceName("snapshot", id.SourcePVC, id.RunID), id))
 }
