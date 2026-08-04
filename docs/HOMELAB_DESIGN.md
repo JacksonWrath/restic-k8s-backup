@@ -214,6 +214,30 @@ For each enabled PVC, the orchestrator examines local PVC milestones, the
 per-PVC repository, and any application-managed resources for the current or
 previous run.
 
+Repository facts needed before a mutating backup or restore worker can be
+created are obtained through a finite read-only inspection Job in the target
+namespace. The Job mounts only the namespace NFS repository PVC and Restic
+credential, with the repository mount read-only. It never mounts the source,
+clone, verification, or restore-target PVC and may run only non-mutating
+Restic inspection commands.
+
+An inspection Job uses the normal ephemeral labels with a fresh inspection
+run ID and the intended `backup` or `restore` operation. Inspection is a Job
+purpose, not a third operation or a new resource-kind label. Its bounded
+structured result distinguishes a genuinely absent repository from a readable
+repository and returns only the exact snapshot facts requested by the
+orchestrator: current-run state, the newest complete snapshot, or validation
+of one full snapshot ID. An existing repository that is unreadable,
+contradictory, ambiguous, or fails authentication is an error, never
+misclassified as absent.
+
+An active inspection Job is reattached and consumes one concurrency slot. An
+uncertain inspection reserves that slot. After its terminal result is
+consumed, its Job and Pod are deleted; it is not the retained most recent
+backup or restore worker. This short-lived preflight is the only application
+resource that may precede recording a new backup `current-run`, because it
+cannot create or change repository or source data.
+
 Before applying new-cluster baseline safety, it resolves any PVC
 `current-run`. If exactly one snapshot for that run has `backup-complete` and
 the expected source tags, the orchestrator finalizes that interrupted run and
@@ -262,8 +286,8 @@ There is no adoption or automatic-restore branch.
 
 ### 8.2 Snapshot and clone
 
-After baseline safety succeeds and before creating pipeline resources, the
-orchestrator records:
+After baseline safety succeeds and before creating a VolumeSnapshot, clone,
+verification PVC, or mutating backup worker, the orchestrator records:
 
 ```text
 backup.restic.io/current-run=<run-id>
@@ -418,7 +442,8 @@ The next orchestrator invocation handles prior Kubernetes work as follows:
   when the backup interval is due or the PVC carries a force-backup request.
 - A worker has a configurable active deadline. After it is terminal and no Pod
   remains active, it cannot reserve capacity or block later backups.
-- Only active workers consume the configured concurrency limit.
+- Only active workers and active read-only inspection Jobs consume the
+  configured concurrency limit.
 
 Redoing backup work is preferred to reconstructing a large intermediate state
 machine. Local-network bandwidth is not a reason to preserve incomplete work.
@@ -434,6 +459,11 @@ ordinary inspection. Immediately before a new worker of that operation is
 created, the prior completed Job and Pod are deleted. This applies equally to
 successful and failed workers and bounds retained Kubernetes history without
 using result-specific cleanup rules.
+
+Read-only inspection Jobs are preflight helpers rather than retained workers.
+They are deleted after their terminal result is consumed. If the orchestrator
+stops first, the next invocation reattaches an active inspection or consumes
+and deletes a terminal one using its exact managed identity.
 
 External log retention, rather than PVC annotations or indefinitely retained
 Kubernetes objects, is responsible for diagnostic history.
@@ -537,16 +567,17 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 - The Cron schedule is a polling cadence. It should be shorter than or equal
   to the backup interval; the difference bounds how late a due backup may
   start.
-- The orchestrator has a configurable maximum number of active PVC workers,
-  defaulting to one.
-- Before dispatch, it counts active workers carrying the stable installation
-  labels.
-- A PVC never has more than one active worker.
+- The orchestrator has a configurable maximum number of active PVC workers and
+  read-only inspection Jobs, defaulting to one.
+- Before dispatch, it counts active workers and inspections carrying the
+  stable installation labels.
+- A PVC never has more than one active worker or inspection Job.
 - Existing active workers are observed even if the configured limit has since
   been reduced.
-- Terminal workers do not consume capacity.
-- An API error that prevents proving whether a worker is active stops new
-  dispatch for the affected PVC without deleting uncertain work.
+- Existing active inspection Jobs are observed under the same rule.
+- Terminal workers and terminal inspections do not consume capacity.
+- An API error that prevents proving whether a worker or inspection is active
+  stops new dispatch for the affected PVC without deleting uncertain work.
 
 ## 15. Inspection and troubleshooting
 
@@ -568,6 +599,8 @@ messages, command output, or stack traces into Kubernetes annotations.
 
 - Restic passwords enter workers through Secret references, never command-line
   arguments or generated shell source.
+- Read-only inspection Jobs mount the NFS repository PVC read-only and cannot
+  mount a source, clone, verification, or restore-target PVC.
 - User-controlled annotation values are parsed and validated before they are
   used as names, paths, selectors, or Restic arguments.
 - Restore accepts only a full lowercase hexadecimal Restic snapshot ID.
@@ -599,6 +632,9 @@ Local tests must cover:
   restart of partial preparation.
 - Crash recovery after `backup-complete` is added but before the PVC milestone
   and current-run cleanup are patched.
+- Read-only repository inspection for absent, readable, unreadable, ambiguous,
+  current-run, newest-complete, and exact-ID cases; inspection must not issue
+  repository-mutating Restic commands.
 - Minimal PVC milestone patches.
 - Empty-only restore, default selection, exact-ID rollback, active-mount
   refusal, one-shot non-empty authorization, refusal after a partial restore
@@ -606,7 +642,8 @@ Local tests must cover:
 - Minimal NFS create-or-validate behavior and refusal of partial, unmanaged, or
   incompatible pairs.
 - Label-authorized explicit cleanup and repository-data preservation.
-- Concurrency and independent PVC failure isolation.
+- Concurrency, including active or uncertain inspection Jobs, and independent
+  PVC failure isolation.
 
 The integrated Kubernetes suite must run against a disposable dedicated minikube
 cluster. It verifies the supported product workflow from clean prerequisites;

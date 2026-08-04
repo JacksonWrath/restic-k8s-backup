@@ -146,8 +146,15 @@ The implementation tasks use these decisions without reopening them:
 - There is no resource-kind label. Kubernetes kind, the presence of `run-id`,
   and validated resource relationships distinguish workers, temporary
   resources, credentials, and stable NFS infrastructure.
-- `current-run` is written before backup resource creation. A replacement uses
-  a new run ID and atomically replaces the prior incomplete run ID.
+- A finite read-only inspection Job may run before a new backup `current-run`
+  is written. It uses a fresh run ID and the intended `backup` or `restore`
+  operation label, mounts only the credential and read-only NFS repository,
+  and is not a third operation or resource kind. It returns a bounded exact
+  repository summary, never mutates the repository, consumes capacity while
+  active or uncertain, and is deleted after its result is consumed.
+- `current-run` is written before creation of a VolumeSnapshot, clone,
+  verification PVC, or mutating backup worker. A replacement uses a new run ID
+  and atomically replaces the prior incomplete run ID.
 - The backup completion time is the Restic snapshot `time` read from the exact
   run-tagged snapshot after `backup-complete` is added. The worker returns that
   value as `backupCompletedAt`; crash recovery reads the same value from the
@@ -332,7 +339,8 @@ go vet ./...
 **Tasks:**
 
 1. Implement the backup worker and restore worker together. No later task owns
-   worker code in `internal/restic`.
+   worker code in `internal/restic`, except the explicitly approved S4R
+   remediation immediately below.
 2. Use Restic 0.18.1 from the combined image for deterministic integration
    tests. Add `make restic-integration`; it must execute the tests and fail when
    Docker, the image, or Restic is unavailable. It must never silently skip.
@@ -374,60 +382,166 @@ explicit parent selection, abandoned-candidate forgetting, retention
 filtering, exact restore, and content/tree comparison. Fake argv tests alone
 are insufficient for those boundaries.
 
+## 8.1. S4R — Add bounded read-only repository inspection
+
+**Owner:** One fresh remediation agent after S4. This is an approved correction
+to the missing S2/S3/S4 foundation slice. It is not part of S5 and does not
+authorize any other reopening of accepted task scope.
+
+**Reason:** S5 must inspect Restic before it can resolve `current-run`, apply
+baseline safety, or select a restore snapshot. S0 through S4 provide neither a
+bounded read-only inspection protocol nor an NFS-only inspection Job. The
+approved crash-recovery and restore contracts cannot be implemented safely by
+inferring repository state from Job status, logs, timestamps, or a missing
+worker result.
+
+**Files:**
+
+- Narrow shared inspection request/result types under `internal/run`,
+  `internal/repository`, or one new focused shared package, as required to
+  avoid package cycles
+- Exact snapshot lookup helpers in `internal/repository` and their tests
+- Read-only inspection implementation under `internal/restic` and its unit and
+  real-Restic integration tests
+- NFS-only inspection Job construction, observation, result reading, and
+  ownership validation under `internal/kube` and their tests
+- Existing Restic integration test assets and Makefile target only as needed
+
+**Tasks:**
+
+1. Define one versioned, bounded inspection request and result. The result must
+   fit Kubernetes' 4096-byte termination-message limit and must never return an
+   unbounded snapshot inventory.
+2. Bind every request and result to the inspection Job's run ID, intended
+   `backup` or `restore` operation, and exact per-PVC repository identity.
+   Inspection is an internal Job purpose; do not add an `inspect` operation,
+   resource-kind label, annotation protocol, ConfigMap, or repository marker.
+3. Support only the facts S5 requires: genuinely absent versus readable
+   repository; optional exact current-run state; the newest
+   `backup-complete` snapshot; and validation of one requested full snapshot
+   ID. Return full snapshot IDs and canonical Restic snapshot times.
+4. Validate all returned snapshots with the frozen cluster, namespace, PVC,
+   run-tag, `backup-complete`, and optional `verified` vocabulary. Missing
+   requested snapshots are explicit not-found results. Duplicate run matches,
+   equal-time newest-complete ties, malformed tags, foreign source identity,
+   and contradictory completion tags fail closed.
+5. Classify a repository as absent only when its canonical root/config is
+   genuinely absent and no contradictory repository contents exist. An
+   existing repository with an authentication, corruption, I/O, malformed,
+   or Restic listing failure is an inspection error and must never authorize
+   initialization or baseline adoption.
+6. Make inspection structurally read-only. It may list and validate snapshots
+   but must not call Restic backup, restore, init, unlock, tag, forget, prune,
+   or any other repository-mutating command. The Kubernetes Job mounts the NFS
+   PVC read-only and mounts no source, clone, verification, or restore-target
+   PVC.
+7. Add a concrete inspection Job facade rather than weakening backup/restore
+   volume validation. Give it the normal stable and ephemeral labels with a
+   fresh inspection run ID, source PVC, and intended operation. Keep
+   `activeDeadlineSeconds`, `backoffLimit: 0`, `restartPolicy: Never`, Secret
+   references, exact Job-UID Pod observation, termination-message handling,
+   collision refusal, and immutable configuration validation.
+8. Provide final library-level entrypoints and exact argument/environment
+   contracts that S5 can dispatch from the combined binary. Do not implement
+   the S5 orchestrator state machine or cut over
+   `cmd/backup-orchestrator/main.go` in this remediation.
+9. Preserve the accepted backup and restore worker behavior. Refactor shared
+   snapshot decoding only when it reduces duplication without broadening the
+   worker contract.
+10. Keep all old runtime symbols still needed for compilation and list them for
+    S5 deletion. Do not modify deployment, E2E harnesses, scenarios, fixtures,
+    or public operator documentation.
+11. Test bounded encoding and strict decoding, request/result identity,
+    exact-ID validation, absent versus unreadable classification, current-run
+    incomplete and complete states, tag-induced ID changes, newest-complete
+    selection, ambiguity, foreign or malformed tags, read-only argv, read-only
+    NFS mounts, exact Pod ownership, collisions, and active/terminal
+    observation.
+12. Extend `make restic-integration` with real Restic 0.18.1 coverage for an
+    absent repository, an initialized empty repository, incomplete and
+    complete current-run snapshots, newest-complete and exact-ID selection,
+    authentication/listing failure, tag-induced ID replacement, and successful
+    inspection when the repository is mounted read-only. The target must still
+    fail rather than skip when Docker, the image, or Restic is unavailable.
+
+**Focused verification:**
+
+```sh
+go test ./internal/run ./internal/repository ./internal/restic ./internal/kube
+make restic-integration
+go test ./...
+go vet ./...
+git diff --check
+```
+
+**Required handoff additions:** In addition to section 2.3, report the exact
+inspection request/result types, the final library entrypoint and worker
+argument/environment contract S5 must wire, the Kubernetes facade calls S5
+must use, and every deliberately retained old symbol S5 must delete. Any need
+for repository mutation, a third operation, a new durable state object, or a
+source/target PVC mount is a contract conflict and blocks S5.
+
 ## 9. S5 — Cut over the Go runtime and delete the old architecture
 
-**Owner:** One integration agent after S4. This is the only large runtime task.
+**Owner:** One integration agent after S4R. This is the only large runtime
+task.
 
 **Files:**
 
 - All of `internal/orchestrator`
 - `cmd/backup-orchestrator/main.go`
 - Obsolete files and tests in `internal/config`, `internal/repository`,
-  `internal/kube`, and `internal/restic` listed by S1 through S4
+  `internal/kube`, and `internal/restic` listed by S1 through S4R
 - Delete `internal/pipeline`
 - Delete `internal/repositorystate`
 
 **Tasks:**
 
-1. Wire the final configuration, run contract, repository helpers, Kubernetes
-   facade, and both workers.
+1. Wire the final configuration, run contract, repository helpers, read-only
+   inspection capability, Kubernetes facade, and both mutating workers.
 2. Discover enabled PVCs, resolve per-PVC policy, inventory active workers
    before dispatch, and continue independent PVCs after one fails.
-3. Count all active managed backup and restore workers, including work for a
-   disabled or missing source PVC. Terminal workers do not consume capacity;
-   uncertain observation reserves it.
-4. For backup, resolve current work before baseline and due checks. Due-ness is
+3. Count all active managed backup and restore workers and read-only inspection
+   Jobs, including work for a disabled or missing source PVC. Terminal workers
+   do not consume capacity; uncertain observation reserves it.
+4. Reattach an exact active inspection Job or consume and delete its terminal
+   result before creating another. Create a fresh inspection only when
+   capacity is available. Use its exact bounded result for current-run,
+   baseline, and restore-selection decisions; never infer those facts from Job
+   status, logs, Kubernetes timestamps, or a missing worker result.
+5. For backup, resolve current work before baseline and due checks. Due-ness is
    based on no prior success, the global interval from exact snapshot
    completion time, or one-shot force authorization.
-5. Atomically persist a new `current-run` before resource creation and consume
+6. Atomically persist a new `current-run` before creating a VolumeSnapshot,
+   clone, verification PVC, or mutating backup worker, and consume
    `force-backup` in the same patch. A failed or partial run is cleaned and
    replaced once per PVC per invocation with a new run ID.
-6. Enforce the absent-repository/no-local-baseline and
+7. Enforce the absent-repository/no-local-baseline and
    complete-repository/local-baseline rules. Never adopt or automatically
    restore.
-7. Prepare snapshot, clone, optional verification PVC, and one backup worker;
+8. Prepare snapshot, clone, optional verification PVC, and one backup worker;
    reattach active work and finalize terminal work.
-8. Project only achieved milestones. Finalize backup success even when a later
+9. Project only achieved milestones. Finalize backup success even when a later
    component failed, and use the exact snapshot completion time from the result
    or exact run snapshot.
-9. Always delete terminal-run temporary snapshot and PVC artifacts. Retain the
+10. Always delete terminal-run temporary snapshot and PVC artifacts. Retain the
    latest terminal Job/Pod until immediately before its replacement.
-10. In restore-only mode, select newest complete by default or validate one full
+11. In restore-only mode, select newest complete by default or validate one full
     ID override, refuse active mounts, and require an empty target unless the
     one-shot non-empty authorization is present.
-11. Consume a present non-empty authorization before Restore Job creation,
+12. Consume a present non-empty authorization before Restore Job creation,
     even if the target is currently empty. A failed patch starts no Job; a
     failed restore requires the operator to add authorization again.
-12. Restore the exact ID, project a successful restore baseline, and clear the
+13. Restore the exact ID, project a successful restore baseline, and clear the
     optional snapshot override after successful projection.
-13. Wire explicit managed-resource cleanup as its own finite mode.
-14. Remove dry-run and every obsolete repository-state, bootstrap, automatic
+14. Wire explicit managed-resource cleanup as its own finite mode.
+15. Remove dry-run and every obsolete repository-state, bootstrap, automatic
     restore, explicit retention-maintenance, canonical request, generic attempt,
     compatibility, fault-injection, legacy metadata, and phase-model path.
-15. Remove `JOB_NAME` as application identity and keep finite execution, signal
+16. Remove `JOB_NAME` as application identity and keep finite execution, signal
     handling, concise logging, Kubernetes client creation, and aggregate exit
     status.
-16. Delete obsolete production files and their tests in this same task. Do not
+17. Delete obsolete production files and their tests in this same task. Do not
     keep compile shims, dead exports, or ignored compatibility tests.
 
 **Focused verification:**
@@ -574,10 +688,11 @@ diagnosing or closing this plan.
 | 3 | S2 repository | Repository agent | S1 checks pass |
 | 4 | S3 Kubernetes | Kubernetes agent | S2 checks pass |
 | 5 | S4 Restic workers | Restic agent | S3 checks pass |
-| 6 | S5 runtime cutover | Integration agent | S4 and real-Restic checks pass |
-| 7 | S6 deployment/RBAC | Deployment agent | Repository-wide Go checks pass |
-| 8 | S7 documentation | Documentation agent | Runtime, CLI, and render names are stable |
-| 9 | S8 final verification | Verification agent | Documentation sweep passes |
+| 6 | S4R read-only inspection | Remediation agent | S4 checks pass and S4R amendment is committed |
+| 7 | S5 runtime cutover | Integration agent | S4R focused, real-Restic, and repository-wide checks pass |
+| 8 | S6 deployment/RBAC | Deployment agent | Repository-wide Go checks pass |
+| 9 | S7 documentation | Documentation agent | Runtime, CLI, and render names are stable |
+| 10 | S8 final verification | Verification agent | Documentation sweep passes |
 
 There is no concurrency wave and no parallel exception.
 
@@ -594,6 +709,9 @@ The simplification is complete when:
 - No custom repository metadata, locking, adoption, automatic restore,
   compatibility, or dry-run path remains.
 - Failed or incomplete work cannot block later scheduled backups indefinitely.
+- Read-only repository inspection safely distinguishes absence from failure and
+  supplies exact current-run and restore-selection facts without adding a
+  third operation or repository-side state.
 - Backup due-ness uses the exact Restic snapshot time, not CronJob identity or
   delayed finalization time.
 - Manual CronJob-derived Jobs perform ordinary due/force polling.
