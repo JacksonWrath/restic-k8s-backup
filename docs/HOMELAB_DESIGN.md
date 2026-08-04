@@ -1,5 +1,7 @@
 # Homelab Kubernetes PVC Backup Design
 
+**Status:** Approved target behavioral contract for the homelab clean cutover.
+
 ## 1. Purpose
 
 This application backs up selected Kubernetes PersistentVolumeClaims (PVCs)

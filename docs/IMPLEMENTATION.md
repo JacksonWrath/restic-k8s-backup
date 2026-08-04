@@ -1,10 +1,13 @@
 # Implementation Guide: Restic K8s Backup
 
-This guide details the codebase structure, Go orchestrator CLI design, Kubernetes manifest setup via Jsonnet, and operation procedures (initialization and restoration) for the **restic-k8s-backup** application.
+This guide details the pre-cutover codebase structure, Go orchestrator CLI
+design, Kubernetes manifest setup via Jsonnet, and operation procedures for the
+implementation that is being replaced.
 
-The approved behavioral contract is maintained in [DESIGN.md](DESIGN.md), and
-the current verification procedures are maintained in
-[TESTING.md](TESTING.md).
+**Transition notice:** This file is a non-authoritative map of current code.
+Use [HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) as the approved target contract and
+[HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md) as the ordered
+runtime workstream. Task S7 will rewrite this guide for the simplified runtime.
 
 Ordered, behavior-preserving simplification work is tracked in
 [CLEANUP_IMPLEMENTATION_PLAN.md](CLEANUP_IMPLEMENTATION_PLAN.md). Design ideas

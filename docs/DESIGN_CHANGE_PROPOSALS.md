@@ -7,9 +7,10 @@ simplification review. These proposals are **not approved behavior** and are
 not part of the ordered implementation work in
 [CLEANUP_IMPLEMENTATION_PLAN.md](CLEANUP_IMPLEMENTATION_PLAN.md).
 
-[DESIGN.md](DESIGN.md) remains the authoritative behavioral contract. Do not
-implement a proposal from this document until its decision points, migration
-strategy, documentation changes, and verification requirements are approved.
+This is a historical pre-cutover document. It is not an approved source for
+new work. [HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) is the approved target
+contract, and [HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md)
+defines the clean cutover that supersedes these proposals.
 
 The separately approved repository-durable recovery direction is tracked in
 [REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md). It
@@ -276,4 +277,3 @@ the canonical state/contract model instead of creating a second resource graph.
   mount it.
 - Proof that shared credentials and NFS resources remain while any dependent
   work is active or unproven.
-

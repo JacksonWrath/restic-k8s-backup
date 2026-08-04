@@ -2,12 +2,11 @@
 
 ## Purpose and status
 
-This audit reviews the unimplemented portions of the repository-durable
-recovery plan after the retention-ledger remediation. It covers Phase 4
-destructive retention, Phase 5 exact committed recovery, and Phase 6 integrated
-verification. The approved decisions are incorporated into
-[DESIGN.md](DESIGN.md) and the executable phase gates are incorporated into
-[REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
+This audit reviews the unimplemented portions of the old repository-durable
+recovery plan after the retention-ledger remediation. It is historical
+pre-cutover context, not authority for new work. The approved target is now
+[HOMELAB_DESIGN.md](HOMELAB_DESIGN.md), executed through
+[HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md).
 
 **Status: Complete.** No implementation-significant decision remains open in
 Phases 4 through 6. The phases remain unimplemented and retain their existing

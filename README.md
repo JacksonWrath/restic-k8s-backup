@@ -13,10 +13,15 @@ Kubernetes PVCs. It snapshots selected volumes, mounts read-only clones in
 temporary Restic Jobs, writes isolated repositories to an NFS share, and can
 periodically restore and compare the exact snapshot it just created.
 
-The approved behavioral contract is [docs/DESIGN.md](docs/DESIGN.md).
-[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) describes the current code and
-operational mechanics, and [docs/TESTING.md](docs/TESTING.md) is the
-authoritative verification guide.
+The approved target contract is
+[docs/HOMELAB_DESIGN.md](docs/HOMELAB_DESIGN.md). The ordered runtime cutover is
+in [docs/HOMELAB_SIMPLIFICATION_PLAN.md](docs/HOMELAB_SIMPLIFICATION_PLAN.md),
+and the later E2E replacement is in
+[docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md](docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md).
+Until those cutovers refresh the public documentation, `docs/DESIGN.md`,
+`docs/IMPLEMENTATION.md`, `docs/TESTING.md`, and the remaining AI-authored
+content below describe the pre-cutover system and are not authoritative when
+they conflict with the homelab documents.
 
 ## Scope
 
@@ -143,9 +148,10 @@ Explicit cleanup is a separate maintenance operation. Run the orchestrator
 image as a one-off Job with `--cleanup-managed-resources`, optionally
 `--namespace=<target>`, and the same NFS server, path, subpath, and CSI-driver
 settings used for deployment. Review its logs before resuming scheduled work.
-The detailed safety and ordering rules are in
-[docs/DESIGN.md](docs/DESIGN.md), while exact flags are in
-[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
+The target safety and ordering rules are in
+[docs/HOMELAB_DESIGN.md](docs/HOMELAB_DESIGN.md). The current flags described
+below and in `docs/IMPLEMENTATION.md` are transitional until the runtime plan
+completes.
 
 To run retention without creating a backup, start the same image as a finite
 one-off workload with
@@ -166,12 +172,14 @@ go vet ./...
 go test -race ./...
 ```
 
-Use `make e2e` for the integrated minikube suite. Setup, rendering, fixtures,
-scenario coverage, and debugging instructions live in
-[docs/TESTING.md](docs/TESTING.md).
+Do not use the current `make e2e` suite as an acceptance gate; it describes the
+obsolete architecture. Its side-by-side replacement and final cutover are
+defined in
+[docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md](docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md).
 
 Additional references:
 
-- [Approved architecture and behavior](docs/DESIGN.md)
-- [Implementation and operations](docs/IMPLEMENTATION.md)
-- [Testing guide](docs/TESTING.md)
+- [Approved target architecture and behavior](docs/HOMELAB_DESIGN.md)
+- [Runtime simplification plan](docs/HOMELAB_SIMPLIFICATION_PLAN.md)
+- [E2E simplification plan](docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md)
+- [Pre-cutover implementation map](docs/IMPLEMENTATION.md)

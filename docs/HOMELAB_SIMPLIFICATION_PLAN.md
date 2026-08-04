@@ -1,5 +1,8 @@
 # Homelab Simplification Execution Plan
 
+**Status:** Approved and not started. Begin with S0 after the coordinator
+preflight in section 2.1.
+
 ## 1. Objective
 
 Reshape the repository around the behavioral contract in
@@ -28,7 +31,9 @@ its implementation context is isolated from the main coordination thread, but
 never run two implementation agents at the same time.
 
 - Create every task agent with the `gpt-5.6-terra` model and high reasoning
-  effort.
+  effort. Spawn it with `fork_turns="none"` so the model override is valid and
+  the agent receives only the repository documents named below rather than the
+  coordinator's conversation history.
 - Never assign one sub-agent to more than one task. A task agent may receive
   follow-up instructions only while completing its current task; after its
   handoff is accepted, do not reuse it for implementation, review, remediation,
@@ -44,12 +49,31 @@ The main thread remains the coordinator. It reviews each diff, verifies the
 handoff, and dispatches the next task. It does not carry implementation detail
 between agents unless that detail changes a frozen contract.
 
-Before dispatching S0, the coordinator must update `AGENTS.md` so it names
-`docs/HOMELAB_DESIGN.md` as the approved target contract for this cutover while
-`docs/DESIGN.md` continues to describe the pre-cutover implementation. Without
-that explicit guidance, an implementation agent must stop when the two designs
-conflict. S7 removes the temporary distinction by promoting the homelab design
-to `docs/DESIGN.md`.
+Before dispatching S0, record the baseline commit and require a clean worktree.
+Commit the approved design, plan, and documentation-authority changes together
+before implementation so later task diffs and handoffs have an unambiguous
+baseline. If unrelated intentional changes must remain, record their exact
+paths and keep every task agent from modifying them.
+
+Run this baseline gate before S0 and stop on any failure:
+
+```sh
+go test ./...
+go vet ./...
+git diff --check
+```
+
+Do not add an E2E baseline run.
+
+Before dispatching S0, the coordinator must verify that `AGENTS.md` names
+`docs/HOMELAB_DESIGN.md` as the approved target contract for this cutover and
+explicitly marks the current `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, and
+`docs/TESTING.md` as non-authoritative pre-cutover descriptions. This guidance
+was added when the plan was finalized; if it is missing or stale, restore it
+before implementation begins. Without that explicit precedence, an
+implementation agent must stop when the old and new documents conflict. S7
+removes the temporary distinction by promoting the homelab design to
+`docs/DESIGN.md` and refreshing the other public documentation.
 
 ### 2.2 Keep every handoff buildable
 
@@ -481,15 +505,19 @@ go vet ./...
 
 1. Preserve every section explicitly marked as a human comment.
 2. Promote the finalized homelab design to `docs/DESIGN.md` and update
-   repository guidance to name it as the approved behavioral contract. Do not
-   leave two competing design specifications.
+   repository guidance to name it as the approved behavioral contract. Replace
+   the transitional authority section in `AGENTS.md`; do not leave two
+   competing design specifications or a pointer that still treats the
+   pre-cutover documents as normative.
 3. Describe only normal backup, restore-only, and explicit cleanup workflows.
 4. Document final package boundaries, flags, annotations, scheduling, status,
    one-shot restore authorization, and exact snapshot completion time.
-5. Document the Docker-backed Restic integration target. Replace active E2E
-   instructions with a short warning that E2E validation is deferred to
-   `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md`; do not design, repair, or run the
-   E2E suite in this task.
+5. Document the Docker-backed Restic integration target. Rewrite the local
+   verification sections of `docs/TESTING.md` for the simplified runtime, then
+   replace its obsolete active E2E instructions with a short warning that E2E
+   validation is deferred to `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md`. Update
+   the E2E guidance in `AGENTS.md` with the same stop boundary; do not design,
+   repair, or run the E2E suite in this task.
 6. Replace recovery guidance with recreate PVCs, deploy restore-only, select
    newest complete or one full ID, require empty targets unless deliberately
    authorized, and return to normal mode after successful baselines.
@@ -503,7 +531,7 @@ go vet ./...
 
 ```sh
 rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|bootstrap-probe|repository-scope|restore-request-id|retention-maintenance|dry-run|stale claim|adopt' \
-  README.md docs
+  AGENTS.md README.md docs
 ```
 
 Any remaining match must be an intentional statement that the behavior is
@@ -530,7 +558,7 @@ Finally sweep removed runtime concepts:
 
 ```sh
 rg -n 'HEAD\.json|commitSha256|maintenanceId|writer\.lock|repository-state|repository-scope|bootstrap-probe|bootstrap-restore|restore-request-id|retention-maintenance|NeedsAttention|dry-run' \
-  cmd internal jsonnet README.md docs
+  AGENTS.md cmd internal jsonnet README.md docs
 ```
 
 Review every match. If a focused gate fails, return the exact failure to the

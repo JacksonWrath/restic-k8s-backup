@@ -4,9 +4,12 @@ This document defines the architectural design of the **restic-k8s-backup**
 application—a lightweight, highly resilient, and declarative backup
 orchestrator for personal Kubernetes clusters with CSI snapshot support.
 
-This document is the approved behavioral contract. The current code boundaries
-and operational details are described in [IMPLEMENTATION.md](IMPLEMENTATION.md),
-and the verification procedures are maintained in [TESTING.md](TESTING.md).
+**Pre-cutover notice:** This document describes the implementation being
+replaced and is not the approved target contract. Use
+[HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) as the approved behavioral contract and
+[HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md) for the
+ordered cutover. Task S7 will replace this document with the finalized homelab
+design and refresh the implementation and testing guides.
 
 ---
 

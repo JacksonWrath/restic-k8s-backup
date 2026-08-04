@@ -13,11 +13,10 @@ Phase 6 exact-HEAD recovery.
 **Status: Complete.** All remediation acceptance criteria and verification
 gates passed on 2026-08-02.
 
-The approved behavioral contract remains
-[DESIGN.md](DESIGN.md). The broader rollout remains
-[REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
-This document is an implementation repair plan, not approval to change either
-contract.
+This is a completed historical pre-cutover plan. It is not authority for new
+work. [HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) is the approved target contract,
+and [HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md) supersedes
+the old phase rollout.
 
 ## Findings being remediated
 

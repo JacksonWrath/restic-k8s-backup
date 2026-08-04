@@ -1,8 +1,17 @@
 # Local and Minikube Testing Guide
 
-This guide describes the current local checks and integrated minikube suite for
-`restic-k8s-backup`. The minikube assets live under
-[`jsonnet/environments/minikube`](../jsonnet/environments/minikube).
+**Pre-cutover notice:** This guide describes tests and a minikube suite for the
+implementation being replaced. It is not an active acceptance guide. Do not
+run the current E2E suite or use its failures to drive production changes.
+
+The runtime documentation task S7 will rewrite the local verification sections
+for the simplified implementation and leave E2E explicitly deferred. The
+separate [homelab E2E simplification plan](HOMELAB_E2E_SIMPLIFICATION_PLAN.md)
+then builds a side-by-side four-scenario replacement; its E4 cutover rewrites
+the E2E sections of this guide before `make e2e` becomes authoritative again.
+
+The historical material below remains only as a map of pre-cutover tests and
+assets.
 
 ## 1. Local Verification
 

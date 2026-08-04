@@ -12,12 +12,10 @@ schemas must be preserved.
 repository-state helper boundary, compatibility removal, and closeout evidence
 are complete. Phase 4 is unblocked but remains separate implementation work.
 
-The approved behavioral contract remains [DESIGN.md](DESIGN.md). The rollout
-plan remains
-[REPOSITORY_DURABLE_RECOVERY_PLAN.md](REPOSITORY_DURABLE_RECOVERY_PLAN.md).
-Those documents must be corrected by this remediation before implementation
-resumes; the contradictory retention text in the current design is not an
-implementation specification.
+This is a completed historical pre-cutover plan. It is not authority for new
+work. [HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) is the approved target contract,
+and [HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md) supersedes
+the old durable-recovery rollout.
 
 ## Why remediation is required
 

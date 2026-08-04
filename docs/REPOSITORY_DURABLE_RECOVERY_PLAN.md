@@ -2,11 +2,11 @@
 
 ## Purpose and approval status
 
-This document turns the approved repository-durable recovery contract in
-[DESIGN.md](DESIGN.md) into an ordered implementation and verification plan.
-The objective is to make complete-cluster recovery select one exact accepted
-Restic snapshot from durable v2 repository metadata rather than source-PVC
-annotations, time, filenames, logs, or raw Restic `latest`.
+This is a historical pre-cutover implementation plan and is not authority for
+new work. [HOMELAB_DESIGN.md](HOMELAB_DESIGN.md) is the approved target
+contract, and [HOMELAB_SIMPLIFICATION_PLAN.md](HOMELAB_SIMPLIFICATION_PLAN.md)
+defines the clean cutover that supersedes this repository-durable recovery
+architecture.
 
 The direction was approved on 2026-08-02. The project is pre-release and has no
 repository-format backward-compatibility requirement. Old flat repositories,
