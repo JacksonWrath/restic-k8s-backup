@@ -1,0 +1,229 @@
+//go:build resticintegration
+
+package restic
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
+)
+
+// The real-Restic gate deliberately uses a Docker volume instead of a host
+// bind mount. That exercises the exact binary from the combined image while
+// avoiding Docker Desktop file-sharing behavior becoming an accidental source
+// of Restic exit status 3.
+func TestRealResticWorkers(t *testing.T) {
+	image := requiredIntegrationImage(t)
+	restic := newDockerVolume(t, image)
+	ctx := context.Background()
+	ref := workerRepository(t)
+	firstRun := workerRun(t, "20260804t010203.000000000z-1111111111111111")
+	secondRun := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	abandonedRun := workerRun(t, "20260804t030405.000000000z-3333333333333333")
+
+	restic.shell(t, ctx, "mkdir -p /work/repository /work/clone/nested/empty; printf 'real restic contents\\n' > /work/clone/nested/payload.txt; ln -s nested/payload.txt /work/clone/payload-link")
+	restic.run(t, ctx, "-r", "/work/repository", "init", "--json")
+
+	firstCandidate := restic.backup(t, ctx, ref, firstRun, "", false)
+	firstComplete := restic.tag(t, ctx, ref, firstRun, firstCandidate.ID, repository.BackupCompleteTag)
+	if firstComplete.Time.IsZero() {
+		t.Fatal("completed snapshot has no exact Restic time")
+	}
+	restic.run(t, ctx, "-r", "/work/repository", "restore", firstComplete.ID, "--target", "/work/verify")
+	restic.shell(t, ctx, "diff -r /work/clone /work/verify/work/clone")
+	firstVerified := restic.tag(t, ctx, ref, firstRun, firstComplete.ID, repository.VerifiedTag)
+	if firstVerified.ID == firstComplete.ID {
+		t.Fatal("Restic tag addition did not change the snapshot ID")
+	}
+	if tags, err := repository.ValidateProjectOwnedSnapshot(firstVerified, ref); err != nil || !tags.BackupComplete || !tags.Verified {
+		t.Fatalf("verified snapshot tags = %#v, %v; want completed verified tags", tags, err)
+	}
+	if timestamp(firstVerified.Time) != firstVerified.Time.UTC().Format(time.RFC3339Nano) {
+		t.Fatal("snapshot time is not suitable for backupCompletedAt")
+	}
+
+	// The stable run tag is the only locator across tag-induced ID changes.
+	withoutVerified := restic.tagRemove(t, ctx, ref, firstRun, firstVerified.ID, repository.VerifiedTag)
+	if withoutVerified.ID == firstVerified.ID {
+		t.Fatal("Restic tag removal did not change the snapshot ID")
+	}
+	firstVerified = restic.tag(t, ctx, ref, firstRun, withoutVerified.ID, repository.VerifiedTag)
+
+	abandoned := restic.backup(t, ctx, ref, abandonedRun, "", false)
+	if tags, err := repository.ValidateProjectOwnedSnapshot(abandoned, ref); err != nil || tags.BackupComplete {
+		t.Fatalf("abandoned candidate tags = %#v, %v; want incomplete candidate", tags, err)
+	}
+	// Candidate cleanup is exact forget only. It deliberately does not include
+	// --prune, so Restic reclaims data at the ordinary later prune cadence.
+	restic.run(t, ctx, "-r", "/work/repository", "forget", abandoned.ID)
+	if _, err := restic.snapshotByRun(ctx, ref, abandonedRun); !errors.Is(err, repository.ErrSnapshotNotFound) {
+		t.Fatalf("abandoned candidate remains after exact forget: %v", err)
+	}
+
+	secondCandidate := restic.backup(t, ctx, ref, secondRun, firstVerified.ID, false)
+	if parent := restic.parent(t, ctx, secondCandidate.ID); parent != firstVerified.ID {
+		t.Fatalf("backup parent = %q, want exact current completed ID %q", parent, firstVerified.ID)
+	}
+	secondComplete := restic.tag(t, ctx, ref, secondRun, secondCandidate.ID, repository.BackupCompleteTag)
+	// Retention selects complete snapshots only, preserves the current run, and
+	// has no verified grouping. An incomplete candidate must survive this step.
+	retainedCandidate := restic.backup(t, ctx, ref, workerRun(t, "20260804t040506.000000000z-4444444444444444"), "", false)
+	retention, err := repository.RetentionArguments(mustPolicy(t, 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	retention = append(retention, "--keep-tag", "run:"+string(secondRun))
+	restic.run(t, ctx, append([]string{"-r", "/work/repository", "forget"}, retention...)...)
+	retainedTags, err := repository.ValidateProjectOwnedSnapshot(retainedCandidate, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restic.snapshotByRun(ctx, ref, retainedTags.RunID); err != nil {
+		t.Fatalf("retention selected incomplete candidate despite backup-complete filter: %v", err)
+	}
+
+	restic.run(t, ctx, "-r", "/work/repository", "prune")
+	restic.run(t, ctx, "-r", "/work/repository", "restore", secondComplete.ID, "--target", "/work/restored")
+	restic.shell(t, ctx, "diff -r /work/clone /work/restored/work/clone")
+}
+
+func TestRealResticExitThree(t *testing.T) {
+	restic := newDockerVolume(t, requiredIntegrationImage(t))
+	ctx := context.Background()
+	restic.shell(t, ctx, "mkdir -p /work/repository")
+	restic.run(t, ctx, "-r", "/work/repository", "init")
+	_, err := restic.output(ctx, "-r", "/work/repository", "backup", "/proc/1/mem")
+	if err == nil {
+		t.Fatal("real Restic unreadable-file backup unexpectedly succeeded; exit status 3 is required coverage")
+	}
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 3 {
+		t.Fatalf("real Restic unreadable-file backup error = %v; want exit status 3", err)
+	}
+}
+
+type dockerVolume struct {
+	image string
+	name  string
+}
+
+func newDockerVolume(t *testing.T, image string) dockerVolume {
+	t.Helper()
+	name := fmt.Sprintf("restic-s4-%d", time.Now().UnixNano())
+	if output, err := exec.Command("docker", "volume", "create", name).CombinedOutput(); err != nil {
+		t.Fatalf("create Docker integration volume: %v: %s", err, output)
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "volume", "rm", "-f", name).Run() })
+	return dockerVolume{image: image, name: name}
+}
+
+func (volume dockerVolume) run(t *testing.T, ctx context.Context, arguments ...string) []byte {
+	t.Helper()
+	output, err := volume.output(ctx, arguments...)
+	if err != nil {
+		t.Fatalf("run real Restic %q: %v: %s", arguments, err, output)
+	}
+	return output
+}
+
+func (volume dockerVolume) output(ctx context.Context, arguments ...string) ([]byte, error) {
+	command := []string{"run", "--rm", "--entrypoint", "/usr/local/bin/restic", "-e", "RESTIC_PASSWORD=integration-password", "-v", volume.name + ":/work", volume.image}
+	command = append(command, arguments...)
+	return exec.CommandContext(ctx, "docker", command...).CombinedOutput()
+}
+
+func (volume dockerVolume) shell(t *testing.T, ctx context.Context, script string) {
+	t.Helper()
+	command := []string{"run", "--rm", "--entrypoint", "/bin/sh", "-e", "RESTIC_PASSWORD=integration-password", "-v", volume.name + ":/work", volume.image, "-ec", script}
+	output, err := exec.CommandContext(ctx, "docker", command...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run Docker integration fixture: %v: %s", err, output)
+	}
+}
+
+func (volume dockerVolume) backup(t *testing.T, ctx context.Context, ref repository.RepositoryRef, id run.ID, parent string, complete bool) repository.Snapshot {
+	t.Helper()
+	tags, err := repository.BuildSnapshotTags(ref, id, complete, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arguments := []string{"-r", "/work/repository", "backup", "--json"}
+	for _, tag := range tags.Values() {
+		arguments = append(arguments, "--tag", tag)
+	}
+	if parent != "" {
+		arguments = append(arguments, "--parent", parent)
+	}
+	arguments = append(arguments, "/work/clone")
+	volume.run(t, ctx, arguments...)
+	snapshot, err := volume.snapshotByRun(ctx, ref, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func (volume dockerVolume) tag(t *testing.T, ctx context.Context, ref repository.RepositoryRef, id run.ID, snapshotID, tag string) repository.Snapshot {
+	t.Helper()
+	volume.run(t, ctx, "-r", "/work/repository", "tag", "--add", tag, snapshotID)
+	snapshot, err := volume.snapshotByRun(ctx, ref, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func (volume dockerVolume) tagRemove(t *testing.T, ctx context.Context, ref repository.RepositoryRef, id run.ID, snapshotID, tag string) repository.Snapshot {
+	t.Helper()
+	volume.run(t, ctx, "-r", "/work/repository", "tag", "--remove", tag, snapshotID)
+	snapshot, err := volume.snapshotByRun(ctx, ref, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func (volume dockerVolume) snapshotByRun(ctx context.Context, ref repository.RepositoryRef, id run.ID) (repository.Snapshot, error) {
+	output, err := volume.output(ctx, "-r", "/work/repository", "snapshots", "--json")
+	if err != nil {
+		return repository.Snapshot{}, err
+	}
+	var snapshots []repository.Snapshot
+	if err := json.Unmarshal(output, &snapshots); err != nil {
+		return repository.Snapshot{}, err
+	}
+	return repository.FindSnapshotByRun(snapshots, ref, id)
+}
+
+func (volume dockerVolume) parent(t *testing.T, ctx context.Context, id string) string {
+	t.Helper()
+	output := volume.run(t, ctx, "-r", "/work/repository", "snapshots", "--json", id)
+	var snapshots []struct {
+		ID     string `json:"id"`
+		Parent string `json:"parent"`
+	}
+	if err := json.Unmarshal(output, &snapshots); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].ID != id {
+		t.Fatalf("snapshot parent lookup = %#v, want exact snapshot %s", snapshots, id)
+	}
+	return snapshots[0].Parent
+}
+
+func requiredIntegrationImage(t *testing.T) string {
+	t.Helper()
+	image := os.Getenv("RESTIC_INTEGRATION_IMAGE")
+	if image == "" {
+		t.Fatal("RESTIC_INTEGRATION_IMAGE is required; run make restic-integration")
+	}
+	return image
+}

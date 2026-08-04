@@ -1,0 +1,462 @@
+package restic
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
+)
+
+// Command runs one Restic command. Implementations must pass only structured
+// arguments; worker inputs never become shell source.
+type Command interface {
+	Run(context.Context, ...string) ([]byte, error)
+}
+
+// ExecCommand invokes the Restic binary installed in the combined worker
+// image. Environment is intentionally supplied separately from arguments so
+// RESTIC_PASSWORD is never exposed in an argv list.
+type ExecCommand struct {
+	Binary string
+	Env    []string
+}
+
+func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, error) {
+	binary := command.Binary
+	if binary == "" {
+		binary = "restic"
+	}
+	process := exec.CommandContext(ctx, binary, args...)
+	if command.Env != nil {
+		process.Env = append([]string(nil), command.Env...)
+	}
+	output, err := process.CombinedOutput()
+	if err != nil {
+		return output, fmt.Errorf("restic %s: %w", args[0], err)
+	}
+	return output, nil
+}
+
+const DefaultLockCleanupTimeout = time.Minute
+
+// Worker owns one serial Restic invocation. The orchestrator proves that no
+// older worker is active before constructing it; this worker never attempts to
+// infer Kubernetes activity from repository contents.
+type Worker struct {
+	Restic             Command
+	TerminationLog     io.Writer
+	Now                func() time.Time
+	LockCleanupTimeout time.Duration
+}
+
+// BackupInput contains only already validated orchestration decisions. In
+// particular, the current-run and baseline checks belong to the orchestrator,
+// while the worker owns exact Restic identities and data-path work.
+type BackupInput struct {
+	Repository          repository.RepositoryRef
+	MountRoot           string
+	ClonePath           string
+	VerificationPath    string
+	RunID               run.ID
+	ActiveRuns          map[run.ID]struct{}
+	InitializeIfMissing bool
+	VerificationDue     bool
+	RetentionPolicy     run.RetentionPolicy
+	PruneDue            bool
+}
+
+// RestoreInput accepts only an exact snapshot ID selected and validated by the
+// orchestrator. It deliberately provides no latest or prefix selector.
+type RestoreInput struct {
+	Repository repository.RepositoryRef
+	MountRoot  string
+	TargetPath string
+	RunID      run.ID
+	SnapshotID string
+}
+
+// RunBackup executes backup, optional verification, retention, and due prune
+// in one serial worker. It writes the strongest valid result even if a later
+// component fails, then returns a non-nil error for any unsuccessful outcome.
+func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result run.Result, returned error) {
+	result = newResult(input.RunID, run.OperationBackup)
+	defer func() {
+		if err := worker.writeResult(result); err != nil && returned == nil {
+			returned = err
+		}
+	}()
+
+	if err := worker.validateBackupInput(input); err != nil {
+		return worker.fail(&result, err)
+	}
+	repositoryPath, err := input.Repository.Root(input.MountRoot)
+	if err != nil {
+		return worker.fail(&result, err)
+	}
+
+	snapshots, err := worker.snapshots(ctx, repositoryPath)
+	if err != nil {
+		if !input.InitializeIfMissing {
+			return worker.fail(&result, fmt.Errorf("open repository: %w", err))
+		}
+		if _, initErr := worker.command().Run(ctx, "-r", repositoryPath, "init", "--json"); initErr != nil {
+			return worker.fail(&result, fmt.Errorf("initialize absent repository: %w", initErr))
+		}
+		snapshots, err = worker.snapshots(ctx, repositoryPath)
+		if err != nil {
+			return worker.fail(&result, fmt.Errorf("list initialized repository snapshots: %w", err))
+		}
+	}
+
+	lockContext, cancel := context.WithTimeout(ctx, worker.lockCleanupTimeout())
+	_, err = worker.command().Run(lockContext, "-r", repositoryPath, "unlock")
+	cancel()
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("remove stale Restic locks: %w", err))
+	}
+
+	abandoned, err := repository.AbandonedCandidates(snapshots, input.Repository, input.ActiveRuns)
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("identify abandoned candidates: %w", err))
+	}
+	for _, candidate := range abandoned {
+		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "forget", candidate.ID); err != nil {
+			return worker.fail(&result, fmt.Errorf("forget abandoned candidate %s: %w", candidate.ID, err))
+		}
+	}
+
+	parent, err := repository.NewestCompleteSnapshot(snapshots, input.Repository)
+	if err != nil && !errors.Is(err, repository.ErrSnapshotNotFound) {
+		return worker.fail(&result, fmt.Errorf("resolve complete backup parent: %w", err))
+	}
+	tags, err := repository.BuildSnapshotTags(input.Repository, input.RunID, false, false)
+	if err != nil {
+		return worker.fail(&result, err)
+	}
+	arguments := []string{"-r", repositoryPath, "backup", "--json"}
+	for _, tag := range tags.Values() {
+		arguments = append(arguments, "--tag", tag)
+	}
+	if err == nil {
+		arguments = append(arguments, "--parent", parent.ID)
+	}
+	arguments = append(arguments, input.ClonePath)
+	result.Backup.Attempted = true
+	if _, err := worker.command().Run(ctx, arguments...); err != nil {
+		return worker.fail(&result, backupCommandError(err))
+	}
+
+	snapshots, err = worker.snapshots(ctx, repositoryPath)
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("read back backup snapshot: %w", err))
+	}
+	candidate, err := repository.FindSnapshotByRun(snapshots, input.Repository, input.RunID)
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("find exact backup candidate: %w", err))
+	}
+	if tags, err := repository.ValidateProjectOwnedSnapshot(candidate, input.Repository); err != nil || tags.BackupComplete || tags.Verified || tags.RunID != input.RunID {
+		if err != nil {
+			return worker.fail(&result, fmt.Errorf("validate backup candidate: %w", err))
+		}
+		return worker.fail(&result, fmt.Errorf("backup candidate %s has contradictory completion tags", candidate.ID))
+	}
+	if _, err := worker.command().Run(ctx, "-r", repositoryPath, "tag", "--add", repository.BackupCompleteTag, candidate.ID); err != nil {
+		return worker.fail(&result, fmt.Errorf("add backup-complete tag: %w", err))
+	}
+	snapshots, err = worker.snapshots(ctx, repositoryPath)
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("read back completed snapshot: %w", err))
+	}
+	completed, err := repository.FindSnapshotByRun(snapshots, input.Repository, input.RunID)
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("find completed snapshot: %w", err))
+	}
+	completedTags, err := repository.ValidateProjectOwnedSnapshot(completed, input.Repository)
+	if err != nil {
+		return worker.fail(&result, fmt.Errorf("validate completed snapshot: %w", err))
+	}
+	if !completedTags.BackupComplete || completedTags.Verified {
+		return worker.fail(&result, fmt.Errorf("completed snapshot %s has contradictory tags", completed.ID))
+	}
+	result.Backup.Succeeded = true
+	result.BackupSnapshotID = completed.ID
+	result.BackupCompletedAt = timestamp(completed.Time)
+
+	if input.VerificationDue {
+		result.Verification.Attempted = true
+		if err := worker.restore(ctx, repositoryPath, completed.ID, input.ClonePath, input.VerificationPath); err != nil {
+			return worker.fail(&result, fmt.Errorf("restore exact snapshot for verification: %w", err))
+		}
+		if err := compareRestoredTree(input.ClonePath, input.VerificationPath); err != nil {
+			return worker.fail(&result, fmt.Errorf("compare restored snapshot: %w", err))
+		}
+		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "tag", "--add", repository.VerifiedTag, completed.ID); err != nil {
+			return worker.fail(&result, fmt.Errorf("add verified tag: %w", err))
+		}
+		snapshots, err = worker.snapshots(ctx, repositoryPath)
+		if err != nil {
+			return worker.fail(&result, fmt.Errorf("read back verified snapshot: %w", err))
+		}
+		completed, err = repository.FindSnapshotByRun(snapshots, input.Repository, input.RunID)
+		if err != nil {
+			return worker.fail(&result, fmt.Errorf("find verified snapshot: %w", err))
+		}
+		completedTags, err = repository.ValidateProjectOwnedSnapshot(completed, input.Repository)
+		if err != nil {
+			return worker.fail(&result, fmt.Errorf("validate verified snapshot: %w", err))
+		}
+		if !completedTags.BackupComplete || !completedTags.Verified {
+			return worker.fail(&result, fmt.Errorf("verified snapshot %s has contradictory tags", completed.ID))
+		}
+		result.BackupSnapshotID = completed.ID
+		result.BackupCompletedAt = timestamp(completed.Time)
+		result.Verification.Succeeded = true
+		result.VerificationCompletedAt = timestamp(worker.now())
+	}
+
+	result.Retention.Attempted = true
+	retentionArguments, err := repository.RetentionArguments(input.RetentionPolicy)
+	if err != nil {
+		return worker.fail(&result, err)
+	}
+	retentionArguments = append(retentionArguments, "--keep-tag", "run:"+string(input.RunID))
+	retentionArguments = append([]string{"-r", repositoryPath, "forget"}, retentionArguments...)
+	if _, err := worker.command().Run(ctx, retentionArguments...); err != nil {
+		return worker.fail(&result, fmt.Errorf("apply retention: %w", err))
+	}
+	result.Retention.Succeeded = true
+
+	if input.PruneDue {
+		result.Prune.Attempted = true
+		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "prune"); err != nil {
+			return worker.fail(&result, fmt.Errorf("prune repository: %w", err))
+		}
+		result.Prune.Succeeded = true
+		result.PruneCompletedAt = timestamp(worker.now())
+	}
+	return result, nil
+}
+
+// RunRestore restores the caller-selected exact snapshot into TargetPath.
+func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result run.Result, returned error) {
+	result = newResult(input.RunID, run.OperationRestore)
+	defer func() {
+		if err := worker.writeResult(result); err != nil && returned == nil {
+			returned = err
+		}
+	}()
+	if err := input.Repository.Validate(); err != nil {
+		return worker.fail(&result, err)
+	}
+	if err := input.RunID.Validate(); err != nil {
+		return worker.fail(&result, err)
+	}
+	if err := run.ValidateSnapshotID(input.SnapshotID); err != nil {
+		return worker.fail(&result, fmt.Errorf("restore snapshot: %w", err))
+	}
+	if input.TargetPath == "" || !filepath.IsAbs(input.TargetPath) {
+		return worker.fail(&result, fmt.Errorf("restore target path must be an absolute path"))
+	}
+	repositoryPath, err := input.Repository.Root(input.MountRoot)
+	if err != nil {
+		return worker.fail(&result, err)
+	}
+	result.Restore.Attempted = true
+	if _, err := worker.command().Run(ctx, "-r", repositoryPath, "restore", input.SnapshotID, "--target", input.TargetPath); err != nil {
+		return worker.fail(&result, fmt.Errorf("restore exact snapshot %s: %w", input.SnapshotID, err))
+	}
+	result.Restore.Succeeded = true
+	result.RestoreSnapshotID = input.SnapshotID
+	result.RestoreCompletedAt = timestamp(worker.now())
+	return result, nil
+}
+
+func (worker Worker) validateBackupInput(input BackupInput) error {
+	if err := input.Repository.Validate(); err != nil {
+		return err
+	}
+	if err := input.RunID.Validate(); err != nil {
+		return err
+	}
+	if input.ClonePath == "" || !filepath.IsAbs(input.ClonePath) {
+		return fmt.Errorf("clone path must be an absolute path")
+	}
+	if input.VerificationDue && (input.VerificationPath == "" || !filepath.IsAbs(input.VerificationPath)) {
+		return fmt.Errorf("verification path must be an absolute path when verification is due")
+	}
+	if err := input.RetentionPolicy.Validate(); err != nil {
+		return err
+	}
+	for id := range input.ActiveRuns {
+		if err := id.Validate(); err != nil {
+			return fmt.Errorf("active run: %w", err)
+		}
+	}
+	return nil
+}
+
+func (worker Worker) snapshots(ctx context.Context, repositoryPath string) ([]repository.Snapshot, error) {
+	output, err := worker.command().Run(ctx, "-r", repositoryPath, "snapshots", "--json")
+	if err != nil {
+		return nil, err
+	}
+	var snapshots []repository.Snapshot
+	if err := json.Unmarshal(output, &snapshots); err != nil {
+		return nil, fmt.Errorf("decode Restic snapshots: %w", err)
+	}
+	return snapshots, nil
+}
+
+func (worker Worker) restore(ctx context.Context, repositoryPath, snapshotID, clonePath, verificationPath string) error {
+	if err := os.RemoveAll(verificationPath); err != nil {
+		return fmt.Errorf("clear verification target: %w", err)
+	}
+	if err := os.MkdirAll(verificationPath, 0o755); err != nil {
+		return fmt.Errorf("create verification target: %w", err)
+	}
+	_, err := worker.command().Run(ctx, "-r", repositoryPath, "restore", snapshotID, "--target", verificationPath)
+	return err
+}
+
+func (worker Worker) command() Command {
+	if worker.Restic == nil {
+		return ExecCommand{}
+	}
+	return worker.Restic
+}
+
+func (worker Worker) now() time.Time {
+	if worker.Now == nil {
+		return time.Now().UTC()
+	}
+	return worker.Now().UTC()
+}
+
+func (worker Worker) lockCleanupTimeout() time.Duration {
+	if worker.LockCleanupTimeout <= 0 {
+		return DefaultLockCleanupTimeout
+	}
+	return worker.LockCleanupTimeout
+}
+
+func (worker Worker) writeResult(result run.Result) error {
+	if worker.TerminationLog != nil {
+		return run.WriteTerminationLog(worker.TerminationLog, result)
+	}
+	file, err := os.OpenFile(run.TerminationLogPath, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return fmt.Errorf("open termination log: %w", err)
+	}
+	defer file.Close()
+	return run.WriteTerminationLog(file, result)
+}
+
+func (worker Worker) fail(result *run.Result, err error) (run.Result, error) {
+	result.Error = boundedError(err)
+	return *result, err
+}
+
+func newResult(id run.ID, operation run.Operation) run.Result {
+	return run.Result{Version: run.ResultVersion, RunID: id, Operation: operation}
+}
+
+func timestamp(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
+
+func boundedError(err error) string {
+	message := strings.Join(strings.Fields(err.Error()), " ")
+	if len(message) > run.MaxOverallErrorBytes {
+		message = message[:run.MaxOverallErrorBytes]
+	}
+	return message
+}
+
+func backupCommandError(err error) error {
+	var exited *exec.ExitError
+	if errors.As(err, &exited) {
+		switch exited.ExitCode() {
+		case 3:
+			return fmt.Errorf("Restic backup exited 3: incomplete candidate: %w", err)
+		case 1:
+			return fmt.Errorf("Restic backup exited 1: fatal failure: %w", err)
+		case 0:
+			return err
+		default:
+			return fmt.Errorf("Restic backup exited %d: %w", exited.ExitCode(), err)
+		}
+	}
+	return fmt.Errorf("Restic backup could not be started: %w", err)
+}
+
+func compareRestoredTree(clonePath, verificationPath string) error {
+	restoredPath := filepath.Join(verificationPath, filepath.Base(filepath.Clean(clonePath)))
+	return compareTree(clonePath, restoredPath)
+}
+
+func compareTree(expectedRoot, actualRoot string) error {
+	if err := filepath.WalkDir(expectedRoot, func(expectedPath string, expectedEntry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(expectedRoot, expectedPath)
+		if err != nil {
+			return err
+		}
+		actualPath := filepath.Join(actualRoot, relative)
+		actualInfo, err := os.Lstat(actualPath)
+		if err != nil {
+			return fmt.Errorf("missing %s: %w", relative, err)
+		}
+		expectedInfo, err := expectedEntry.Info()
+		if err != nil {
+			return err
+		}
+		if expectedInfo.Mode().Type() != actualInfo.Mode().Type() {
+			return fmt.Errorf("type mismatch at %s", relative)
+		}
+		if expectedInfo.Mode().IsRegular() {
+			expected, err := os.ReadFile(expectedPath)
+			if err != nil {
+				return err
+			}
+			actual, err := os.ReadFile(actualPath)
+			if err != nil {
+				return err
+			}
+			if string(expected) != string(actual) {
+				return fmt.Errorf("file content mismatch at %s", relative)
+			}
+		}
+		if expectedInfo.Mode()&os.ModeSymlink != 0 {
+			expected, _ := os.Readlink(expectedPath)
+			actual, _ := os.Readlink(actualPath)
+			if expected != actual {
+				return fmt.Errorf("symlink target mismatch at %s", relative)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return filepath.WalkDir(actualRoot, func(actualPath string, actualEntry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		relative, err := filepath.Rel(actualRoot, actualPath)
+		if err != nil {
+			return err
+		}
+		if _, err := os.Lstat(filepath.Join(expectedRoot, relative)); err != nil {
+			return fmt.Errorf("unexpected restored path %s", relative)
+		}
+		return nil
+	})
+}
