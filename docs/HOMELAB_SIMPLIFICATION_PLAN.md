@@ -15,19 +15,7 @@ by hiding them behind new interfaces or compatibility flags.
 
 ## 2. Change strategy
 
-### 2.1 Protect concurrent work
-
-Before implementation begins:
-
-1. Allow any unrelated in-progress work to finish or be intentionally
-   abandoned by its owner.
-2. Select a known repository commit as the simplification baseline.
-3. Create a dedicated simplification branch or worktree from that baseline.
-4. Do not mix partial durable-recovery implementation with the new design.
-
-The two new planning documents may be reviewed independently of that choice.
-
-### 2.2 Prefer replacement over adaptation
+### 2.1 Prefer replacement over adaptation
 
 - Introduce a small shared run contract first.
 - Build the simple repository, worker, Kubernetes, and configuration pieces
@@ -37,7 +25,7 @@ The two new planning documents may be reviewed independently of that choice.
   branches.
 - Rebuild the integrated suite around a disposable cluster.
 
-### 2.3 File ownership rule for parallel agents
+### 2.2 File ownership rule for parallel agents
 
 Each task below owns an explicit set of files. During a parallel wave, only the
 integration owner may edit shared wiring such as `service.go`, `main.go`, or
@@ -119,12 +107,14 @@ There is no repository-state subsystem and no general workflow framework.
 
 **Contract decisions:**
 
-- Repository root is exactly
-  `restic-k8s-backup/<cluster>/<namespace>/<pvc>` below the configured NFS
-  mount. There is no extra `repository/` or `metadata/` leaf.
+- Repository root is exactly `<cluster-name>/<namespace>/<pvc>/` within the
+  configured NFS-backed PVC. There is no additional application, repository,
+  or metadata directory.
 - One Pod performs backup, optional verification, retention, and due prune
   serially.
-- Verification is advisory. Its failure does not suppress retention or prune.
+- Verification does not gate backup completion, but a due verification failure
+  skips retention and prune for that invocation. Maintenance resumes after a
+  later backup when verification is not due or succeeds.
 - `current-run` is written before pipeline resource creation. A matching
   `backup-complete` run can be finalized after a crash even when the worker
   result was not written.
@@ -396,7 +386,9 @@ file-separated and may run concurrently.
 8. Re-resolve exactly one full ID by run tag after every tag mutation.
 9. When due, restore that exact current ID into the verification PVC, run the
    content/tree comparison, and add `verified` on success.
-10. Continue to retention and due prune even if advisory verification fails.
+10. Skip retention and due prune when verification was due and failed. Leave
+    their scheduling milestones unchanged so they are retried after a later
+    backup whose verification is not due or succeeds.
 11. Apply retention only to `backup-complete`, keep the current run, and avoid
     grouping by the `verified` tag.
 12. Emit the independent component result even when the overall worker exits
@@ -663,7 +655,8 @@ After I1 establishes the runtime, E2 and DOC1 can proceed concurrently.
 3. Verification due restores the exact new snapshot, compares content/tree,
    adds `verified`, and updates the scheduling timestamp.
 4. Verification failure leaves the backup complete and unverified, fails the
-   invocation, still attempts maintenance, and permits the next backup.
+   invocation, skips retention/prune without advancing their milestones, and
+   permits the next backup. A later eligible backup retries due maintenance.
 5. Restic exit 3 leaves an unaccepted candidate that the replacement run
    forgets; deferred prune later reclaims data.
 6. Crash after `backup-complete` but before PVC finalization recovers through
@@ -814,6 +807,8 @@ The simplification is complete when:
   not force every PVC.
 - A per-PVC force annotation safely creates one immediate backup.
 - Backup completion remains truthful when verification or maintenance fails.
+- A due verification failure skips retention and prune without revoking the
+  backup or blocking later backup and maintenance attempts.
 - Global retention defaults and per-PVC overrides work.
 - Prune cadence is global and best-effort.
 - Infrastructure behavior is create, minimally validate, use, or explicitly

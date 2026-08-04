@@ -301,8 +301,10 @@ The worker:
 8. If verification is due, restores that exact snapshot into the verification
    PVC, compares file contents and directory structure with the clone, and
    adds `verified` only after comparison succeeds.
-9. Applies retention to `backup-complete` snapshots.
-10. Runs prune when the global prune interval is due.
+9. If verification was not due or succeeded, applies retention to
+   `backup-complete` snapshots.
+10. If verification was not due or succeeded, runs prune when the global prune
+    interval is due.
 11. Writes one small structured termination result containing separate backup,
     verification, retention, and prune outcomes.
 
@@ -356,8 +358,10 @@ interrupted prune leaves it unchanged.
   `backup-complete` tag is added.
 - Verification failure does not revoke `backup-complete` or the backup
   milestone. The `verified` tag and verification timestamp are not added.
-- Because verification is advisory, its failure does not suppress retention
-  or prune. Each later component is attempted and reported independently.
+- When verification was due and fails, retention and prune are skipped for that
+  invocation. Their prior successful timestamps remain unchanged, so due
+  maintenance is retried after a later backup whose verification is not due or
+  succeeds. The verification failure does not block that later backup attempt.
 - Retention or prune failure does not revoke a completed backup.
 - Any verification, retention, or prune failure makes the overall worker and
   orchestrator invocation unsuccessful so external monitoring can alert.
@@ -370,14 +374,16 @@ Global daily and weekly retention defaults apply to every repository. A PVC
 may override either value.
 
 After each successful backup, Restic forget applies the resolved policy only
-to `backup-complete` snapshots. The current run's completed snapshot is always
-kept. Tags are not part of retention grouping, so `verified` does not create a
-separate retention class.
+to `backup-complete` snapshots, unless verification was due and failed in that
+invocation. The current run's completed snapshot is always kept. Tags are not
+part of retention grouping, so `verified` does not create a separate retention
+class.
 
 Prune cadence is global rather than per-PVC. Each repository is pruned after a
 successful backup when its last successful prune is older than the configured
-interval. Forget and prune are best-effort maintenance: a failure is visible
-but is retried after a later successful backup without blocking that backup.
+interval and any due verification succeeded. Forget and prune are best-effort
+maintenance: a failure is visible but is retried after a later successful
+backup without blocking that backup.
 
 ## 9. Incomplete and interrupted work
 
@@ -573,7 +579,8 @@ Local tests must cover:
 - Snapshot ID changes after tag updates.
 - Abandoned candidate cleanup and explicit complete-parent selection.
 - Backup success with verification or maintenance failure.
-- Verification due, not due, success, and failure.
+- Verification due, not due, success, and failure, including suppression and
+  later retry of retention/prune after a due verification failure.
 - Retention filtering and current-snapshot preservation.
 - Global prune cadence and retry after failure.
 - Active-worker reattachment, worker expiry, terminal finalization, and fresh
