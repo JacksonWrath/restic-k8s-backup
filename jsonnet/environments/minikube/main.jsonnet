@@ -1,22 +1,5 @@
 local backup = import '../../backup.libsonnet';
 local imageTag = std.extVar('imageTag');
-local restoreVerificationInterval = std.extVar('restoreVerificationInterval');
-local forceVerificationFailure = std.extVar('forceVerificationFailure');
-local restoreOnly = std.extVar('restoreOnly') == 'true';
-
-local extraEnv =
-  if forceVerificationFailure == 'true' then [
-    {
-      name: 'RESTORE_VERIFICATION_TEST_MUTATE_SNAPSHOT',
-      value: 'true',
-    },
-  ] else [];
-
-local orchestratorRestartPolicy =
-  if forceVerificationFailure == 'true' then 'Never' else 'OnFailure';
-
-local orchestratorBackoffLimit =
-  if forceVerificationFailure == 'true' then 0 else 6;
 
 backup.backupOrchestrator({
   namespace: 'default',
@@ -28,11 +11,12 @@ backup.backupOrchestrator({
   resticSecretName: 'restic-repo-passwords',
   resticSecretKey: 'default-password',
   image: 'homelab/backup-orchestrator:' + imageTag,
-  resticImage: 'homelab/backup-orchestrator:' + imageTag,
   clusterName: 'minikube',
-  restoreVerificationInterval: restoreVerificationInterval,
-  orchestratorRestartPolicy: orchestratorRestartPolicy,
-  orchestratorBackoffLimit: orchestratorBackoffLimit,
-  extraEnv: extraEnv,
-  restoreOnly: restoreOnly,
+  backupInterval: '24h',
+  verificationInterval: '0s',
+  pruneInterval: '168h',
+  workerActiveDeadline: '2h',
+  maxWorkers: 1,
+  defaultKeepDaily: 7,
+  defaultKeepWeekly: 4,
 })
