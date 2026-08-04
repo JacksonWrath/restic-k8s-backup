@@ -148,6 +148,7 @@ func TestRealResticInspection(t *testing.T) {
 	if _, err := writable.Run(ctx, "-r", root, "init"); err != nil {
 		t.Fatal(err)
 	}
+	termination.Reset()
 	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
 	if err != nil || result.Status != repository.InspectionRepositoryReadable || result.NewestComplete.Found || result.CurrentRun == nil || result.CurrentRun.Found {
 		t.Fatalf("empty inspection = %#v, %v", result, err)
@@ -172,6 +173,7 @@ func TestRealResticInspection(t *testing.T) {
 	if _, err := writable.Run(ctx, arguments...); err != nil {
 		t.Fatal(err)
 	}
+	termination.Reset()
 	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
 	if err != nil || result.CurrentRun == nil || !result.CurrentRun.Found || result.CurrentRun.Snapshot.BackupComplete || result.NewestComplete.Found {
 		t.Fatalf("incomplete current-run inspection = %#v, %v", result, err)
@@ -207,8 +209,9 @@ func TestRealResticInspection(t *testing.T) {
 		t.Fatal("backup-complete tag did not replace the snapshot ID")
 	}
 	request.RequestedSnapshotID = complete.ID
+	termination.Reset()
 	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
-	if err != nil || !result.NewestComplete.Found || !result.RequestedSnapshot.Found || result.RequestedSnapshot.Snapshot.ID != complete.ID {
+	if err != nil || result.CurrentRun == nil || !result.CurrentRun.Found || result.CurrentRun.Snapshot.ID != complete.ID || !result.CurrentRun.Snapshot.BackupComplete || !result.NewestComplete.Found || !result.RequestedSnapshot.Found || result.RequestedSnapshot.Snapshot.ID != complete.ID {
 		t.Fatalf("complete exact inspection = %#v, %v", result, err)
 	}
 	if decoded, err := repository.DecodeInspectionResult(termination.Bytes()); err != nil || decoded.ValidateFor(request) != nil {
@@ -216,6 +219,7 @@ func TestRealResticInspection(t *testing.T) {
 	}
 
 	unauthorized := dockerBindCommand{image: image, root: mountRoot, readOnly: true, password: "wrong"}
+	termination.Reset()
 	result, err = (Inspector{Restic: unauthorized, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
 	if err == nil || result.Status != repository.InspectionRepositoryError {
 		t.Fatalf("authentication failure = %#v, %v", result, err)

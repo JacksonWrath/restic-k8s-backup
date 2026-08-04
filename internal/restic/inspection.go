@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 )
@@ -234,8 +235,18 @@ func repositoryAbsent(root string) (bool, error) {
 
 func boundedInspectionError(err error) string {
 	message := boundedError(err)
-	if len(message) <= repository.MaxInspectionErrorBytes {
-		return message
+	if message == "" {
+		message = "inspection failed"
 	}
-	return message[:repository.MaxInspectionErrorBytes]
+	if len(message) > repository.MaxInspectionErrorBytes {
+		message = message[:repository.MaxInspectionErrorBytes]
+		for !utf8.ValidString(message) {
+			message = message[:len(message)-1]
+		}
+	}
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return "inspection failed"
+	}
+	return message
 }

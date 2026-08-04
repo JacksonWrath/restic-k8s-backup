@@ -13,6 +13,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type ManagedInspection struct {
@@ -69,7 +70,62 @@ func (c *Client) ListManagedInspections(ctx context.Context, namespace string, s
 		terminal, succeeded := managedJobCompletion(job.Status)
 		inspections = append(inspections, ManagedInspection{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded})
 	}
+	if err := c.validateActiveInspectionPods(ctx, namespace, selector, inspections); err != nil {
+		return nil, err
+	}
 	return inspections, nil
+}
+
+// validateActiveInspectionPods gives inspection Pods the same fail-closed
+// capacity accounting as workers. A shaped active Pod without one exact
+// inventoried Job is uncertainty, not evidence that capacity is free.
+func (c *Client) validateActiveInspectionPods(ctx context.Context, namespace string, selector WorkerSelector, inspections []ManagedInspection) error {
+	byUID := make(map[types.UID]int, len(inspections))
+	for index := range inspections {
+		if uid := inspections[index].Job.UID; uid != "" {
+			byUID[uid] = index
+		}
+	}
+	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(selector.Instance)})
+	if err != nil {
+		return fmt.Errorf("list managed inspection Pods: %w", err)
+	}
+	seen := make(map[types.UID]string)
+	for index := range pods.Items {
+		pod := &pods.Items[index]
+		if !hasEphemeralRunID(pod.Labels) || isTerminalPod(pod) || !looksLikeInspectionPod(pod) {
+			continue
+		}
+		identity, err := identityFromObject(pod, selector.Instance)
+		if err != nil {
+			return fmt.Errorf("active managed inspection Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		if selector.SourcePVC != "" && selector.SourcePVC != identity.SourcePVC {
+			continue
+		}
+		if selector.Operation != "" && selector.Operation != identity.Operation {
+			continue
+		}
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != "Job" || owner.Name == "" {
+			return fmt.Errorf("active managed inspection Pod %s/%s has no exact controlling Job", pod.Namespace, pod.Name)
+		}
+		inspectionIndex, found := byUID[owner.UID]
+		if !found || inspections[inspectionIndex].Job.Name != owner.Name {
+			return fmt.Errorf("active managed inspection Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)
+		}
+		if inspections[inspectionIndex].Identity != identity {
+			return fmt.Errorf("active managed inspection Pod %s/%s identity does not match its controlling Job", pod.Namespace, pod.Name)
+		}
+		if inspections[inspectionIndex].Terminal {
+			return fmt.Errorf("active managed inspection Pod %s/%s is controlled by a terminal Job", pod.Namespace, pod.Name)
+		}
+		if prior, duplicate := seen[owner.UID]; duplicate {
+			return fmt.Errorf("active managed inspection Job %s/%s UID %q has multiple Pods %q and %q", namespace, owner.Name, owner.UID, prior, pod.Name)
+		}
+		seen[owner.UID] = pod.Name
+	}
+	return nil
 }
 
 // hasInspectionShape is intentionally structural: neither a resource-kind
@@ -260,16 +316,10 @@ func (c *Client) ObserveInspectionJob(ctx context.Context, spec InspectionJobSpe
 	return ManagedInspection{Job: job.DeepCopy(), Identity: spec.Identity, Terminal: terminal, Succeeded: succeeded}, pod, nil
 }
 
-// InspectionResult reads the terminated exact-UID Pod and rejects a result
-// whose request identity or requested facts differ from this Job's request.
-func (c *Client) InspectionResult(ctx context.Context, namespace, name string, identity ManagedIdentity, request repository.InspectionRequest) (repository.InspectionResult, error) {
-	if err := request.Validate(); err != nil {
-		return repository.InspectionResult{}, err
-	}
-	if request.RunID != identity.RunID || request.Operation != identity.Operation || request.Repository.PVC != identity.SourcePVC {
-		return repository.InspectionResult{}, fmt.Errorf("inspection request does not match Job identity")
-	}
-	_, pod, err := c.ObserveManagedWorker(ctx, namespace, name, identity)
+// InspectionResult reads the terminated exact-UID Pod only after validating
+// the complete immutable inspection Job contract.
+func (c *Client) InspectionResult(ctx context.Context, spec InspectionJobSpec) (repository.InspectionResult, error) {
+	_, pod, err := c.ObserveInspectionJob(ctx, spec)
 	if err != nil {
 		return repository.InspectionResult{}, err
 	}
@@ -281,17 +331,49 @@ func (c *Client) InspectionResult(ctx context.Context, namespace, name string, i
 		if err != nil {
 			return repository.InspectionResult{}, fmt.Errorf("decode inspection result for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
-		if err := result.ValidateFor(request); err != nil {
-			return repository.InspectionResult{}, fmt.Errorf("validate inspection result for Job %s/%s: %w", namespace, name, err)
+		if err := result.ValidateFor(spec.Request); err != nil {
+			return repository.InspectionResult{}, fmt.Errorf("validate inspection result for Job %s/%s: %w", spec.Namespace, spec.Name, err)
 		}
 		return result, nil
 	}
 	return repository.InspectionResult{}, fmt.Errorf("inspection Pod %s/%s has no terminated %s container", pod.Namespace, pod.Name, WorkerContainerName)
 }
 
-// DeleteInspectionJob uses the exact same ownership and exact-UID-Pod
-// preflight as other ephemeral Jobs. S5 calls it immediately after consuming a
-// terminal inspection result; inspection Jobs are never retained history.
-func (c *Client) DeleteInspectionJob(ctx context.Context, namespace, name string, identity ManagedIdentity) error {
-	return c.DeleteManagedWorker(ctx, namespace, name, identity)
+// DeleteInspectionJob preflights the exact immutable inspection Job and its
+// sole exact-UID Pod before either resource is deleted.
+func (c *Client) DeleteInspectionJob(ctx context.Context, spec InspectionJobSpec) error {
+	expected, err := BuildInspectionJob(spec)
+	if err != nil {
+		return err
+	}
+	jobs := c.typed.BatchV1().Jobs(spec.Namespace)
+	job, err := jobs.Get(ctx, spec.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return c.assertNoActivePodForMissingWorkerJob(ctx, spec.Namespace, spec.Name, spec.Identity)
+	}
+	if err != nil {
+		return fmt.Errorf("get inspection Job %s/%s before deletion: %w", spec.Namespace, spec.Name, err)
+	}
+	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
+		return fmt.Errorf("refuse to delete inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
+	}
+	if !apiequality.Semantic.DeepEqual(job.Spec, expected.Spec) {
+		return fmt.Errorf("refuse to delete inspection Job %s/%s with incompatible immutable configuration", spec.Namespace, spec.Name)
+	}
+	pod, err := c.exactWorkerPod(ctx, job)
+	if err != nil {
+		return fmt.Errorf("preflight Pod for inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
+	}
+	if err := validateManagedObject(pod, spec.Identity.Instance, &spec.Identity); err != nil {
+		return fmt.Errorf("refuse to delete inspection Pod %s/%s: %w", spec.Namespace, pod.Name, err)
+	}
+	jobUID := job.UID
+	if err := jobs.Delete(ctx, spec.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
+	}
+	podUID := pod.UID
+	if err := c.typed.CoreV1().Pods(spec.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete inspection Pod %s/%s: %w", spec.Namespace, pod.Name, err)
+	}
+	return nil
 }

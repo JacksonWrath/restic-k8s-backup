@@ -7,9 +7,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -64,6 +66,54 @@ func TestInspectorReturnsReadableFactsAndListingErrors(t *testing.T) {
 	}
 }
 
+func TestInspectorReadOnlyArgvAndAbsentClassification(t *testing.T) {
+	request := inspectionInput(t)
+	root := t.TempDir()
+	path, err := request.Repository.Root(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "config"), []byte("config"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := &recordingCommand{output: []byte("[]")}
+	if _, err := (Inspector{Restic: command, TerminationLog: &bytes.Buffer{}}).Inspect(context.Background(), request, root); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-r", path, "snapshots", "--json"}
+	if len(command.calls) != 1 || !slices.Equal(command.calls[0], want) {
+		t.Fatalf("inspection argv = %q, want only %q", command.calls, want)
+	}
+
+	if err := os.Remove(filepath.Join(path, "config")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "contradictory"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := (Inspector{TerminationLog: &bytes.Buffer{}}).Inspect(context.Background(), request, root)
+	if err == nil || result.Status != repository.InspectionRepositoryError {
+		t.Fatalf("config-less nonempty root = %#v, %v", result, err)
+	}
+}
+
+func TestBoundedInspectionErrorIsUTF8Safe(t *testing.T) {
+	for _, value := range []string{strings.Repeat("界", 300), " \xff\t", ""} {
+		message := boundedInspectionError(errors.New(value))
+		if message == "" || len(message) > repository.MaxInspectionErrorBytes || !utf8.ValidString(message) || strings.TrimSpace(message) != message {
+			t.Fatalf("bounded inspection error %q is invalid", message)
+		}
+		for _, character := range message {
+			if character < 0x20 || character == 0x7f {
+				t.Fatalf("bounded inspection error has control character: %q", message)
+			}
+		}
+	}
+}
+
 func TestInspectionEnvironmentContract(t *testing.T) {
 	request := inspectionInput(t)
 	encoded, err := EncodeInspectionRequest(request)
@@ -93,4 +143,14 @@ type fixedCommand struct {
 
 func (command fixedCommand) Run(context.Context, ...string) ([]byte, error) {
 	return command.output, command.err
+}
+
+type recordingCommand struct {
+	output []byte
+	calls  [][]string
+}
+
+func (command *recordingCommand) Run(_ context.Context, args ...string) ([]byte, error) {
+	command.calls = append(command.calls, append([]string(nil), args...))
+	return command.output, nil
 }

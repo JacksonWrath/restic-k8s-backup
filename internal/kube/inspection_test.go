@@ -9,6 +9,7 @@ import (
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -79,7 +80,7 @@ func TestInspectionJobCollisionAndResultUseExactPodOwnership(t *testing.T) {
 	if _, observed, err := kubeClient.ObserveInspectionJob(context.Background(), spec); err != nil || observed.Name != pod.Name {
 		t.Fatalf("observe inspection = %#v, %v", observed, err)
 	}
-	got, err := kubeClient.InspectionResult(context.Background(), "apps", spec.Name, spec.Identity, spec.Request)
+	got, err := kubeClient.InspectionResult(context.Background(), spec)
 	if err != nil || got.Status != repository.InspectionRepositoryAbsent {
 		t.Fatalf("inspection result = %#v, %v", got, err)
 	}
@@ -87,9 +88,118 @@ func TestInspectionJobCollisionAndResultUseExactPodOwnership(t *testing.T) {
 	if _, err := client.CoreV1().Pods("apps").Create(context.Background(), second, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kubeClient.InspectionResult(context.Background(), "apps", spec.Name, spec.Identity, spec.Request); err == nil || !strings.Contains(err.Error(), "2 controlled Pods") {
+	if _, err := kubeClient.InspectionResult(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "2 controlled Pods") {
 		t.Fatalf("ambiguous inspection Pod error = %v", err)
 	}
+}
+
+func TestInspectionFacadeRejectsIncompatibleCollisionResultAndDeletion(t *testing.T) {
+	spec := kubeInspectionSpec(t)
+	expected, err := BuildInspectionJob(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected.UID = types.UID("job-uid")
+	expected.Spec.Template.Spec.Containers[0].Image = "other@sha256:def"
+	pod := controlledWorkerPod("inspect-pod", expected)
+	client := fake.NewSimpleClientset(expected, pod)
+	kubeClient := NewClient(client, nil)
+	if _, err := kubeClient.CreateInspectionJob(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "incompatible immutable") {
+		t.Fatalf("incompatible collision error = %v", err)
+	}
+	if _, err := kubeClient.InspectionResult(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "incompatible immutable") {
+		t.Fatalf("incompatible result error = %v", err)
+	}
+	if err := kubeClient.DeleteInspectionJob(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "incompatible immutable") {
+		t.Fatalf("incompatible deletion error = %v", err)
+	}
+	assertNoDeleteActions(t, client.Actions())
+}
+
+func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
+	newInspection := func(t *testing.T) (*batchv1.Job, InspectionJobSpec) {
+		t.Helper()
+		spec := kubeInspectionSpec(t)
+		job, err := BuildInspectionJob(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job.UID = types.UID("job-uid")
+		return job, spec
+	}
+	t.Run("active exact pod is inventoried", func(t *testing.T) {
+		job, _ := newInspection(t)
+		pod := controlledInspectionPod("inspect-pod", job)
+		client := fake.NewSimpleClientset(job, pod)
+		items, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data", Operation: run.OperationBackup})
+		if err != nil || len(items) != 1 || items[0].Job.Name != job.Name {
+			t.Fatalf("inspections = %#v, %v", items, err)
+		}
+	})
+	t.Run("terminal orphan does not reserve capacity", func(t *testing.T) {
+		job, _ := newInspection(t)
+		pod := controlledInspectionPod("terminal", job)
+		pod.Status.Phase = corev1.PodSucceeded
+		client := fake.NewSimpleClientset(pod)
+		items, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || len(items) != 0 {
+			t.Fatalf("terminal orphan inspections = %#v, %v", items, err)
+		}
+	})
+	t.Run("active orphan fails closed", func(t *testing.T) {
+		job, _ := newInspection(t)
+		pod := controlledInspectionPod("orphan", job)
+		client := fake.NewSimpleClientset(pod)
+		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err == nil || !strings.Contains(err.Error(), "inventoried exact Job UID") {
+			t.Fatalf("orphan inspection error = %v", err)
+		}
+	})
+	t.Run("selector excludes another source PVC", func(t *testing.T) {
+		job, _ := newInspection(t)
+		pod := controlledInspectionPod("other-source", job)
+		pod.Labels[run.LabelSourcePVC] = "other"
+		client := fake.NewSimpleClientset(pod)
+		items, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data"})
+		if err != nil || len(items) != 0 {
+			t.Fatalf("other source selector = %#v, %v", items, err)
+		}
+	})
+	t.Run("mismatched owner fails closed", func(t *testing.T) {
+		job, _ := newInspection(t)
+		pod := controlledInspectionPod("mismatched", job)
+		pod.OwnerReferences[0].UID = types.UID("other")
+		client := fake.NewSimpleClientset(job, pod)
+		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err == nil || !strings.Contains(err.Error(), "inventoried exact Job UID") {
+			t.Fatalf("mismatched inspection owner error = %v", err)
+		}
+	})
+	t.Run("duplicate exact pods fail closed", func(t *testing.T) {
+		job, _ := newInspection(t)
+		one, two := controlledInspectionPod("one", job), controlledInspectionPod("two", job)
+		client := fake.NewSimpleClientset(job, one, two)
+		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err == nil || !strings.Contains(err.Error(), "multiple Pods") {
+			t.Fatalf("duplicate inspection Pods error = %v", err)
+		}
+	})
+	t.Run("terminal Job with active Pod fails closed", func(t *testing.T) {
+		job, _ := newInspection(t)
+		job.Status.Succeeded = 1
+		pod := controlledInspectionPod("active", job)
+		client := fake.NewSimpleClientset(job, pod)
+		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err == nil || !strings.Contains(err.Error(), "terminal Job") {
+			t.Fatalf("terminal inspection Job error = %v", err)
+		}
+	})
+}
+
+func controlledInspectionPod(name string, job *batchv1.Job) *corev1.Pod {
+	pod := controlledWorkerPod(name, job)
+	pod.Spec = *job.Spec.Template.Spec.DeepCopy()
+	return pod
 }
 
 func TestListManagedInspectionsExcludesInspectionFromWorkers(t *testing.T) {
