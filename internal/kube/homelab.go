@@ -17,6 +17,7 @@ import (
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -233,6 +234,9 @@ func (c *Client) ListManagedWorkers(ctx context.Context, namespace string, selec
 		terminal, succeeded := managedJobCompletion(job.Status)
 		workers = append(workers, ManagedWorker{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded})
 	}
+	if err := c.validateActiveWorkerPods(ctx, namespace, selector, workers); err != nil {
+		return nil, err
+	}
 	sort.Slice(workers, func(i, j int) bool { return workers[i].Job.Name < workers[j].Job.Name })
 	return workers, nil
 }
@@ -242,15 +246,77 @@ func hasEphemeralRunID(labels map[string]string) bool {
 	return found
 }
 
+// validateActiveWorkerPods ensures that every active ephemeral Pod is tied to
+// one of this inventory's exact Job UIDs. An orphan or inconsistent active Pod
+// reserves capacity by failing discovery rather than disappearing from S5's
+// dispatch accounting. Terminal orphan Pods do not consume capacity.
+func (c *Client) validateActiveWorkerPods(ctx context.Context, namespace string, selector WorkerSelector, workers []ManagedWorker) error {
+	byUID := make(map[types.UID]int, len(workers))
+	for index := range workers {
+		job := workers[index].Job
+		if job.UID != "" {
+			byUID[job.UID] = index
+		}
+	}
+	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(selector.Instance)})
+	if err != nil {
+		return fmt.Errorf("list managed worker Pods: %w", err)
+	}
+	seen := make(map[types.UID]string)
+	for index := range pods.Items {
+		pod := &pods.Items[index]
+		if !hasEphemeralRunID(pod.GetLabels()) || isTerminalPod(pod) {
+			continue
+		}
+		identity, err := identityFromObject(pod, selector.Instance)
+		if err != nil {
+			return fmt.Errorf("active managed worker Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		if selector.SourcePVC != "" && identity.SourcePVC != selector.SourcePVC {
+			continue
+		}
+		if selector.Operation != "" && identity.Operation != selector.Operation {
+			continue
+		}
+		owner := metav1.GetControllerOf(pod)
+		if owner == nil || owner.Kind != "Job" || owner.Name == "" {
+			return fmt.Errorf("active managed worker Pod %s/%s has no exact controlling Job", pod.Namespace, pod.Name)
+		}
+		workerIndex, found := byUID[owner.UID]
+		if !found || workers[workerIndex].Job.Name != owner.Name {
+			return fmt.Errorf("active managed worker Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)
+		}
+		if workers[workerIndex].Identity != identity {
+			return fmt.Errorf("active managed worker Pod %s/%s identity does not match its controlling Job", pod.Namespace, pod.Name)
+		}
+		if workers[workerIndex].Terminal {
+			return fmt.Errorf("active managed worker Pod %s/%s is controlled by a terminal Job", pod.Namespace, pod.Name)
+		}
+		if prior, duplicate := seen[owner.UID]; duplicate {
+			return fmt.Errorf("active managed worker Job %s/%s UID %q has multiple Pods %q and %q", namespace, owner.Name, owner.UID, prior, pod.Name)
+		}
+		seen[owner.UID] = pod.Name
+	}
+	return nil
+}
+
+func isTerminalPod(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
 func stableSelector(instance string) string {
 	return run.LabelManagedBy + "=" + run.ManagedByValue + "," + run.LabelInstance + "=" + instance
 }
 
 func identityFromJob(job *batchv1.Job, instance string) (ManagedIdentity, error) {
-	if err := validateManagedObject(job, instance, nil); err != nil {
+	return identityFromObject(job, instance)
+}
+
+func identityFromObject(object metav1.Object, instance string) (ManagedIdentity, error) {
+	if err := validateManagedObject(object, instance, nil); err != nil {
 		return ManagedIdentity{}, err
 	}
-	labels := job.GetLabels()
+	labels := object.GetLabels()
 	id, err := run.ParseID(labels[run.LabelRunID])
 	if err != nil {
 		return ManagedIdentity{}, err
@@ -263,7 +329,7 @@ func identityFromJob(job *batchv1.Job, instance string) (ManagedIdentity, error)
 	if _, err := identity.metadata(); err != nil {
 		return ManagedIdentity{}, err
 	}
-	if err := validateManagedObject(job, instance, &identity); err != nil {
+	if err := validateManagedObject(object, instance, &identity); err != nil {
 		return ManagedIdentity{}, err
 	}
 	return identity, nil
@@ -465,6 +531,9 @@ func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string
 	jobs := c.typed.BatchV1().Jobs(namespace)
 	job, err := jobs.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		if err := c.assertNoActivePodForMissingWorkerJob(ctx, namespace, name, identity); err != nil {
+			return err
+		}
 		return nil
 	}
 	if err != nil {
@@ -487,6 +556,24 @@ func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string
 	podUID := pod.UID
 	if err := c.typed.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete managed worker Pod %s/%s: %w", namespace, pod.Name, err)
+	}
+	return nil
+}
+
+func (c *Client) assertNoActivePodForMissingWorkerJob(ctx context.Context, namespace, name string, identity ManagedIdentity) error {
+	if _, err := identity.metadata(); err != nil {
+		return err
+	}
+	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(identity.Instance)})
+	if err != nil {
+		return fmt.Errorf("list Pods before missing worker Job deletion: %w", err)
+	}
+	for index := range pods.Items {
+		pod := &pods.Items[index]
+		if isTerminalPod(pod) || pod.GetLabels()[run.LabelRunID] != string(identity.RunID) {
+			continue
+		}
+		return fmt.Errorf("refuse missing worker Job %s/%s deletion: active or uncertain Pod %s still carries run ID %q", namespace, name, pod.Name, identity.RunID)
 	}
 	return nil
 }

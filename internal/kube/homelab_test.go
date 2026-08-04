@@ -99,6 +99,37 @@ func TestListManagedWorkersFailsClosedForMalformedEphemeralJob(t *testing.T) {
 	}
 }
 
+func TestListManagedWorkersAccountsForActivePods(t *testing.T) {
+	identity := testIdentity(t, run.OperationBackup)
+	metadata, _ := identity.metadata()
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
+	t.Run("active orphan fails closed", func(t *testing.T) {
+		orphan := controlledWorkerPod("orphan", job)
+		client := fake.NewSimpleClientset(orphan)
+		_, err := NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err == nil || !strings.Contains(err.Error(), "inventoried exact Job UID") {
+			t.Fatalf("active orphan discovery error = %v", err)
+		}
+	})
+	t.Run("exact controlled Pod is accepted", func(t *testing.T) {
+		pod := controlledWorkerPod("controlled", job)
+		client := fake.NewSimpleClientset(job, pod)
+		workers, err := NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || len(workers) != 1 || workers[0].Job.Name != job.Name {
+			t.Fatalf("exact controlled Pod discovery = %#v, %v", workers, err)
+		}
+	})
+	t.Run("terminal orphan does not reserve capacity", func(t *testing.T) {
+		orphan := controlledWorkerPod("terminal", job)
+		orphan.Status.Phase = corev1.PodSucceeded
+		client := fake.NewSimpleClientset(orphan)
+		workers, err := NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || len(workers) != 0 {
+			t.Fatalf("terminal orphan discovery = %#v, %v", workers, err)
+		}
+	})
+}
+
 func TestObserveManagedWorkerRequiresExactlyOneMatchingUIDPod(t *testing.T) {
 	identity := testIdentity(t, run.OperationBackup)
 	metadata, _ := identity.metadata()
@@ -208,6 +239,15 @@ func TestDeleteManagedWorkerDeletesExactWorkerOnly(t *testing.T) {
 		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity)
 		if err == nil || !strings.Contains(err.Error(), "uncertain") {
 			t.Fatalf("uncertain Pod error = %v", err)
+		}
+		assertNoDeleteActions(t, client.Actions())
+	})
+	t.Run("missing Job with active Pod", func(t *testing.T) {
+		orphan := controlledWorkerPod("orphan", &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}})
+		client := fake.NewSimpleClientset(orphan)
+		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", "worker", identity)
+		if err == nil || !strings.Contains(err.Error(), "active or uncertain Pod") {
+			t.Fatalf("missing Job preflight error = %v", err)
 		}
 		assertNoDeleteActions(t, client.Actions())
 	})
