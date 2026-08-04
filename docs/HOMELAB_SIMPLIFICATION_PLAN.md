@@ -1,7 +1,8 @@
 # Homelab Simplification Execution Plan
 
-**Status:** Approved and not started. Begin with S0 after the coordinator
-preflight in section 2.1.
+**Status:** Approved and in progress. S0 through S4R are complete. S5 is
+paused at its committed cutover checkpoint and must be completed through the
+approved supplement in `docs/HOMELAB_S5_COMPLETION_PLAN.md`.
 
 ## 1. Objective
 
@@ -483,8 +484,15 @@ source/target PVC mount is a contract conflict and blocks S5.
 
 ## 9. S5 — Cut over the Go runtime and delete the old architecture
 
-**Owner:** One integration agent after S4R. This is the only large runtime
-task.
+**Completion amendment:** The first S5 pass completed the code deletion and a
+buildable runtime cutover but did not satisfy this section as a whole. Complete
+S5 through the serial S5A through S5E tasks in
+`docs/HOMELAB_S5_COMPLETION_PLAN.md`. That supplement replaces the original
+single-agent execution model for S5 only; the 17 tasks, focused verification,
+and deletion sweep below remain the acceptance criteria.
+
+**Owners:** Five fresh serial task agents under the fresh coordinator defined
+by the S5 completion supplement. Do not dispatch another monolithic S5 agent.
 
 **Files:**
 
@@ -689,7 +697,7 @@ diagnosing or closing this plan.
 | 4 | S3 Kubernetes | Kubernetes agent | S2 checks pass |
 | 5 | S4 Restic workers | Restic agent | S3 checks pass |
 | 6 | S4R read-only inspection | Remediation agent | S4 checks pass and S4R amendment is committed |
-| 7 | S5 runtime cutover | Integration agent | S4R focused, real-Restic, and repository-wide checks pass |
+| 7 | S5A-S5E runtime completion | Five fresh serial agents | S5 completion supplement start gate passes |
 | 8 | S6 deployment/RBAC | Deployment agent | Repository-wide Go checks pass |
 | 9 | S7 documentation | Documentation agent | Runtime, CLI, and render names are stable |
 | 10 | S8 final verification | Verification agent | Documentation sweep passes |
