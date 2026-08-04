@@ -225,6 +225,13 @@ func (c *Client) ListManagedWorkers(ctx context.Context, namespace string, selec
 		if err != nil {
 			return nil, fmt.Errorf("managed worker Job %s/%s: %w", job.Namespace, job.Name, err)
 		}
+		inspection, err := hasInspectionShape(job)
+		if err != nil {
+			return nil, fmt.Errorf("managed worker Job %s/%s has ambiguous inspection shape: %w", job.Namespace, job.Name, err)
+		}
+		if inspection {
+			continue
+		}
 		if selector.SourcePVC != "" && identity.SourcePVC != selector.SourcePVC {
 			continue
 		}
@@ -278,6 +285,9 @@ func (c *Client) validateActiveWorkerPods(ctx context.Context, namespace string,
 		if selector.Operation != "" && identity.Operation != selector.Operation {
 			continue
 		}
+		if looksLikeInspectionPod(pod) {
+			continue
+		}
 		owner := metav1.GetControllerOf(pod)
 		if owner == nil || owner.Kind != "Job" || owner.Name == "" {
 			return fmt.Errorf("active managed worker Pod %s/%s has no exact controlling Job", pod.Namespace, pod.Name)
@@ -298,6 +308,14 @@ func (c *Client) validateActiveWorkerPods(ctx context.Context, namespace string,
 		seen[owner.UID] = pod.Name
 	}
 	return nil
+}
+
+func looksLikeInspectionPod(pod *corev1.Pod) bool {
+	if len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].Name != NFSVolumeName || pod.Spec.Volumes[0].PersistentVolumeClaim == nil || !pod.Spec.Volumes[0].PersistentVolumeClaim.ReadOnly || len(pod.Spec.Containers) != 1 {
+		return false
+	}
+	container := pod.Spec.Containers[0]
+	return container.Name == WorkerContainerName && len(container.Args) == 1 && container.Args[0] == "inspect" && len(container.VolumeMounts) == 1 && container.VolumeMounts[0].Name == NFSVolumeName && container.VolumeMounts[0].MountPath == NFSMountPath && container.VolumeMounts[0].ReadOnly
 }
 
 func isTerminalPod(pod *corev1.Pod) bool {

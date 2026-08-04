@@ -3,12 +3,15 @@
 package restic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,9 +117,150 @@ func TestRealResticExitThree(t *testing.T) {
 	}
 }
 
+func TestRealResticInspection(t *testing.T) {
+	image := requiredIntegrationImage(t)
+	ctx := context.Background()
+	mountRoot := t.TempDir()
+	ref := workerRepository(t)
+	inspectionRun := workerRun(t, "20260804t050607.000000000z-5555555555555555")
+	backupRun := workerRun(t, "20260804t060708.000000000z-6666666666666666")
+	request := repository.InspectionRequest{Version: repository.InspectionVersion, RunID: inspectionRun, Operation: run.OperationBackup, Repository: ref, CurrentRunID: backupRun}
+
+	// The canonical root is absent before any container is started. Inspection
+	// must not invoke Restic or turn this into initialization.
+	var termination bytes.Buffer
+	result, err := (Inspector{TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
+	if err != nil || result.Status != repository.InspectionRepositoryAbsent {
+		t.Fatalf("absent inspection = %#v, %v", result, err)
+	}
+
+	root, err := ref.Root(mountRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Initialize through a writable fixture, then use only a read-only mount for
+	// every actual inspection call.
+	command := dockerReadOnlyCommand{image: image, root: mountRoot}
+	writable := dockerBindCommand{image: image, root: mountRoot, readOnly: false}
+	if _, err := writable.Run(ctx, "-r", root, "init"); err != nil {
+		t.Fatal(err)
+	}
+	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
+	if err != nil || result.Status != repository.InspectionRepositoryReadable || result.NewestComplete.Found || result.CurrentRun == nil || result.CurrentRun.Found {
+		t.Fatalf("empty inspection = %#v, %v", result, err)
+	}
+
+	clone := filepath.Join(mountRoot, "clone")
+	if err := os.MkdirAll(clone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clone, "payload"), []byte("inspection"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tags, err := repository.BuildSnapshotTags(ref, backupRun, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arguments := []string{"-r", root, "backup", "--json"}
+	for _, tag := range tags.Values() {
+		arguments = append(arguments, "--tag", tag)
+	}
+	arguments = append(arguments, clone)
+	if _, err := writable.Run(ctx, arguments...); err != nil {
+		t.Fatal(err)
+	}
+	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
+	if err != nil || result.CurrentRun == nil || !result.CurrentRun.Found || result.CurrentRun.Snapshot.BackupComplete || result.NewestComplete.Found {
+		t.Fatalf("incomplete current-run inspection = %#v, %v", result, err)
+	}
+
+	list, err := writable.Run(ctx, "-r", root, "snapshots", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshots []repository.Snapshot
+	if err := json.Unmarshal(list, &snapshots); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := repository.FindSnapshotByRun(snapshots, ref, backupRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writable.Run(ctx, "-r", root, "tag", "--add", repository.BackupCompleteTag, candidate.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err = writable.Run(ctx, "-r", root, "snapshots", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(list, &snapshots); err != nil {
+		t.Fatal(err)
+	}
+	complete, err := repository.FindSnapshotByRun(snapshots, ref, backupRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if complete.ID == candidate.ID {
+		t.Fatal("backup-complete tag did not replace the snapshot ID")
+	}
+	request.RequestedSnapshotID = complete.ID
+	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
+	if err != nil || !result.NewestComplete.Found || !result.RequestedSnapshot.Found || result.RequestedSnapshot.Snapshot.ID != complete.ID {
+		t.Fatalf("complete exact inspection = %#v, %v", result, err)
+	}
+	if decoded, err := repository.DecodeInspectionResult(termination.Bytes()); err != nil || decoded.ValidateFor(request) != nil {
+		t.Fatalf("inspection termination result = %#v, %v", decoded, err)
+	}
+
+	unauthorized := dockerBindCommand{image: image, root: mountRoot, readOnly: true, password: "wrong"}
+	result, err = (Inspector{Restic: unauthorized, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
+	if err == nil || result.Status != repository.InspectionRepositoryError {
+		t.Fatalf("authentication failure = %#v, %v", result, err)
+	}
+}
+
 type dockerVolume struct {
 	image string
 	name  string
+}
+
+type dockerBindCommand struct {
+	image    string
+	root     string
+	readOnly bool
+	password string
+}
+
+func (command dockerBindCommand) Run(ctx context.Context, arguments ...string) ([]byte, error) {
+	password := command.password
+	if password == "" {
+		password = "integration-password"
+	}
+	volume := command.root + ":/repository"
+	if command.readOnly {
+		volume += ":ro"
+	}
+	converted := append([]string(nil), arguments...)
+	for index := 0; index+1 < len(converted); index++ {
+		if converted[index] == "-r" && strings.HasPrefix(converted[index+1], command.root) {
+			converted[index+1] = "/repository" + strings.TrimPrefix(converted[index+1], command.root)
+		}
+		if strings.HasPrefix(converted[index], command.root+string(filepath.Separator)) {
+			converted[index] = "/repository" + strings.TrimPrefix(converted[index], command.root)
+		}
+	}
+	args := []string{"run", "--rm", "--entrypoint", "/usr/local/bin/restic", "-e", "RESTIC_PASSWORD=" + password, "-v", volume, command.image}
+	args = append(args, converted...)
+	return exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+}
+
+type dockerReadOnlyCommand struct{ image, root string }
+
+func (command dockerReadOnlyCommand) Run(ctx context.Context, arguments ...string) ([]byte, error) {
+	return (dockerBindCommand{image: command.image, root: command.root, readOnly: true}).Run(ctx, arguments...)
 }
 
 func newDockerVolume(t *testing.T, image string) dockerVolume {
