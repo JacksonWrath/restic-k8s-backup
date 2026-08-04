@@ -64,7 +64,8 @@ long-running controller and does not define custom resources.
 
 The global configuration defines:
 
-- Cron schedule and target namespace scope.
+- Cron wake-up schedule and target namespace scope.
+- Backup interval.
 - Cluster name.
 - NFS server, export path, optional subpath, and CSI driver.
 - Source Restic password Secret and key.
@@ -85,6 +86,17 @@ PVCs opt in with:
 ```text
 backup.restic.io/enabled=true
 ```
+
+An enabled PVC may request one immediate backup with:
+
+```text
+backup.restic.io/force-backup=true
+```
+
+The orchestrator consumes this annotation atomically when it records the new
+current run. It is intended as an imperative development and operator trigger,
+not as a value that a manifest reconciler continuously reapplies. It is
+ignored in restore-only mode.
 
 A PVC may override:
 
@@ -199,8 +211,27 @@ previous run.
 Before applying new-cluster baseline safety, it resolves any PVC
 `current-run`. If exactly one snapshot for that run has `backup-complete` and
 the expected source tags, the orchestrator finalizes that interrupted run and
-then continues. A current run without a complete snapshot is ordinary
-incomplete work and is cleaned before replacement.
+then reevaluates whether another backup is due. A current run without a
+complete snapshot is ordinary incomplete work and is cleaned before one
+replacement attempt; completing that already-due work does not require the
+interval to elapse again.
+
+After resolving current work, a new backup is due when any of these is true:
+
+- The PVC has no prior successful backup.
+- The configured backup interval has elapsed since
+  `backup.restic.io/last-backup-completed-at`.
+- `backup.restic.io/force-backup=true` is present.
+
+The completion time used by this calculation is the time reported by the
+worker that created the backup, not the later time at which an interrupted run
+was finalized. Consequently, finalizing old work during a later wake-up does
+not postpone a backup that is already due.
+
+The CronJob schedule controls how often the finite orchestrator wakes to check
+PVCs; it is not itself the backup schedule. A backup starts on the first wake
+at or after its interval becomes due. Manually creating a Job from the CronJob
+therefore performs the same per-PVC due check and does not force every PVC.
 
 Normal backup is allowed when:
 
@@ -231,7 +262,9 @@ backup.restic.io/current-run=<run-id>
 
 This is temporary decision state, not history. It makes a crash after the
 worker adds `backup-complete` but before PVC milestone finalization
-recoverable without a repository-side commit protocol.
+recoverable without a repository-side commit protocol. The same atomic patch
+removes `backup.restic.io/force-backup` when a forced run is accepted, so a
+crash cannot lose the requested work or consume it twice.
 
 The orchestrator creates a CSI VolumeSnapshot of the source PVC and waits for
 it to become ready. It then creates a temporary PVC from that snapshot and
@@ -292,8 +325,11 @@ backup, verification, and maintenance outcomes.
 The same PVC patch clears `backup.restic.io/current-run`. On restart, exactly
 one `backup-complete` snapshot with the PVC's current run tag is sufficient to
 finalize that run after its source tags are validated, even if the worker died
-before emitting its final structured result. A current run with no complete
-snapshot is failed or incomplete work and is replaced from the beginning.
+before emitting its final structured result. After finalization, the
+orchestrator evaluates the worker-reported completion time against the backup
+interval and may start one newly due backup in the same invocation. A current
+run with no complete snapshot is failed or incomplete work and is replaced
+from the beginning.
 
 When verification succeeds, the source PVC additionally updates:
 
@@ -360,7 +396,10 @@ The next orchestrator invocation handles prior Kubernetes work as follows:
 - A terminal worker is read and its completed milestones are finalized if the
   orchestrator stopped before recording them.
 - A failed, expired, missing, or only partially prepared run is cleaned and
-  replaced from the beginning.
+  replaced from the beginning, up to one replacement attempt for that PVC in
+  the invocation.
+- After a completed interrupted run is finalized, a new worker is created only
+  when the backup interval is due or the PVC carries a force-backup request.
 - A worker has a configurable active deadline. After it is terminal and no Pod
   remains active, it cannot reserve capacity or block later backups.
 - Only active workers consume the configured concurrency limit.
@@ -474,6 +513,12 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 ## 14. Scheduling and concurrency
 
 - The Kubernetes CronJob uses `concurrencyPolicy: Forbid`.
+- The CronJob Job template uses `backoffLimit: 0` and `restartPolicy: Never`.
+  Interrupted work is recovered by a later wake-up; an automatic no-op retry
+  must not turn a verification or maintenance failure into apparent success.
+- The Cron schedule is a polling cadence. It should be shorter than or equal
+  to the backup interval; the difference bounds how late a due backup may
+  start.
 - The orchestrator has a configurable maximum number of active PVC workers,
   defaulting to one.
 - Before dispatch, it counts active workers carrying the stable installation
@@ -521,6 +566,8 @@ messages, command output, or stack traces into Kubernetes annotations.
 Local tests must cover:
 
 - Configuration defaults and per-PVC overrides.
+- Backup interval due/not-due handling, worker-time finalization, manual
+  CronJob-derived invocation behavior, and one-shot force-backup consumption.
 - Repository paths and tag parsing.
 - Restic exit statuses 0, 1, and 3.
 - Snapshot ID changes after tag updates.

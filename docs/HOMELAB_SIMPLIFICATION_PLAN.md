@@ -105,6 +105,7 @@ There is no repository-state subsystem and no general workflow framework.
    - `last-restore-completed-at`
    - `restore-snapshot`
    - `restore-allow-non-empty`
+   - `force-backup`
    - Existing snapshot-class and retention override keys.
 6. One typed worker result with independent fields for:
    - Backup completion and final current snapshot ID.
@@ -127,6 +128,10 @@ There is no repository-state subsystem and no general workflow framework.
 - `current-run` is written before pipeline resource creation. A matching
   `backup-complete` run can be finalized after a crash even when the worker
   result was not written.
+- The global backup interval and the worker-reported completion time determine
+  when each PVC is due. The CronJob schedule is only a wake-up cadence.
+- `force-backup=true` is consumed atomically with current-run creation and
+  makes one backup due regardless of the interval calculation.
 
 **Verification:**
 
@@ -160,11 +165,13 @@ The following tasks can start concurrently after F0.
 3. Keep normal and restore-only modes.
 4. Require full snapshot IDs for restore overrides.
 5. Add worker active deadline and global prune interval.
-6. Keep maximum concurrent workers and default it to one.
-7. Keep global daily/weekly retention defaults and per-PVC overrides.
-8. Keep an optional global verification interval.
-9. Require one immutable combined image setting.
-10. Ensure dry-run or cleanup-only validation requires only inputs used by
+6. Add a required positive global backup interval independent of the Cron
+   wake-up schedule.
+7. Keep maximum concurrent workers and default it to one.
+8. Keep global daily/weekly retention defaults and per-PVC overrides.
+9. Keep an optional global verification interval.
+10. Require one immutable combined image setting.
+11. Ensure dry-run or cleanup-only validation requires only inputs used by
     those modes.
 
 **Focused verification:**
@@ -294,18 +301,22 @@ go test ./internal/kube -run 'Infrastructure|Credential|Cleanup|NFS'
 **Tasks:**
 
 1. Render cluster name without a separate repository scope.
-2. Render global retention defaults, verification interval, prune interval,
-   maximum workers, worker deadline, and restore-only mode.
+2. Render backup interval, global retention defaults, verification interval,
+   prune interval, maximum workers, worker deadline, and restore-only mode.
 3. Remove explicit retention mode, bootstrap settings, obsolete recovery
    settings, and test-only durable-recovery controls.
 4. Collapse multiple image settings into one required immutable combined
    image. Remove contradictory floating defaults.
 5. Stamp stable installation labels on CronJob resources.
 6. Keep `concurrencyPolicy: Forbid`.
-7. Reduce RBAC after comparison with K1 and K2's final API calls. Expected
+7. Set the orchestrator Job template to `backoffLimit: 0` and
+   `restartPolicy: Never`; later Cron wakes perform recovery.
+8. Treat the Cron schedule as polling cadence and document that it should not
+   exceed the backup interval.
+9. Reduce RBAC after comparison with K1 and K2's final API calls. Expected
    removals include PV update and whole-PVC update. Keep only verbs actually
    exercised.
-8. Preserve a retain-style NFS PV reclaim policy.
+10. Preserve a retain-style NFS PV reclaim policy.
 
 **Focused verification:**
 
@@ -424,6 +435,8 @@ filtering. Fake argv tests alone are insufficient for these boundaries.
 6. Always delete terminal-run snapshot, clone, and verification PVC.
 7. Retain the most recent terminal Job/Pod and delete it immediately before its
    replacement is created.
+8. Project the worker-reported backup completion time rather than finalization
+   time so delayed crash recovery cannot postpone the next due backup.
 
 **Focused verification:**
 
@@ -471,14 +484,21 @@ go test ./internal/orchestrator -run 'Inventory|Schedul|Concurrent'
 
 1. Discover enabled PVCs and resolve global/per-PVC policy.
 2. Enforce the no-baseline/existing-complete-repository safety rule.
-3. Persist `current-run` before resource creation.
-4. Prepare snapshot, clone, and optional verification PVC.
-5. Create one worker.
-6. Reattach an active worker.
-7. Finalize a terminal worker or exact current-run completion.
-8. Clean and replace partial preparation or failed/expired work in the same
+3. Finalize current work before deciding whether another backup is due.
+4. Compare the worker-reported last completion time with the global backup
+   interval for each PVC.
+5. Accept `force-backup=true` as a one-shot per-PVC override and consume it
+   atomically with current-run creation.
+6. Persist `current-run` before resource creation.
+7. Prepare snapshot, clone, and optional verification PVC.
+8. Create one worker.
+9. Reattach an active worker.
+10. Finalize a terminal worker or exact current-run completion.
+11. Clean and replace partial preparation or failed/expired work in the same
    invocation.
-9. Never adopt a repository or automatically restore.
+12. Treat every manually created Job from the CronJob as a normal poll: back up
+    only PVCs that are due or forced.
+13. Never adopt a repository or automatically restore.
 
 The task uses fakes for O1/O2/K1/R2 until integration. It must not edit
 `service.go`.
@@ -547,8 +567,8 @@ go test ./internal/orchestrator ./internal/restic -run 'Restore'
 3. Keep operations limited to backup and restore.
 4. Continue independent PVCs after a failure and aggregate a final nonzero
    result when any component failed.
-5. Remove `JOB_NAME`-based durable identity and repository-state subcommand
-   dispatch.
+5. Remove `JOB_NAME`-based ownership, pipeline identity, and scheduling logic,
+   plus repository-state subcommand dispatch.
 6. Preserve finite execution, signal handling, logging, and client creation.
 
 **Focused verification:**
@@ -648,20 +668,26 @@ After I1 establishes the runtime, E2 and DOC1 can proceed concurrently.
    forgets; deferred prune later reclaims data.
 6. Crash after `backup-complete` but before PVC finalization recovers through
    `current-run`.
-7. Active worker is reobserved; expired or terminal failed work is replaced in
+7. Finalizing an old run uses its worker completion time and starts one new
+   backup in the same invocation when the global interval is already due.
+8. A one-shot per-PVC force annotation starts an immediate backup, is consumed
+   with current-run creation, and is not duplicated after interruption.
+9. A manually created Job from the CronJob backs up only due or forced PVCs;
+   it does not force the entire discovered set.
+10. Active worker is reobserved; expired or terminal failed work is replaced in
    the same invocation.
-8. Global retention and one per-PVC override both work; due prune is global and
+11. Global retention and one per-PVC override both work; due prune is global and
    maintenance failure does not revoke backup completion.
-9. Restore-only selects newest complete by default and an older complete
+12. Restore-only selects newest complete by default and an older complete
    snapshot by full ID.
-10. Restore refuses active mounts and non-empty targets without the explicit
+13. Restore refuses active mounts and non-empty targets without the explicit
     override.
-11. Normal mode refuses an existing repository without a local baseline.
-12. NFS create/reuse, partial-pair refusal, incompatible-pair refusal, and no
+14. Normal mode refuses an existing repository without a local baseline.
+15. NFS create/reuse, partial-pair refusal, incompatible-pair refusal, and no
     repair.
-13. Explicit cleanup deletes matching-instance Kubernetes resources, preserves
+16. Explicit cleanup deletes matching-instance Kubernetes resources, preserves
     unmatched resources and active NFS mounts, and leaves NFS repository data.
-14. A completed worker Job/Pod remains until its replacement is about to be
+17. A completed worker Job/Pod remains until its replacement is about to be
     created.
 
 **Verification:**
@@ -782,6 +808,11 @@ The simplification is complete when:
 - No custom repository metadata or locking protocol remains.
 - No automatic restore or adoption behavior remains.
 - Failed or incomplete work cannot block later scheduled backups indefinitely.
+- Backup due-ness is based on a global interval and the original worker
+  completion time, not CronJob identity or delayed finalization time.
+- The CronJob is a finite polling mechanism and manual CronJob-derived Jobs do
+  not force every PVC.
+- A per-PVC force annotation safely creates one immediate backup.
 - Backup completion remains truthful when verification or maintenance fails.
 - Global retention defaults and per-PVC overrides work.
 - Prune cadence is global and best-effort.
