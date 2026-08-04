@@ -405,15 +405,19 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 	return true, nil
 }
 func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, op run.Operation, current run.ID, requested string, items []kube.ManagedInspection, canCreate bool) (repository.InspectionResult, bool, bool, error) {
-	matching := 0
+	var matching *kube.ManagedInspection
 	for _, i := range items {
 		if i.Identity.SourcePVC != pvc.Name {
 			continue
 		}
-		matching++
-		if matching > 1 {
+		if matching != nil {
 			return repository.InspectionResult{}, false, false, fmt.Errorf("multiple inspection Jobs exist for PVC")
 		}
+		inspection := i
+		matching = &inspection
+	}
+	if matching != nil {
+		i := *matching
 		request, err := inspectionRequestFromJob(i.Job)
 		if err != nil {
 			return repository.InspectionResult{}, false, false, err
