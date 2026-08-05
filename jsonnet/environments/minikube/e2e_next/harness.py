@@ -13,10 +13,10 @@ from .scenarios import run_infrastructure_smoke, run_scenario
 def main(argv: Sequence[str]) -> int:
     try:
         # Both validations precede dispatch. E0 dispatches only explicit failures.
-        HarnessConfig.from_environ()
+        config = HarnessConfig.from_environ()
         invocation = parse_invocation(argv)
         if invocation.command == "infra-smoke":
-            run_infrastructure_smoke()
+            run_infrastructure_smoke(config)
         else:
             assert invocation.scenario is not None
             run_scenario(invocation.scenario)

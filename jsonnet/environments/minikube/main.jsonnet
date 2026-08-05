@@ -4,9 +4,11 @@ local imageTag = std.extVar('imageTag');
 backup.backupOrchestrator({
   namespace: 'default',
   targetNamespace: '',
-  nfsServer: '127.0.0.1',
-  nfsPath: '/tmp/restic-nfs-test',
-  nfsCsiDriver: 'hostPath',
+  // This in-profile test endpoint is supplied only by e2e_next.infrastructure.
+  // Production renders retain their configured NFS endpoint and CSI driver.
+  nfsServer: 'e2e-nfs-server.e2e-infra.svc.cluster.local',
+  nfsPath: '/',
+  nfsCsiDriver: 'nfs.csi.k8s.io',
   snapshotClass: 'csi-hostpath-snapclass',
   resticSecretName: 'restic-repo-passwords',
   resticSecretKey: 'default-password',

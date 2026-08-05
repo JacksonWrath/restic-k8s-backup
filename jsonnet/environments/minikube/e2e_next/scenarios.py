@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .config import validate_scenario
+from .config import HarnessConfig, validate_scenario
 from .errors import ScenarioNotImplemented
+from .infrastructure import run_infrastructure_smoke as _run_infrastructure_smoke
 
 
 def backup_scheduling() -> None:
@@ -37,5 +38,5 @@ def run_scenario(name: str) -> None:
     _DISPATCH[name]()
 
 
-def run_infrastructure_smoke() -> None:
-    raise ScenarioNotImplemented("infrastructure smoke is not implemented (E0 scaffold)")
+def run_infrastructure_smoke(config: HarnessConfig) -> None:
+    _run_infrastructure_smoke(config)
