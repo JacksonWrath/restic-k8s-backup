@@ -7,7 +7,7 @@ GOENV := GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE)
 BIN_DIR := $(CURDIR)/bin
 BIN := $(BIN_DIR)/backup-orchestrator
 
-.PHONY: all build unit-test restic-integration e2e test clean
+.PHONY: all build unit-test restic-integration e2e e2e-next-infra-smoke e2e-next-scenario test clean
 
 all: test
 
@@ -32,6 +32,15 @@ restic-integration:
 
 e2e:
 	./jsonnet/environments/minikube/run-e2e.sh
+
+# Temporary replacement-harness entry points. E0 deliberately makes valid
+# invocations fail as not implemented before they can mutate a cluster.
+e2e-next-infra-smoke:
+	python3 ./jsonnet/environments/minikube/run-e2e-next.py infra-smoke
+
+e2e-next-scenario:
+	@test -n "$(E2E_SCENARIO)" || { echo 'E2E_SCENARIO is required' >&2; exit 2; }
+	python3 ./jsonnet/environments/minikube/run-e2e-next.py scenario "$(E2E_SCENARIO)"
 
 test: build unit-test e2e
 
