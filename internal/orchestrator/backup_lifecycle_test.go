@@ -303,11 +303,11 @@ func TestTerminalBackupResultTransitions(t *testing.T) {
 			dynamic := newDynamicClient()
 			seedBackupArtifacts(t, client, dynamic, pvc, current, true)
 			o := testOrchestratorWithDynamic(client, dynamic)
-			workers, err := o.kube.ListManagedWorkers(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
+			managed, err := o.kube.ListManagedWork(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = o.reconcileTerminalWorkers(context.Background(), pvc, workers)
+			_, err = o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
 			if (err != nil) != tc.wantInvocationFailure {
 				t.Fatalf("err=%v", err)
 			}

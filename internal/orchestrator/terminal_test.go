@@ -34,11 +34,11 @@ func TestTerminalReconciliationReturnsKnownFailureSeparately(t *testing.T) {
 	job, pod := workerFixture(t, "restore-old", "data", run.OperationRestore, true, string(encoded))
 	client := fake.NewSimpleClientset(job, pod)
 	o := testOrchestrator(client)
-	workers, err := o.kube.ListManagedWorkers(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
+	managed, err := o.kube.ListManagedWork(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := o.reconcileTerminalWorkers(context.Background(), enabledPVC("apps", "data"), workers)
+	result, err := o.reconcileTerminalWorkers(context.Background(), enabledPVC("apps", "data"), managed.Workers)
 	if result.evidence != terminalEvidenceKnown || err == nil {
 		t.Fatalf("result=%v err=%v", result, err)
 	}

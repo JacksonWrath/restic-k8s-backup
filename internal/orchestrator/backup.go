@@ -271,11 +271,11 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 }
 
 func (o *Orchestrator) deleteRetainedWorkers(ctx context.Context, namespace, pvc string, operation run.Operation) error {
-	workers, err := o.kube.ListManagedWorkers(ctx, namespace, kube.WorkerSelector{Instance: o.config.ClusterName, SourcePVC: pvc, Operation: operation})
+	managed, err := o.kube.ListManagedWork(ctx, namespace, kube.WorkerSelector{Instance: o.config.ClusterName, SourcePVC: pvc, Operation: operation})
 	if err != nil {
 		return err
 	}
-	for _, worker := range workers {
+	for _, worker := range managed.Workers {
 		if worker.Terminal {
 			if err := o.kube.DeleteManagedWorker(ctx, namespace, worker.Job.Name, worker.Identity); err != nil {
 				return err

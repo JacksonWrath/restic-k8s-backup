@@ -88,33 +88,33 @@ func TestListEnabledPVCsAndManagedWorkersNarrowByIdentity(t *testing.T) {
 	if err != nil || len(pvcs) != 1 || pvcs[0].Name != "included" {
 		t.Fatalf("ListEnabledPVCs = %#v, %v", pvcs, err)
 	}
-	workers, err := kubeClient.ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data", Operation: run.OperationBackup})
-	if err != nil || len(workers) != 1 || workers[0].Job.Name != "wanted" {
-		t.Fatalf("ListManagedWorkers = %#v, %v", workers, err)
+	managed, err := kubeClient.ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data", Operation: run.OperationBackup})
+	if err != nil || len(managed.Workers) != 1 || managed.Workers[0].Job.Name != "wanted" || len(managed.Inspections) != 0 {
+		t.Fatalf("ListManagedWork = %#v, %v", managed, err)
 	}
 }
 
-func TestListManagedWorkersFailsClosedForMalformedEphemeralJob(t *testing.T) {
+func TestListManagedWorkFailsClosedForMalformedEphemeralJob(t *testing.T) {
 	stable, err := StableMetadata(testInstance)
 	if err != nil {
 		t.Fatal(err)
 	}
 	stable.Labels[run.LabelRunID] = ""
 	client := fake.NewSimpleClientset(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "malformed", Namespace: "apps", Labels: stable.Labels}})
-	_, err = NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+	_, err = NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
 	if err == nil || !strings.Contains(err.Error(), "run ID") {
 		t.Fatalf("malformed ephemeral worker error = %v", err)
 	}
 }
 
-func TestListManagedWorkersAccountsForActivePods(t *testing.T) {
+func TestListManagedWorkAccountsForActivePods(t *testing.T) {
 	identity := testIdentity(t, run.OperationBackup)
 	metadata, _ := identity.metadata()
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
 	t.Run("active orphan fails closed", func(t *testing.T) {
 		orphan := controlledWorkerPod("orphan", job)
 		client := fake.NewSimpleClientset(orphan)
-		_, err := NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		_, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
 		if err == nil || !strings.Contains(err.Error(), "inventoried exact Job UID") {
 			t.Fatalf("active orphan discovery error = %v", err)
 		}
@@ -122,18 +122,18 @@ func TestListManagedWorkersAccountsForActivePods(t *testing.T) {
 	t.Run("exact controlled Pod is accepted", func(t *testing.T) {
 		pod := controlledWorkerPod("controlled", job)
 		client := fake.NewSimpleClientset(job, pod)
-		workers, err := NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
-		if err != nil || len(workers) != 1 || workers[0].Job.Name != job.Name {
-			t.Fatalf("exact controlled Pod discovery = %#v, %v", workers, err)
+		managed, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || len(managed.Workers) != 1 || managed.Workers[0].Job.Name != job.Name || len(managed.Inspections) != 0 {
+			t.Fatalf("exact controlled Pod discovery = %#v, %v", managed, err)
 		}
 	})
 	t.Run("terminal orphan does not reserve capacity", func(t *testing.T) {
 		orphan := controlledWorkerPod("terminal", job)
 		orphan.Status.Phase = corev1.PodSucceeded
 		client := fake.NewSimpleClientset(orphan)
-		workers, err := NewClient(client, nil).ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
-		if err != nil || len(workers) != 0 {
-			t.Fatalf("terminal orphan discovery = %#v, %v", workers, err)
+		managed, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || len(managed.Workers) != 0 || len(managed.Inspections) != 0 {
+			t.Fatalf("terminal orphan discovery = %#v, %v", managed, err)
 		}
 	})
 }

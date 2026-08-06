@@ -195,42 +195,56 @@ type ManagedWorker struct {
 	Succeeded bool
 }
 
-func (c *Client) ListManagedWorkers(ctx context.Context, namespace string, selector WorkerSelector) ([]ManagedWorker, error) {
+// ManagedWorkInventory classifies every ephemeral Job once, then validates
+// active Pods through their exact controlling Job UID. Pod admission may add
+// volumes, mounts, or containers, so a Pod's shape is not a durable work-kind
+// identity.
+type ManagedWorkInventory struct {
+	Workers     []ManagedWorker
+	Inspections []ManagedInspection
+}
+
+type inventoriedManagedJob struct {
+	name     string
+	kind     string
+	identity ManagedIdentity
+	terminal bool
+}
+
+func (c *Client) ListManagedWork(ctx context.Context, namespace string, selector WorkerSelector) (ManagedWorkInventory, error) {
 	if _, err := StableMetadata(selector.Instance); err != nil {
-		return nil, err
+		return ManagedWorkInventory{}, err
 	}
 	if selector.SourcePVC != "" {
 		if err := validateFinalLabelValue("source PVC", selector.SourcePVC); err != nil {
-			return nil, err
+			return ManagedWorkInventory{}, err
 		}
 	}
 	if selector.Operation != "" {
 		if err := selector.Operation.Validate(); err != nil {
-			return nil, err
+			return ManagedWorkInventory{}, err
 		}
 	}
 	list, err := c.typed.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(selector.Instance)})
 	if err != nil {
-		return nil, fmt.Errorf("list managed worker Jobs: %w", err)
+		return ManagedWorkInventory{}, fmt.Errorf("list managed Jobs: %w", err)
 	}
-	workers := make([]ManagedWorker, 0, len(list.Items))
+	result := ManagedWorkInventory{Workers: make([]ManagedWorker, 0, len(list.Items))}
+	byUID := make(map[types.UID]inventoriedManagedJob, len(list.Items))
 	for index := range list.Items {
 		job := &list.Items[index]
 		if !hasEphemeralRunID(job.GetLabels()) {
 			// CronJob-derived orchestrator Jobs carry only the stable labels.
-			// Their absence of run-id proves that they are not PVC workers.
+			// Their absence of run-id proves that they are not ephemeral PVC work.
 			continue
 		}
 		identity, err := identityFromJob(job, selector.Instance)
 		if err != nil {
-			return nil, fmt.Errorf("managed worker Job %s/%s: %w", job.Namespace, job.Name, err)
+			return ManagedWorkInventory{}, fmt.Errorf("managed Job %s/%s: %w", job.Namespace, job.Name, err)
 		}
 		inspection, err := hasInspectionShape(job)
 		if err != nil {
-			return nil, fmt.Errorf("managed worker Job %s/%s has ambiguous inspection shape: %w", job.Namespace, job.Name, err)
-		}
-		if inspection {
-			continue
+			return ManagedWorkInventory{}, fmt.Errorf("managed Job %s/%s has ambiguous inspection shape: %w", job.Namespace, job.Name, err)
 		}
 		if selector.SourcePVC != "" && identity.SourcePVC != selector.SourcePVC {
 			continue
@@ -239,13 +253,27 @@ func (c *Client) ListManagedWorkers(ctx context.Context, namespace string, selec
 			continue
 		}
 		terminal, succeeded := managedJobCompletion(job.Status)
-		workers = append(workers, ManagedWorker{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded})
+		kind := "worker"
+		if inspection {
+			kind = "inspection"
+			result.Inspections = append(result.Inspections, ManagedInspection{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded})
+		} else {
+			result.Workers = append(result.Workers, ManagedWorker{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded})
+		}
+		if job.UID == "" {
+			continue
+		}
+		if prior, duplicate := byUID[job.UID]; duplicate {
+			return ManagedWorkInventory{}, fmt.Errorf("managed Jobs %s/%s and %s/%s share UID %q", namespace, prior.name, namespace, job.Name, job.UID)
+		}
+		byUID[job.UID] = inventoriedManagedJob{name: job.Name, kind: kind, identity: identity, terminal: terminal}
 	}
-	if err := c.validateActiveWorkerPods(ctx, namespace, selector, workers); err != nil {
-		return nil, err
+	if err := c.validateActiveManagedWorkPods(ctx, namespace, selector, byUID); err != nil {
+		return ManagedWorkInventory{}, err
 	}
-	sort.Slice(workers, func(i, j int) bool { return workers[i].Job.Name < workers[j].Job.Name })
-	return workers, nil
+	sort.Slice(result.Workers, func(i, j int) bool { return result.Workers[i].Job.Name < result.Workers[j].Job.Name })
+	sort.Slice(result.Inspections, func(i, j int) bool { return result.Inspections[i].Job.Name < result.Inspections[j].Job.Name })
+	return result, nil
 }
 
 func hasEphemeralRunID(labels map[string]string) bool {
@@ -253,21 +281,14 @@ func hasEphemeralRunID(labels map[string]string) bool {
 	return found
 }
 
-// validateActiveWorkerPods ensures that every active ephemeral Pod is tied to
-// one of this inventory's exact Job UIDs. An orphan or inconsistent active Pod
-// reserves capacity by failing discovery rather than disappearing from S5's
+// validateActiveManagedWorkPods ensures that every active ephemeral Pod is
+// tied to one exact classified Job UID. An orphan or inconsistent active Pod
+// reserves capacity by failing discovery rather than disappearing from
 // dispatch accounting. Terminal orphan Pods do not consume capacity.
-func (c *Client) validateActiveWorkerPods(ctx context.Context, namespace string, selector WorkerSelector, workers []ManagedWorker) error {
-	byUID := make(map[types.UID]int, len(workers))
-	for index := range workers {
-		job := workers[index].Job
-		if job.UID != "" {
-			byUID[job.UID] = index
-		}
-	}
+func (c *Client) validateActiveManagedWorkPods(ctx context.Context, namespace string, selector WorkerSelector, byUID map[types.UID]inventoriedManagedJob) error {
 	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(selector.Instance)})
 	if err != nil {
-		return fmt.Errorf("list managed worker Pods: %w", err)
+		return fmt.Errorf("list managed Pods: %w", err)
 	}
 	seen := make(map[types.UID]string)
 	for index := range pods.Items {
@@ -277,7 +298,7 @@ func (c *Client) validateActiveWorkerPods(ctx context.Context, namespace string,
 		}
 		identity, err := identityFromObject(pod, selector.Instance)
 		if err != nil {
-			return fmt.Errorf("active managed worker Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			return fmt.Errorf("active managed Pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
 		if selector.SourcePVC != "" && identity.SourcePVC != selector.SourcePVC {
 			continue
@@ -285,37 +306,26 @@ func (c *Client) validateActiveWorkerPods(ctx context.Context, namespace string,
 		if selector.Operation != "" && identity.Operation != selector.Operation {
 			continue
 		}
-		if looksLikeInspectionPod(pod) {
-			continue
-		}
 		owner := metav1.GetControllerOf(pod)
 		if owner == nil || owner.Kind != "Job" || owner.Name == "" {
-			return fmt.Errorf("active managed worker Pod %s/%s has no exact controlling Job", pod.Namespace, pod.Name)
+			return fmt.Errorf("active managed Pod %s/%s has no exact controlling Job", pod.Namespace, pod.Name)
 		}
-		workerIndex, found := byUID[owner.UID]
-		if !found || workers[workerIndex].Job.Name != owner.Name {
-			return fmt.Errorf("active managed worker Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)
+		job, found := byUID[owner.UID]
+		if !found || job.name != owner.Name {
+			return fmt.Errorf("active managed Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)
 		}
-		if workers[workerIndex].Identity != identity {
-			return fmt.Errorf("active managed worker Pod %s/%s identity does not match its controlling Job", pod.Namespace, pod.Name)
+		if job.identity != identity {
+			return fmt.Errorf("active managed %s Pod %s/%s identity does not match its controlling Job", job.kind, pod.Namespace, pod.Name)
 		}
-		if workers[workerIndex].Terminal {
-			return fmt.Errorf("active managed worker Pod %s/%s is controlled by a terminal Job", pod.Namespace, pod.Name)
+		if job.terminal {
+			return fmt.Errorf("active managed %s Pod %s/%s is controlled by a terminal Job", job.kind, pod.Namespace, pod.Name)
 		}
 		if prior, duplicate := seen[owner.UID]; duplicate {
-			return fmt.Errorf("active managed worker Job %s/%s UID %q has multiple Pods %q and %q", namespace, owner.Name, owner.UID, prior, pod.Name)
+			return fmt.Errorf("active managed %s Job %s/%s UID %q has multiple Pods %q and %q", job.kind, namespace, owner.Name, owner.UID, prior, pod.Name)
 		}
 		seen[owner.UID] = pod.Name
 	}
 	return nil
-}
-
-func looksLikeInspectionPod(pod *corev1.Pod) bool {
-	if len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].Name != NFSVolumeName || pod.Spec.Volumes[0].PersistentVolumeClaim == nil || !pod.Spec.Volumes[0].PersistentVolumeClaim.ReadOnly || len(pod.Spec.Containers) != 1 {
-		return false
-	}
-	container := pod.Spec.Containers[0]
-	return container.Name == WorkerContainerName && len(container.Args) == 1 && container.Args[0] == "inspect" && len(container.VolumeMounts) == 1 && container.VolumeMounts[0].Name == NFSVolumeName && container.VolumeMounts[0].MountPath == NFSMountPath && container.VolumeMounts[0].ReadOnly
 }
 
 func isTerminalPod(pod *corev1.Pod) bool {

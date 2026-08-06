@@ -242,7 +242,7 @@ func serverDefaultedInspectionJob(expected *batchv1.Job) *batchv1.Job {
 	return job
 }
 
-func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
+func TestListManagedWorkFailsClosedForActiveInspectionPods(t *testing.T) {
 	newInspection := func(t *testing.T) (*batchv1.Job, InspectionJobSpec) {
 		t.Helper()
 		spec := kubeInspectionSpec(t)
@@ -256,10 +256,12 @@ func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
 	t.Run("active exact pod is inventoried", func(t *testing.T) {
 		job, _ := newInspection(t)
 		pod := controlledInspectionPod("inspect-pod", job)
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "kube-api-access-test", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{}}})
+		pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "kube-api-access-test", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
 		client := fake.NewSimpleClientset(job, pod)
-		items, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data", Operation: run.OperationBackup})
-		if err != nil || len(items) != 1 || items[0].Job.Name != job.Name {
-			t.Fatalf("inspections = %#v, %v", items, err)
+		managed, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data", Operation: run.OperationBackup})
+		if err != nil || len(managed.Inspections) != 1 || managed.Inspections[0].Job.Name != job.Name || len(managed.Workers) != 0 {
+			t.Fatalf("managed work = %#v, %v", managed, err)
 		}
 	})
 	t.Run("terminal orphan does not reserve capacity", func(t *testing.T) {
@@ -267,16 +269,16 @@ func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
 		pod := controlledInspectionPod("terminal", job)
 		pod.Status.Phase = corev1.PodSucceeded
 		client := fake.NewSimpleClientset(pod)
-		items, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
-		if err != nil || len(items) != 0 {
-			t.Fatalf("terminal orphan inspections = %#v, %v", items, err)
+		managed, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || len(managed.Inspections) != 0 || len(managed.Workers) != 0 {
+			t.Fatalf("terminal orphan managed work = %#v, %v", managed, err)
 		}
 	})
 	t.Run("active orphan fails closed", func(t *testing.T) {
 		job, _ := newInspection(t)
 		pod := controlledInspectionPod("orphan", job)
 		client := fake.NewSimpleClientset(pod)
-		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		_, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
 		if err == nil || !strings.Contains(err.Error(), "inventoried exact Job UID") {
 			t.Fatalf("orphan inspection error = %v", err)
 		}
@@ -286,9 +288,9 @@ func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
 		pod := controlledInspectionPod("other-source", job)
 		pod.Labels[run.LabelSourcePVC] = "other"
 		client := fake.NewSimpleClientset(pod)
-		items, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data"})
-		if err != nil || len(items) != 0 {
-			t.Fatalf("other source selector = %#v, %v", items, err)
+		managed, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance, SourcePVC: "data"})
+		if err != nil || len(managed.Inspections) != 0 || len(managed.Workers) != 0 {
+			t.Fatalf("other source selector = %#v, %v", managed, err)
 		}
 	})
 	t.Run("mismatched owner fails closed", func(t *testing.T) {
@@ -296,16 +298,26 @@ func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
 		pod := controlledInspectionPod("mismatched", job)
 		pod.OwnerReferences[0].UID = types.UID("other")
 		client := fake.NewSimpleClientset(job, pod)
-		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		_, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
 		if err == nil || !strings.Contains(err.Error(), "inventoried exact Job UID") {
 			t.Fatalf("mismatched inspection owner error = %v", err)
+		}
+	})
+	t.Run("mismatched identity fails closed", func(t *testing.T) {
+		job, _ := newInspection(t)
+		pod := controlledInspectionPod("mismatched", job)
+		pod.Labels[run.LabelSourcePVC] = "other"
+		client := fake.NewSimpleClientset(job, pod)
+		_, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err == nil || !strings.Contains(err.Error(), "identity does not match") {
+			t.Fatalf("mismatched inspection identity error = %v", err)
 		}
 	})
 	t.Run("duplicate exact pods fail closed", func(t *testing.T) {
 		job, _ := newInspection(t)
 		one, two := controlledInspectionPod("one", job), controlledInspectionPod("two", job)
 		client := fake.NewSimpleClientset(job, one, two)
-		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		_, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
 		if err == nil || !strings.Contains(err.Error(), "multiple Pods") {
 			t.Fatalf("duplicate inspection Pods error = %v", err)
 		}
@@ -315,7 +327,7 @@ func TestListManagedInspectionsFailsClosedForActivePods(t *testing.T) {
 		job.Status.Succeeded = 1
 		pod := controlledInspectionPod("active", job)
 		client := fake.NewSimpleClientset(job, pod)
-		_, err := NewClient(client, nil).ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		_, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
 		if err == nil || !strings.Contains(err.Error(), "terminal Job") {
 			t.Fatalf("terminal inspection Job error = %v", err)
 		}
@@ -328,7 +340,7 @@ func controlledInspectionPod(name string, job *batchv1.Job) *corev1.Pod {
 	return pod
 }
 
-func TestListManagedInspectionsExcludesInspectionFromWorkers(t *testing.T) {
+func TestListManagedWorkClassifiesInspectionAndWorkerJobs(t *testing.T) {
 	spec := kubeInspectionSpec(t)
 	inspection, err := BuildInspectionJob(spec)
 	if err != nil {
@@ -340,12 +352,8 @@ func TestListManagedInspectionsExcludesInspectionFromWorkers(t *testing.T) {
 	}
 	client := fake.NewSimpleClientset(inspection, worker)
 	kubeClient := NewClient(client, nil)
-	inspections, err := kubeClient.ListManagedInspections(context.Background(), "apps", WorkerSelector{Instance: testInstance})
-	if err != nil || len(inspections) != 1 || inspections[0].Job.Name != "inspect" {
-		t.Fatalf("inspections = %#v, %v", inspections, err)
-	}
-	workers, err := kubeClient.ListManagedWorkers(context.Background(), "apps", WorkerSelector{Instance: testInstance})
-	if err != nil || len(workers) != 1 || workers[0].Job.Name != "backup" {
-		t.Fatalf("workers = %#v, %v", workers, err)
+	managed, err := kubeClient.ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+	if err != nil || len(managed.Inspections) != 1 || managed.Inspections[0].Job.Name != "inspect" || len(managed.Workers) != 1 || managed.Workers[0].Job.Name != "backup" {
+		t.Fatalf("managed work = %#v, %v", managed, err)
 	}
 }

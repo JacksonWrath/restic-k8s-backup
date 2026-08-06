@@ -25,25 +25,21 @@ func (o *Orchestrator) inventory(ctx context.Context, namespaces []string) (*inv
 	inv := &inventory{byNamespace: make(map[string]namespaceInventory, len(namespaces)), uncertain: make(map[string]map[string]bool)}
 	active := 0
 	for _, ns := range namespaces {
-		workers, err := o.kube.ListManagedWorkers(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
+		managed, err := o.kube.ListManagedWork(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
 		if err != nil {
-			return nil, fmt.Errorf("inventory workers in %s: %w", ns, err)
+			return nil, fmt.Errorf("inventory managed work in %s: %w", ns, err)
 		}
-		inspections, err := o.kube.ListManagedInspections(ctx, ns, kube.WorkerSelector{Instance: o.config.ClusterName})
-		if err != nil {
-			return nil, fmt.Errorf("inventory inspections in %s: %w", ns, err)
-		}
-		for _, worker := range workers {
+		for _, worker := range managed.Workers {
 			if !worker.Terminal {
 				active++
 			}
 		}
-		for _, inspection := range inspections {
+		for _, inspection := range managed.Inspections {
 			if !inspection.Terminal {
 				active++
 			}
 		}
-		inv.byNamespace[ns] = namespaceInventory{workers: workers, inspections: inspections}
+		inv.byNamespace[ns] = namespaceInventory{workers: managed.Workers, inspections: managed.Inspections}
 	}
 	inv.remaining = o.config.MaxWorkers - active
 	return inv, nil

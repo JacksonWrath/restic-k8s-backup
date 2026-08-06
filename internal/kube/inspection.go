@@ -14,7 +14,6 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 type ManagedInspection struct {
@@ -22,111 +21,6 @@ type ManagedInspection struct {
 	Identity  ManagedIdentity
 	Terminal  bool
 	Succeeded bool
-}
-
-// ListManagedInspections inventories only Jobs with the exact NFS-only
-// inspection shape. S5 counts active entries from this list alongside active
-// backup and restore workers; it must not infer inspection state from names.
-func (c *Client) ListManagedInspections(ctx context.Context, namespace string, selector WorkerSelector) ([]ManagedInspection, error) {
-	if _, err := StableMetadata(selector.Instance); err != nil {
-		return nil, err
-	}
-	if selector.SourcePVC != "" {
-		if err := validateFinalLabelValue("source PVC", selector.SourcePVC); err != nil {
-			return nil, err
-		}
-	}
-	if selector.Operation != "" {
-		if err := selector.Operation.Validate(); err != nil {
-			return nil, err
-		}
-	}
-	jobs, err := c.typed.BatchV1().Jobs(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(selector.Instance)})
-	if err != nil {
-		return nil, fmt.Errorf("list managed inspection Jobs: %w", err)
-	}
-	inspections := make([]ManagedInspection, 0)
-	for index := range jobs.Items {
-		job := &jobs.Items[index]
-		if !hasEphemeralRunID(job.Labels) {
-			continue
-		}
-		identity, err := identityFromJob(job, selector.Instance)
-		if err != nil {
-			return nil, fmt.Errorf("managed inspection Job %s/%s: %w", job.Namespace, job.Name, err)
-		}
-		matches, err := hasInspectionShape(job)
-		if err != nil {
-			return nil, fmt.Errorf("managed inspection Job %s/%s: %w", job.Namespace, job.Name, err)
-		}
-		if !matches {
-			continue
-		}
-		if selector.SourcePVC != "" && selector.SourcePVC != identity.SourcePVC {
-			continue
-		}
-		if selector.Operation != "" && selector.Operation != identity.Operation {
-			continue
-		}
-		terminal, succeeded := managedJobCompletion(job.Status)
-		inspections = append(inspections, ManagedInspection{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded})
-	}
-	if err := c.validateActiveInspectionPods(ctx, namespace, selector, inspections); err != nil {
-		return nil, err
-	}
-	return inspections, nil
-}
-
-// validateActiveInspectionPods gives inspection Pods the same fail-closed
-// capacity accounting as workers. A shaped active Pod without one exact
-// inventoried Job is uncertainty, not evidence that capacity is free.
-func (c *Client) validateActiveInspectionPods(ctx context.Context, namespace string, selector WorkerSelector, inspections []ManagedInspection) error {
-	byUID := make(map[types.UID]int, len(inspections))
-	for index := range inspections {
-		if uid := inspections[index].Job.UID; uid != "" {
-			byUID[uid] = index
-		}
-	}
-	pods, err := c.typed.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: stableSelector(selector.Instance)})
-	if err != nil {
-		return fmt.Errorf("list managed inspection Pods: %w", err)
-	}
-	seen := make(map[types.UID]string)
-	for index := range pods.Items {
-		pod := &pods.Items[index]
-		if !hasEphemeralRunID(pod.Labels) || isTerminalPod(pod) || !looksLikeInspectionPod(pod) {
-			continue
-		}
-		identity, err := identityFromObject(pod, selector.Instance)
-		if err != nil {
-			return fmt.Errorf("active managed inspection Pod %s/%s: %w", pod.Namespace, pod.Name, err)
-		}
-		if selector.SourcePVC != "" && selector.SourcePVC != identity.SourcePVC {
-			continue
-		}
-		if selector.Operation != "" && selector.Operation != identity.Operation {
-			continue
-		}
-		owner := metav1.GetControllerOf(pod)
-		if owner == nil || owner.Kind != "Job" || owner.Name == "" {
-			return fmt.Errorf("active managed inspection Pod %s/%s has no exact controlling Job", pod.Namespace, pod.Name)
-		}
-		inspectionIndex, found := byUID[owner.UID]
-		if !found || inspections[inspectionIndex].Job.Name != owner.Name {
-			return fmt.Errorf("active managed inspection Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)
-		}
-		if inspections[inspectionIndex].Identity != identity {
-			return fmt.Errorf("active managed inspection Pod %s/%s identity does not match its controlling Job", pod.Namespace, pod.Name)
-		}
-		if inspections[inspectionIndex].Terminal {
-			return fmt.Errorf("active managed inspection Pod %s/%s is controlled by a terminal Job", pod.Namespace, pod.Name)
-		}
-		if prior, duplicate := seen[owner.UID]; duplicate {
-			return fmt.Errorf("active managed inspection Job %s/%s UID %q has multiple Pods %q and %q", namespace, owner.Name, owner.UID, prior, pod.Name)
-		}
-		seen[owner.UID] = pod.Name
-	}
-	return nil
 }
 
 // hasInspectionShape is intentionally structural: neither a resource-kind
