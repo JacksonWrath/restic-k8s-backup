@@ -408,18 +408,16 @@ func normalizeGeneratedInspectionMetadata(job *batchv1.Job) error {
 	if uid == "" || job.Name == "" {
 		return fmt.Errorf("inspection Job generated metadata has no Job UID or name")
 	}
-	if len(selector.MatchLabels) != 2 || len(selector.MatchExpressions) != 0 || selector.MatchLabels["controller-uid"] != uid || selector.MatchLabels["batch.kubernetes.io/controller-uid"] != uid {
+	if len(selector.MatchLabels) != 1 || len(selector.MatchExpressions) != 0 || selector.MatchLabels[batchv1.ControllerUidLabel] != uid {
 		return fmt.Errorf("inspection Job selector differs")
 	}
 	labels := job.Spec.Template.Labels
-	if labels["controller-uid"] != uid || labels["batch.kubernetes.io/controller-uid"] != uid || labels["job-name"] != job.Name || labels["batch.kubernetes.io/job-name"] != job.Name {
+	if labels[batchv1.ControllerUidLabel] != uid || labels[batchv1.JobNameLabel] != job.Name {
 		return fmt.Errorf("inspection Pod template generated labels differ")
 	}
 	job.Spec.Selector = nil
-	delete(labels, "controller-uid")
-	delete(labels, "batch.kubernetes.io/controller-uid")
-	delete(labels, "job-name")
-	delete(labels, "batch.kubernetes.io/job-name")
+	delete(labels, batchv1.ControllerUidLabel)
+	delete(labels, batchv1.JobNameLabel)
 	return nil
 }
 

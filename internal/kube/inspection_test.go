@@ -149,9 +149,14 @@ func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *tes
 	}{
 		{"parallelism", func(job *batchv1.Job) { value := int32(2); job.Spec.Parallelism = &value }},
 		{"suspended", func(job *batchv1.Job) { value := true; job.Spec.Suspend = &value }},
-		{"changed selector", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels["batch.kubernetes.io/controller-uid"] = "other" }},
-		{"wrong generated UID label", func(job *batchv1.Job) { job.Spec.Template.Labels["controller-uid"] = "other" }},
-		{"wrong generated Job name label", func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "other" }},
+		{"changed selector", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels[batchv1.ControllerUidLabel] = "other" }},
+		{"unexpected selector label", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels["unexpected"] = "value" }},
+		{"selector label missing from template", func(job *batchv1.Job) { delete(job.Spec.Template.Labels, batchv1.ControllerUidLabel) }},
+		{"wrong generated UID label", func(job *batchv1.Job) { job.Spec.Template.Labels[batchv1.ControllerUidLabel] = "other" }},
+		{"wrong generated Job name label", func(job *batchv1.Job) { job.Spec.Template.Labels[batchv1.JobNameLabel] = "other" }},
+		{"missing generated Job name labels", func(job *batchv1.Job) {
+			delete(job.Spec.Template.Labels, batchv1.JobNameLabel)
+		}},
 		{"backoff limit per index", func(job *batchv1.Job) { value := int32(1); job.Spec.BackoffLimitPerIndex = &value }},
 		{"max failed indexes", func(job *batchv1.Job) { value := int32(1); job.Spec.MaxFailedIndexes = &value }},
 		{"pod replacement policy", func(job *batchv1.Job) { value := batchv1.Failed; job.Spec.PodReplacementPolicy = &value }},
@@ -218,11 +223,9 @@ func serverDefaultedInspectionJob(expected *batchv1.Job) *batchv1.Job {
 	podReplacementPolicy := batchv1.TerminatingOrFailed
 	job.Spec.ManualSelector, job.Spec.Suspend, job.Spec.CompletionMode, job.Spec.PodReplacementPolicy = &manualSelector, &suspend, &completionMode, &podReplacementPolicy
 	uid := string(job.UID)
-	job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"controller-uid": uid, "batch.kubernetes.io/controller-uid": uid}}
-	job.Spec.Template.Labels["controller-uid"] = uid
-	job.Spec.Template.Labels["batch.kubernetes.io/controller-uid"] = uid
-	job.Spec.Template.Labels["job-name"] = job.Name
-	job.Spec.Template.Labels["batch.kubernetes.io/job-name"] = job.Name
+	job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{batchv1.ControllerUidLabel: uid}}
+	job.Spec.Template.Labels[batchv1.ControllerUidLabel] = uid
+	job.Spec.Template.Labels[batchv1.JobNameLabel] = job.Name
 	pod := &job.Spec.Template.Spec
 	pod.ServiceAccountName = "default"
 	pod.DeprecatedServiceAccount = "default"
