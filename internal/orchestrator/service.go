@@ -103,10 +103,15 @@ func (o *Orchestrator) prepareNamespace(ctx context.Context, ns, password string
 }
 
 func joinNFS(root, sub string) string {
-	root = strings.TrimRight(root, "/")
+	if root != "/" {
+		root = strings.TrimRight(root, "/")
+	}
 	sub = strings.Trim(strings.TrimSpace(sub), "/")
 	if sub == "" {
 		return root
+	}
+	if root == "/" {
+		return root + sub
 	}
 	return root + "/" + sub
 }

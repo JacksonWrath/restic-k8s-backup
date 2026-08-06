@@ -22,6 +22,27 @@ func TestNewSuppliesPerOrchestratorRuntimeDefaults(t *testing.T) {
 	}
 }
 
+func TestJoinNFS(t *testing.T) {
+	tests := map[string]struct {
+		root string
+		sub  string
+		want string
+	}{
+		"root export":              {root: "/", want: "/"},
+		"root export with subpath": {root: "/", sub: "/data/", want: "/data"},
+		"export with subpath":      {root: "/exports/", sub: "/data/", want: "/exports/data"},
+		"export without subpath":   {root: "/exports/", want: "/exports"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got := joinNFS(tt.root, tt.sub); got != tt.want {
+				t.Fatalf("joinNFS(%q, %q) = %q, want %q", tt.root, tt.sub, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunNormalPreparesNamespaceAndContinuesIndependentPVCs(t *testing.T) {
 	bad := enabledPVC("apps", "bad")
 	bad.Annotations = map[string]string{run.AnnotationForceBackup: "invalid"}
