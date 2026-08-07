@@ -470,6 +470,14 @@ They are deleted after their terminal result is consumed. If the orchestrator
 stops first, the next invocation reattaches an active inspection or consumes
 and deletes a terminal one using its exact managed identity.
 
+The refreshed inventory is the capacity snapshot for one invocation. If exact
+reattachment observes that an inspection classified as active by that snapshot
+has since become terminal, the transition is not an error. That invocation
+conservatively retains the inspection's slot and terminal evidence without
+consuming its result or dispatching replacement work. The next invocation's
+refreshed inventory classifies it as terminal, releases the slot, and consumes
+the result through the normal exact-identity path above.
+
 Source PVC milestones are the durable local evidence of successful backup and
 restore outcomes, while Restic snapshot tags prove complete and verified
 repository state. External log retention, rather than PVC annotations or
@@ -582,7 +590,9 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 - Existing active workers are observed even if the configured limit has since
   been reduced.
 - Existing active inspection Jobs are observed under the same rule.
-- Terminal workers and terminal inspections do not consume capacity.
+- Workers and inspections classified as terminal by the dispatch inventory do
+  not consume capacity. Work that becomes terminal after that snapshot retains
+  its slot conservatively until the next refreshed inventory.
 - An API error that prevents proving whether a worker or inspection is active
   stops new dispatch for the affected PVC without deleting uncertain work.
 

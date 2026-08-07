@@ -160,13 +160,13 @@ func (o *Orchestrator) validateActiveInspection(ctx context.Context, pvc *corev1
 		if err != nil {
 			return false, err
 		}
-		observed, _, err := o.kube.ObserveInspectionJob(ctx, spec)
-		if err != nil {
+		if _, _, err := o.kube.ObserveInspectionJob(ctx, spec); err != nil {
 			return false, fmt.Errorf("reattach active inspection: %w", err)
 		}
-		if observed.Terminal {
-			return false, fmt.Errorf("active inspection became terminal during observation")
-		}
+		// Inventory is the capacity snapshot for this invocation. If the exact
+		// inspection becomes terminal after that snapshot, conservatively retain
+		// its slot and evidence here. The next refreshed inventory will classify
+		// it as terminal, release the slot, and consume its result normally.
 	}
 	return active == 1, nil
 }

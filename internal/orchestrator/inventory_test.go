@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -80,6 +82,58 @@ func TestRunNamespaceBlocksPVCAcrossActiveWorkerAndInspection(t *testing.T) {
 	}
 	if jobCount(t, client, "apps") != 1 {
 		t.Fatal("active inspection allowed dispatch")
+	}
+}
+
+func TestActiveInspectionTerminalTransitionIsDeferredToRefreshedInventory(t *testing.T) {
+	job, pod := inspectionFixture(t, "inspect", "data", run.OperationBackup, true, "")
+	client := fake.NewSimpleClientset(job, pod)
+	o := testOrchestrator(client)
+	request, err := inspectionRequestFromJob(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listedJob := job.DeepCopy()
+	listedJob.Status.Succeeded = 0
+	listedJob.Status.Active = 1
+	listed := []kube.ManagedInspection{{
+		Job: listedJob,
+		Identity: kube.ManagedIdentity{
+			Instance:  "home",
+			RunID:     request.RunID,
+			SourcePVC: "data",
+			Operation: request.Operation,
+		},
+	}}
+	active, err := o.validateActiveInspection(context.Background(), enabledPVC("apps", "data"), listed)
+	if err != nil {
+		t.Fatalf("terminal transition during exact observation: %v", err)
+	}
+	if !active {
+		t.Fatal("inventory-active inspection did not retain its slot for the invocation")
+	}
+	if jobCount(t, client, "apps") != 1 {
+		t.Fatal("terminal inspection evidence was changed during active validation")
+	}
+
+	refreshed, err := o.inventory(context.Background(), []string{"apps"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := refreshed.byNamespace["apps"].inspections
+	if len(items) != 1 || !items[0].Terminal || refreshed.remaining != 1 {
+		t.Fatalf("refreshed inventory = %#v, remaining=%d", items, refreshed.remaining)
+	}
+	result, ready, created, err := o.inspect(context.Background(), enabledPVC("apps", "data"), request.Repository, request.Operation, "", "", items, refreshed.canDispatch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ready || created || result.Status != repository.InspectionRepositoryAbsent {
+		t.Fatalf("result=%#v ready=%t created=%t", result, ready, created)
+	}
+	if jobCount(t, client, "apps") != 0 {
+		t.Fatal("refreshed terminal inspection was not consumed")
 	}
 }
 
