@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - design-simplification
     tags:
       - 'v*'
     paths:
