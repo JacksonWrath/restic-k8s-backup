@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from e2e_next.errors import HarnessError
+from e2e_next.scenarios import (
+    BACKUP_COMPLETE,
+    RUN_ID,
+    ResourceReference,
+    ScenarioIdentity,
+    assert_observed_resources_absent,
+    assert_same_active_run,
+    assert_snapshot_clone_relationship,
+    assert_worker_active_or_just_completed,
+    canonical_snapshot_time,
+    exact_complete_snapshot,
+    inspector_snapshot_arguments,
+    managed_selector,
+    snapshot_ids,
+)
+
+
+class ScenarioFactsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.identity = ScenarioIdentity.create("backup-scheduling")
+        self.run_id = "0123456789abcdef"
+
+    def test_isolated_identity_and_public_selector(self) -> None:
+        self.assertEqual("e2e-backup-scheduling", self.identity.namespace)
+        self.assertEqual("backup-scheduling-source", self.identity.source_pvc)
+        self.assertEqual(
+            "minikube/e2e-backup-scheduling/backup-scheduling-source",
+            self.identity.repository,
+        )
+        selector = managed_selector(self.identity, self.run_id)
+        self.assertIn("backup.restic.io/managed-by=restic-k8s-backup", selector)
+        self.assertIn("backup.restic.io/run-id=0123456789abcdef", selector)
+
+    def test_snapshot_time_is_canonical_utc_without_losing_nanoseconds(self) -> None:
+        self.assertEqual(
+            "2026-08-05T12:34:56.123456789Z",
+            canonical_snapshot_time("2026-08-05T05:34:56.123456789-07:00"),
+        )
+        self.assertEqual("2026-08-05T12:34:56Z", canonical_snapshot_time("2026-08-05T12:34:56.000Z"))
+
+    def test_exact_complete_snapshot_refuses_ambiguity(self) -> None:
+        tags = [
+            "cluster:minikube",
+            "namespace:e2e-backup-scheduling",
+            "pvc:backup-scheduling-source",
+            "run:" + self.run_id,
+            BACKUP_COMPLETE,
+        ]
+        snapshot = {"id": "a" * 64, "time": "2026-08-05T12:34:56.1Z", "tags": tags}
+        self.assertIs(snapshot, exact_complete_snapshot([snapshot], self.identity, self.run_id))
+        with self.assertRaisesRegex(HarnessError, "exactly one"):
+            exact_complete_snapshot([snapshot, dict(snapshot, id="b" * 64)], self.identity, self.run_id)
+
+    def test_independent_inspector_disables_repository_locking(self) -> None:
+        self.assertEqual(
+            (
+                "restic",
+                "-r",
+                "/repository/minikube/e2e-backup-scheduling/backup-scheduling-source",
+                "snapshots",
+                "--json",
+                "--no-lock",
+            ),
+            inspector_snapshot_arguments(self.identity),
+        )
+
+    def test_snapshot_clone_and_read_only_worker_relationships(self) -> None:
+        snapshot = {
+            "metadata": {"name": "snapshot-observed"},
+            "status": {"readyToUse": True},
+            "spec": {"source": {"persistentVolumeClaimName": self.identity.source_pvc}},
+        }
+        clone = {
+            "metadata": {"name": "clone-observed"},
+            "spec": {"dataSource": {"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "snapshot-observed"}},
+        }
+        worker = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "volumes": [{"name": "clone", "persistentVolumeClaim": {"claimName": "clone-observed", "readOnly": True}}],
+                        "containers": [{"volumeMounts": [{"name": "clone", "readOnly": True}]}],
+                    }
+                }
+            }
+        }
+        assert_snapshot_clone_relationship(snapshot, clone, worker, self.identity.source_pvc)
+
+    def test_same_active_run_requires_the_original_job_uid(self) -> None:
+        job = {"metadata": {"uid": "worker-uid", "labels": {RUN_ID: self.run_id}}}
+        self.assertIs(job, assert_same_active_run([job], self.run_id, "worker-uid"))
+        with self.assertRaisesRegex(HarnessError, "replaced"):
+            assert_same_active_run([job], self.run_id, "another-uid")
+
+    def test_observed_resource_absence_rejects_a_survivor_or_replacement(self) -> None:
+        observed = ResourceReference(name="backup-observed", uid="original-uid")
+        assert_observed_resources_absent([], (observed,), "exact consumed backup Job")
+        with self.assertRaisesRegex(HarnessError, "backup-observed"):
+            assert_observed_resources_absent(
+                [{"metadata": {"name": "backup-observed", "uid": "replacement-uid"}}],
+                (observed,),
+                "exact consumed backup Job",
+            )
+
+    def test_snapshot_id_set_requires_full_unique_ids(self) -> None:
+        snapshot = {"id": "a" * 64}
+        self.assertEqual(frozenset({"a" * 64}), snapshot_ids([snapshot]))
+        with self.assertRaisesRegex(HarnessError, "duplicate"):
+            snapshot_ids([snapshot, dict(snapshot)])
+        with self.assertRaisesRegex(HarnessError, "full lowercase"):
+            snapshot_ids([{"id": "short"}])
+
+    def test_prompt_poll_accepts_only_active_or_successfully_completed_same_worker(self) -> None:
+        assert_worker_active_or_just_completed({"status": {"active": 1}}, {"status": {"phase": "Running"}})
+        assert_worker_active_or_just_completed({"status": {"succeeded": 1}}, {"status": {"phase": "Succeeded"}})
+        with self.assertRaisesRegex(HarnessError, "active or successfully completed"):
+            assert_worker_active_or_just_completed({"status": {"failed": 1}}, {"status": {"phase": "Failed"}})
+
+
+if __name__ == "__main__":
+    unittest.main()

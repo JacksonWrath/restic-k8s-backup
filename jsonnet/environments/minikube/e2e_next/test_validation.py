@@ -5,6 +5,7 @@ import sys
 import io
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -28,9 +29,16 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "MINIKUBE_PROFILE"):
             HarnessConfig.from_environ({"MINIKUBE_PROFILE": "wrong profile"})
 
-    def test_valid_e0_scenario_never_silently_passes(self) -> None:
+    def test_unimplemented_later_scenario_never_silently_passes(self) -> None:
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(2, main(["scenario", "backup-scheduling"]))
+            self.assertEqual(2, main(["scenario", "verification-restore"]))
+
+    def test_implemented_scenario_receives_validated_config(self) -> None:
+        with patch("e2e_next.harness.run_scenario") as dispatch:
+            self.assertEqual(0, main(["scenario", "backup-scheduling"]))
+        dispatch.assert_called_once()
+        self.assertEqual("backup-scheduling", dispatch.call_args.args[0])
+        self.assertEqual("restic-e2e-test", dispatch.call_args.args[1].profile)
 
     def test_unknown_scenario_main_has_no_external_boundary(self) -> None:
         with redirect_stderr(io.StringIO()):

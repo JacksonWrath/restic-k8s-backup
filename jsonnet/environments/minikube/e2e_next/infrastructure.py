@@ -70,6 +70,24 @@ class InfrastructureSmoke:
             lambda error: diagnostics.preserve(error, INFRA_NAMESPACE),
         )
 
+    def prepare_for_scenario(self) -> None:
+        """Establish the E1-proven shared fixture for one focused scenario.
+
+        Scenario code deliberately reuses the pinned driver, NFS server, image
+        build/load, and rendered-endpoint checks.  Repository persistence is
+        the E1 smoke assertion, rather than a prerequisite each product
+        scenario has to reimplement.
+        """
+
+        self._build_combined_image_once()
+        retry_startup_once(self._prepare_profile_before_assertions)
+        self._assert_render_uses_test_nfs_fixture()
+        self._assert_csi_snapshot_and_clone_support()
+        self._assert_loaded_image_digest()
+
+    def cleanup_after_scenario_success(self) -> None:
+        self.cleanup.run()
+
     def _run(self) -> None:
         self._build_combined_image_once()
         retry_startup_once(self._prepare_profile_before_assertions)

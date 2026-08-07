@@ -19,7 +19,7 @@ def main(argv: Sequence[str]) -> int:
             run_infrastructure_smoke(config)
         else:
             assert invocation.scenario is not None
-            run_scenario(invocation.scenario)
+            run_scenario(invocation.scenario, config)
     except HarnessError as error:
         print(f"e2e-next: {error}", file=sys.stderr)
         return 2
