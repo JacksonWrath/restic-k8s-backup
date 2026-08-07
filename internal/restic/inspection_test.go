@@ -83,7 +83,7 @@ func TestInspectorReadOnlyArgvAndAbsentClassification(t *testing.T) {
 	if _, err := (Inspector{Restic: command, TerminationLog: &bytes.Buffer{}}).Inspect(context.Background(), request, root); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"-r", path, "snapshots", "--json"}
+	want := []string{"-r", path, "snapshots", "--json", "--no-lock"}
 	if len(command.calls) != 1 || !slices.Equal(command.calls[0], want) {
 		t.Fatalf("inspection argv = %q, want only %q", command.calls, want)
 	}

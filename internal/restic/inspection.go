@@ -153,7 +153,7 @@ func RunInspectionFromEnvironment(ctx context.Context, args []string, getenv fun
 }
 
 func (inspector Inspector) snapshots(ctx context.Context, repositoryPath string) ([]repository.Snapshot, error) {
-	output, err := inspector.command().Run(ctx, "-r", repositoryPath, "snapshots", "--json")
+	output, err := inspector.command().Run(ctx, "-r", repositoryPath, "snapshots", "--json", "--no-lock")
 	if err != nil {
 		return nil, err
 	}

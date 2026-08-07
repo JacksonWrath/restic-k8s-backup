@@ -154,13 +154,8 @@ func TestRealResticInspection(t *testing.T) {
 		t.Fatalf("empty inspection = %#v, %v", result, err)
 	}
 
-	clone := filepath.Join(mountRoot, "clone")
-	if err := os.MkdirAll(clone, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(clone, "payload"), []byte("inspection"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	clone := newDockerVolume(t, image)
+	clone.shell(t, ctx, "printf inspection > /work/payload")
 	tags, err := repository.BuildSnapshotTags(ref, backupRun, false, false)
 	if err != nil {
 		t.Fatal(err)
@@ -169,9 +164,10 @@ func TestRealResticInspection(t *testing.T) {
 	for _, tag := range tags.Values() {
 		arguments = append(arguments, "--tag", tag)
 	}
-	arguments = append(arguments, clone)
-	if _, err := writable.Run(ctx, arguments...); err != nil {
-		t.Fatal(err)
+	arguments = append(arguments, "/source")
+	writableWithSource := dockerBindCommand{image: image, root: mountRoot, sourceVolume: clone.name}
+	if output, err := writableWithSource.Run(ctx, arguments...); err != nil {
+		t.Fatalf("create writable inspection fixture snapshot: %v: %s", err, output)
 	}
 	termination.Reset()
 	result, err = (Inspector{Restic: command, TerminationLog: &termination}).Inspect(ctx, request, mountRoot)
@@ -232,10 +228,11 @@ type dockerVolume struct {
 }
 
 type dockerBindCommand struct {
-	image    string
-	root     string
-	readOnly bool
-	password string
+	image        string
+	root         string
+	sourceVolume string
+	readOnly     bool
+	password     string
 }
 
 func (command dockerBindCommand) Run(ctx context.Context, arguments ...string) ([]byte, error) {
@@ -256,7 +253,11 @@ func (command dockerBindCommand) Run(ctx context.Context, arguments ...string) (
 			converted[index] = "/repository" + strings.TrimPrefix(converted[index], command.root)
 		}
 	}
-	args := []string{"run", "--rm", "--entrypoint", "/usr/local/bin/restic", "-e", "RESTIC_PASSWORD=" + password, "-v", volume, command.image}
+	args := []string{"run", "--rm", "--entrypoint", "/usr/local/bin/restic", "-e", "RESTIC_PASSWORD=" + password, "-v", volume}
+	if command.sourceVolume != "" {
+		args = append(args, "-v", command.sourceVolume+":/source:ro")
+	}
+	args = append(args, command.image)
 	args = append(args, converted...)
 	return exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 }
