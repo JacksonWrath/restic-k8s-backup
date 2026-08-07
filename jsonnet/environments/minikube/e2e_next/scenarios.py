@@ -13,8 +13,14 @@ from typing import Any
 from .commands import CommandRunner, Tools
 from .config import HarnessConfig, validate_scenario
 from .diagnostics import Diagnostics
-from .errors import HarnessError, ScenarioNotImplemented
-from .infrastructure import COMBINED_IMAGE, InfrastructureSmoke
+from .errors import HarnessError
+from .infrastructure import (
+    COMBINED_IMAGE,
+    NFS_CSI_DRIVER,
+    NFS_SERVER_DNS,
+    NFS_SHARE,
+    InfrastructureSmoke,
+)
 from .kubernetes import KubeReads, exactly_one
 from .lifecycle import run_with_cleanup
 from .polls import FinitePoller
@@ -96,6 +102,14 @@ class ObservedBackupRun:
     pod: ResourceReference
 
 
+@dataclass(frozen=True)
+class StableNFSPair:
+    """The durable application storage pair, observed by UID and binding."""
+
+    pv: ResourceReference
+    pvc: ResourceReference
+
+
 def managed_selector(
     identity: ScenarioIdentity, run_id: str | None = None, *, operation: str = "backup"
 ) -> str:
@@ -118,6 +132,16 @@ def labels(resource: dict[str, Any]) -> dict[str, str]:
     return value
 
 
+def optional_labels(resource: dict[str, Any]) -> dict[str, str]:
+    """Read ordinary fixture labels without requiring Kubernetes to emit an empty map."""
+
+    metadata = resource.get("metadata")
+    value = metadata.get("labels", {}) if isinstance(metadata, dict) else {}
+    if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        raise HarnessError("resource did not have a string metadata.labels object")
+    return value
+
+
 def metadata_value(resource: dict[str, Any], field: str, description: str) -> str:
     metadata = resource.get("metadata")
     value = metadata.get(field) if isinstance(metadata, dict) else None
@@ -131,6 +155,47 @@ def resource_reference(resource: dict[str, Any], description: str) -> ResourceRe
         name=metadata_value(resource, "name", description),
         uid=metadata_value(resource, "uid", description),
     )
+
+
+def stable_nfs_pair(pv: dict[str, Any], pvc: dict[str, Any], identity: ScenarioIdentity) -> StableNFSPair:
+    """Validate the public stable-label and PV/PVC relationship before recording UIDs."""
+
+    for resource, description in ((pv, "managed NFS PersistentVolume"), (pvc, "managed NFS PersistentVolumeClaim")):
+        resource_labels = labels(resource)
+        if resource_labels.get(MANAGED_BY) != MANAGED_BY_VALUE or resource_labels.get(INSTANCE) != CLUSTER_NAME:
+            raise HarnessError(f"{description} did not have both stable installation labels")
+    pv_name = metadata_value(pv, "name", "managed NFS PersistentVolume")
+    if pv_name != identity.nfs_pv_name:
+        raise HarnessError("managed NFS PersistentVolume did not have the scenario's configured identity")
+    pvc_name = metadata_value(pvc, "name", "managed NFS PersistentVolumeClaim")
+    if pvc_name != NFS_CLAIM:
+        raise HarnessError("managed NFS PersistentVolumeClaim did not have the documented claim name")
+    pvc_spec = pvc.get("spec")
+    if not isinstance(pvc_spec, dict) or pvc_spec.get("volumeName") != pv_name:
+        raise HarnessError("managed NFS PersistentVolumeClaim did not bind the observed PersistentVolume")
+    pv_spec = pv.get("spec")
+    claim_ref = pv_spec.get("claimRef") if isinstance(pv_spec, dict) else None
+    if not isinstance(claim_ref, dict) or claim_ref.get("namespace") != identity.namespace or claim_ref.get("name") != pvc_name:
+        raise HarnessError("managed NFS PersistentVolume did not claim the observed PersistentVolumeClaim")
+    return StableNFSPair(
+        pv=resource_reference(pv, "managed NFS PersistentVolume"),
+        pvc=resource_reference(pvc, "managed NFS PersistentVolumeClaim"),
+    )
+
+
+def assert_reused_stable_nfs_pair(observed: StableNFSPair, current: StableNFSPair) -> None:
+    if current != observed:
+        raise HarnessError("managed NFS PV/PVC pair was replaced instead of being reused")
+
+
+def assert_unmatched_cleanup_sentinel(resource: dict[str, Any], observed: ResourceReference) -> None:
+    """A cleanup-scanned kind must survive when either stable label is absent."""
+
+    if resource_reference(resource, "unmatched cleanup sentinel") != observed:
+        raise HarnessError("unmatched cleanup sentinel did not retain its exact UID")
+    resource_labels = labels(resource)
+    if resource_labels.get(MANAGED_BY) == MANAGED_BY_VALUE and resource_labels.get(INSTANCE) == CLUSTER_NAME:
+        raise HarnessError("cleanup sentinel unexpectedly carried both stable installation labels")
 
 
 def assert_observed_resources_absent(
@@ -902,6 +967,259 @@ class BackupScenario:
         self.tools.kubectl("delete", "pv", metadata_value(pv, "name", "scenario-managed NFS PersistentVolume"), "--wait=true")
 
 
+class CleanupIsolationScenario(BackupScenario):
+    """E4's two-PVC failure-isolation and label-authorized cleanup workflow."""
+
+    invalid_pvc_name = "cleanup-isolation-invalid"
+    sentinel_name = "cleanup-isolation-unmatched-sentinel"
+    post_cleanup_pv_name = "cleanup-isolation-post-cleanup-reader-pv"
+    post_cleanup_pvc_name = "cleanup-isolation-post-cleanup-reader-pvc"
+    post_cleanup_pod_name = "cleanup-isolation-post-cleanup-reader"
+
+    def __init__(self, config: HarnessConfig) -> None:
+        super().__init__(config, "cleanup-isolation", payload_mebibytes=192)
+
+    def _source_resources(self) -> list[dict[str, Any]]:
+        resources = super()._source_resources()
+        resources.append(
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": self.invalid_pvc_name,
+                    "namespace": self.identity.namespace,
+                    "labels": {ENABLED: "true"},
+                    # This is a documented per-PVC setting, deliberately given
+                    # an unsupported value.  It must fail only this PVC.
+                    "annotations": {"backup.restic.io/retention-keep-daily": "not-a-number"},
+                },
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": "csi-hostpath-sc",
+                    "resources": {"requests": {"storage": "2Gi"}},
+                },
+            }
+        )
+        return resources
+
+    def _apply_source_fixture(self) -> None:
+        super()._apply_source_fixture()
+        self._wait_for_pvc(self.invalid_pvc_name)
+
+    def initial_backup_run_while_invalid_sibling_fails(self) -> str:
+        self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
+        while True:
+            run_id = self.annotations(self.source_pvc()).get(CURRENT_RUN)
+            if run_id is not None:
+                if not run_id:
+                    raise HarnessError("valid source PVC current-run was empty")
+                return run_id
+            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
+
+    def poll_until_projected_while_invalid_sibling_fails(self, run_id: str) -> dict[str, Any]:
+        while True:
+            pvc = self.source_pvc()
+            if self.annotations(pvc).get(LAST_BACKUP_RUN) == run_id:
+                return pvc
+            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
+
+    def observed_stable_nfs_pair(self) -> StableNFSPair:
+        pv = self.reads.get("pv", self.identity.nfs_pv_name)
+        pvc = self.reads.get("pvc", NFS_CLAIM, self.identity.namespace)
+        return stable_nfs_pair(pv, pvc, self.identity)
+
+    def disable_invalid_pvc(self) -> None:
+        self.tools.kubectl(
+            "label",
+            "pvc",
+            self.invalid_pvc_name,
+            "--namespace",
+            self.identity.namespace,
+            f"{ENABLED}-",
+        )
+        current_labels = optional_labels(
+            self.reads.get("pvc", self.invalid_pvc_name, self.identity.namespace)
+        )
+        if ENABLED in current_labels:
+            raise HarnessError("invalid PVC remained enabled after its supported opt-out")
+
+    def remove_normal_inspector(self) -> None:
+        self.tools.kubectl(
+            "delete",
+            "pod",
+            self.identity.inspector_pod,
+            "--namespace",
+            self.identity.namespace,
+            "--ignore-not-found",
+            "--wait=true",
+        )
+
+    def assert_no_active_mount_of_managed_nfs(self) -> None:
+        for pod in self.reads.list("pod", namespace=self.identity.namespace):
+            status = pod.get("status")
+            if isinstance(status, dict) and status.get("phase") in {"Succeeded", "Failed"}:
+                continue
+            spec = pod.get("spec")
+            volumes = spec.get("volumes") if isinstance(spec, dict) else None
+            if isinstance(volumes, list) and any(
+                isinstance(volume, dict)
+                and isinstance(volume.get("persistentVolumeClaim"), dict)
+                and volume["persistentVolumeClaim"].get("claimName") == NFS_CLAIM
+                for volume in volumes
+            ):
+                raise HarnessError("active Pod mounted the managed NFS PVC before explicit cleanup")
+
+    def create_unmatched_sentinel(self) -> ResourceReference:
+        resource = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": self.sentinel_name,
+                "namespace": self.identity.namespace,
+                # Secret is scanned by explicit cleanup, but one label is not
+                # sufficient cleanup authorization.
+                "labels": {MANAGED_BY: MANAGED_BY_VALUE},
+            },
+            "type": "Opaque",
+            "stringData": {"sentinel": "must-survive"},
+        }
+        self.tools.kubectl("apply", "-f", "-", input_text=json.dumps(resource))
+        return resource_reference(
+            self.reads.get("secret", self.sentinel_name, self.identity.namespace),
+            "unmatched cleanup sentinel",
+        )
+
+    def deploy_cleanup_mode(self) -> None:
+        self.tools.kubectl("delete", "-f", "-", "--ignore-not-found", input_text=self.manifest)
+        cleanup_environment = self.infrastructure.environment / "e2e_next" / "fixtures" / "cleanup-isolation"
+        self.manifest = self.tools.render(cleanup_environment, self.config.image_tag)
+        self.tools.apply_rendered(self.manifest)
+        cronjob = self.reads.get("cronjob", CRONJOB_NAME, CONTROLLER_NAMESPACE)
+        template = cronjob.get("spec", {}).get("jobTemplate") if isinstance(cronjob.get("spec"), dict) else None
+        pod_template = template.get("spec", {}).get("template") if isinstance(template, dict) and isinstance(template.get("spec"), dict) else None
+        containers = pod_template.get("spec", {}).get("containers") if isinstance(pod_template, dict) and isinstance(pod_template.get("spec"), dict) else None
+        if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
+            raise HarnessError("cleanup rendered CronJob did not have exactly one container")
+        args = containers[0].get("args")
+        if not isinstance(args, list) or "--cleanup-managed-resources" not in args:
+            raise HarnessError("rendered CronJob did not use supported explicit cleanup mode")
+
+    def assert_explicit_cleanup(self, stable_pair: StableNFSPair, sentinel: ResourceReference) -> None:
+        self._wait_until_absent("pvc", stable_pair.pvc.name, self.identity.namespace)
+        self._wait_until_absent("pv", stable_pair.pv.name)
+        self._wait_until_absent("secret", "backup-restic-credentials", self.identity.namespace)
+        for kind in ("job", "pod", "pvc", "volumesnapshot", "secret"):
+            managed = self.reads.list(
+                kind,
+                namespace=self.identity.namespace,
+                selector=f"{MANAGED_BY}={MANAGED_BY_VALUE},{INSTANCE}={CLUSTER_NAME}",
+            )
+            if managed:
+                raise HarnessError(f"explicit cleanup left managed {kind} resources in its namespace scope")
+        managed_pvs = self.reads.list(
+            "pv", selector=f"{MANAGED_BY}={MANAGED_BY_VALUE},{INSTANCE}={CLUSTER_NAME}"
+        )
+        if any(metadata_value(item, "name", "managed PersistentVolume") == stable_pair.pv.name for item in managed_pvs):
+            raise HarnessError("explicit cleanup left the managed NFS PersistentVolume")
+        assert_unmatched_cleanup_sentinel(
+            self.reads.get("secret", self.sentinel_name, self.identity.namespace), sentinel
+        )
+
+    def assert_repository_readable_after_cleanup(self, run_id: str, snapshot_id: str) -> None:
+        self.tools.kubectl(
+            "apply", "-f", "-", input_text=json.dumps(
+                {"apiVersion": "v1", "kind": "List", "items": self._post_cleanup_reader_resources()}
+            )
+        )
+        self._wait_for_pvc(self.post_cleanup_pvc_name)
+        self._wait_for_ready_pod(self.post_cleanup_pod_name)
+        output = self.tools.kubectl(
+            "exec",
+            self.post_cleanup_pod_name,
+            "--namespace",
+            self.identity.namespace,
+            "--",
+            *inspector_snapshot_arguments(self.identity),
+        ).stdout
+        try:
+            snapshots = json.loads(output)
+        except json.JSONDecodeError as error:
+            raise HarnessError("post-cleanup independent inspector did not return JSON") from error
+        if not isinstance(snapshots, list) or not all(isinstance(item, dict) for item in snapshots):
+            raise HarnessError("post-cleanup independent inspector did not return a snapshot array")
+        snapshot = exact_complete_snapshot(snapshots, self.identity, run_id)
+        if snapshot.get("id") != snapshot_id:
+            raise HarnessError("post-cleanup independent inspector did not read the exact completed snapshot")
+
+    def _wait_until_absent(self, kind: str, name: str, namespace: str | None = None) -> None:
+        while True:
+            resources = self.reads.list(kind, namespace=namespace)
+            if not any(metadata_value(resource, "name", kind) == name for resource in resources):
+                return
+            time.sleep(1)
+
+    def _post_cleanup_reader_resources(self) -> list[dict[str, Any]]:
+        fixture_labels = {"e2e.restic.io/fixture": "post-cleanup-restic-reader"}
+        return [
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {"name": self.post_cleanup_pv_name, "labels": fixture_labels},
+                "spec": {
+                    "capacity": {"storage": "100Ti"},
+                    "volumeMode": "Filesystem",
+                    "accessModes": ["ReadWriteMany"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "storageClassName": "manual",
+                    "claimRef": {"namespace": self.identity.namespace, "name": self.post_cleanup_pvc_name},
+                    "csi": {
+                        "driver": NFS_CSI_DRIVER,
+                        "volumeHandle": f"{self.config.profile}-{self.identity.name}-post-cleanup-reader",
+                        "volumeAttributes": {"server": NFS_SERVER_DNS, "share": NFS_SHARE},
+                    },
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": self.post_cleanup_pvc_name, "namespace": self.identity.namespace, "labels": fixture_labels},
+                "spec": {
+                    "accessModes": ["ReadWriteMany"],
+                    "storageClassName": "manual",
+                    "volumeName": self.post_cleanup_pv_name,
+                    "resources": {"requests": {"storage": "100Ti"}},
+                },
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": self.post_cleanup_pod_name, "namespace": self.identity.namespace, "labels": fixture_labels},
+                "spec": {
+                    "restartPolicy": "Never",
+                    "containers": [
+                        {
+                            "name": "reader",
+                            "image": COMBINED_IMAGE,
+                            "imagePullPolicy": "IfNotPresent",
+                            "command": ["/bin/sh", "-ec", "sleep 3600"],
+                            "env": [{"name": "RESTIC_PASSWORD", "valueFrom": {"secretKeyRef": {"name": INSPECTOR_SECRET, "key": "password"}}}],
+                            "volumeMounts": [{"name": "repository", "mountPath": "/repository", "readOnly": True}],
+                        }
+                    ],
+                    "volumes": [{"name": "repository", "persistentVolumeClaim": {"claimName": self.post_cleanup_pvc_name, "readOnly": True}}],
+                },
+            },
+        ]
+
+    def _cleanup_after_success(self) -> None:
+        # This test-only reader is never application-managed.  Remove it
+        # explicitly before the inherited namespace/profile cleanup.
+        self.tools.kubectl("delete", "pod", self.post_cleanup_pod_name, "--namespace", self.identity.namespace, "--ignore-not-found", "--wait=true")
+        self.tools.kubectl("delete", "pvc", self.post_cleanup_pvc_name, "--namespace", self.identity.namespace, "--ignore-not-found", "--wait=true")
+        self.tools.kubectl("delete", "pv", self.post_cleanup_pv_name, "--ignore-not-found", "--wait=true")
+        super()._cleanup_after_success()
+
+
 def backup_scheduling(config: HarnessConfig) -> None:
     scenario = BackupScenario(config, "backup-scheduling", payload_mebibytes=192)
 
@@ -975,8 +1293,41 @@ def verification_restore(config: HarnessConfig) -> None:
     scenario.run(exercise)
 
 
-def cleanup_isolation(_config: HarnessConfig) -> None:
-    raise ScenarioNotImplemented('scenario "cleanup-isolation" is not implemented (E2 owns only backup/recovery)')
+def cleanup_isolation(config: HarnessConfig) -> None:
+    scenario = CleanupIsolationScenario(config)
+
+    def exercise() -> None:
+        # The invalid sibling remains enabled throughout the first backup.  The
+        # finite orchestrator invocation must report failure, while the valid
+        # PVC independently reaches its durable public milestone.
+        run_id = scenario.initial_backup_run_while_invalid_sibling_fails()
+        observed_pair = scenario.observed_stable_nfs_pair()
+        observed_path = scenario.observe_active_path(run_id)
+        projected = scenario.poll_until_projected_while_invalid_sibling_fails(run_id)
+        snapshot = scenario.assert_projected_snapshot(run_id, projected)
+        scenario.assert_consumed_worker_and_temporary_cleanup(run_id, observed_path)
+        snapshot_id = snapshot.get("id")
+        if not isinstance(snapshot_id, str) or not _SNAPSHOT_ID.fullmatch(snapshot_id):
+            raise HarnessError("valid PVC backup did not produce a full completed snapshot ID")
+
+        # Removing the invalid PVC from discovery is a supported operator
+        # correction.  The next ordinary successful poll must validate and
+        # retain the same durable NFS binding, not replace it.
+        scenario.remove_normal_inspector()
+        scenario.disable_invalid_pvc()
+        scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        assert_reused_stable_nfs_pair(observed_pair, scenario.observed_stable_nfs_pair())
+
+        sentinel = scenario.create_unmatched_sentinel()
+        scenario.assert_no_active_mount_of_managed_nfs()
+        scenario.deploy_cleanup_mode()
+        scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        scenario.assert_explicit_cleanup(observed_pair, sentinel)
+        # The reader uses an independent static fixture PV/PVC after the
+        # product-owned pair is gone; it never repairs or recreates the pair.
+        scenario.assert_repository_readable_after_cleanup(run_id, snapshot_id)
+
+    scenario.run(exercise)
 
 
 _DISPATCH: dict[str, Callable[[HarnessConfig], None]] = {

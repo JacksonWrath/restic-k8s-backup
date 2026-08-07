@@ -13,18 +13,23 @@ from e2e_next.scenarios import (
     RUN_ID,
     ResourceReference,
     ScenarioIdentity,
+    StableNFSPair,
     assert_observed_resources_absent,
+    assert_reused_stable_nfs_pair,
     assert_restore_worker_relationship,
     assert_same_active_run,
     assert_snapshot_clone_relationship,
+    assert_unmatched_cleanup_sentinel,
     assert_verified_snapshot,
     assert_worker_active_or_just_completed,
     canonical_snapshot_time,
     exact_complete_snapshot,
     inspector_snapshot_arguments,
     managed_selector,
+    optional_labels,
     restore_workers_mounting_target,
     snapshot_ids,
+    stable_nfs_pair,
 )
 
 
@@ -131,6 +136,60 @@ class ScenarioFactsTests(unittest.TestCase):
                 (observed,),
                 "exact consumed backup Job",
             )
+
+    def test_stable_nfs_pair_requires_exact_binding_and_reuse_by_uid(self) -> None:
+        pv = {
+            "metadata": {
+                "name": self.identity.nfs_pv_name,
+                "uid": "pv-uid",
+                "labels": {
+                    "backup.restic.io/managed-by": "restic-k8s-backup",
+                    "backup.restic.io/instance": "minikube",
+                },
+            },
+            "spec": {"claimRef": {"namespace": self.identity.namespace, "name": "backup-nfs-pvc"}},
+        }
+        pvc = {
+            "metadata": {
+                "name": "backup-nfs-pvc",
+                "uid": "pvc-uid",
+                "labels": {
+                    "backup.restic.io/managed-by": "restic-k8s-backup",
+                    "backup.restic.io/instance": "minikube",
+                },
+            },
+            "spec": {"volumeName": self.identity.nfs_pv_name},
+        }
+        observed = stable_nfs_pair(pv, pvc, self.identity)
+        self.assertEqual(StableNFSPair(ResourceReference(self.identity.nfs_pv_name, "pv-uid"), ResourceReference("backup-nfs-pvc", "pvc-uid")), observed)
+        assert_reused_stable_nfs_pair(observed, stable_nfs_pair(pv, pvc, self.identity))
+        with self.assertRaisesRegex(HarnessError, "replaced"):
+            assert_reused_stable_nfs_pair(
+                observed,
+                StableNFSPair(ResourceReference(self.identity.nfs_pv_name, "new-pv"), observed.pvc),
+            )
+        pvc["spec"]["volumeName"] = "other"
+        with self.assertRaisesRegex(HarnessError, "did not bind"):
+            stable_nfs_pair(pv, pvc, self.identity)
+
+    def test_cleanup_sentinel_requires_less_than_both_stable_labels_and_same_uid(self) -> None:
+        sentinel = {
+            "metadata": {
+                "name": "sentinel",
+                "uid": "sentinel-uid",
+                "labels": {"backup.restic.io/managed-by": "restic-k8s-backup"},
+            }
+        }
+        observed = ResourceReference("sentinel", "sentinel-uid")
+        assert_unmatched_cleanup_sentinel(sentinel, observed)
+        sentinel["metadata"]["labels"]["backup.restic.io/instance"] = "minikube"
+        with self.assertRaisesRegex(HarnessError, "both stable"):
+            assert_unmatched_cleanup_sentinel(sentinel, observed)
+
+    def test_optional_labels_accepts_a_resource_after_its_only_label_is_removed(self) -> None:
+        self.assertEqual({}, optional_labels({"metadata": {}}))
+        with self.assertRaisesRegex(HarnessError, "string metadata.labels"):
+            optional_labels({"metadata": {"labels": {"bad": 1}}})
 
     def test_snapshot_id_set_requires_full_unique_ids(self) -> None:
         snapshot = {"id": "a" * 64}
