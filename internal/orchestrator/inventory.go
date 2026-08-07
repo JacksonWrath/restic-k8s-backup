@@ -93,6 +93,9 @@ func (o *Orchestrator) runNamespace(ctx context.Context, ns string, inv *invento
 		if err != nil {
 			all = errors.Join(all, fmt.Errorf("%s/%s: %w", ns, pvc.Name, err))
 		}
+		if reconciliation.blocked {
+			continue
+		}
 		if reconciliation.evidence == terminalEvidenceUncertain && (o.config.Mode != config.ModeNormal || !o.canRecoverUncertainBackup(&pvc, reconciliation.uncertain)) {
 			continue
 		}

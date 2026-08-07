@@ -324,6 +324,13 @@ func TestTerminalBackupResultTransitions(t *testing.T) {
 			if gotPrune != tc.wantPrune {
 				t.Fatalf("prune milestone=%t", gotPrune)
 			}
+			if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {
+				t.Fatal("consumed terminal backup Job survived cleanup")
+			}
+			if _, err := client.CoreV1().Pods("apps").Get(context.Background(), pod.Name, metav1.GetOptions{}); err == nil {
+				t.Fatal("consumed terminal backup Pod survived cleanup")
+			}
+			assertWorkerDeletedBeforeTemporaryPVCs(t, client.Actions(), worker.Name, pod.Name)
 			assertBackupArtifactsGone(t, client, dynamic, current)
 		})
 	}
@@ -340,7 +347,8 @@ func TestMissingOrInvalidTerminalBackupResultRecoversOnlyThroughInspection(t *te
 		{name: "invalid result", message: "not-json", complete: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			worker, workerPod := workerFixture(t, "backup-terminal", "data", run.OperationBackup, true, tc.message)
+			workerName := resourceName("backup", "data", current)
+			worker, workerPod := workerFixture(t, workerName, "data", run.OperationBackup, true, tc.message)
 			pvc := enabledPVC("apps", "data")
 			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
 			lookup := repository.InspectionLookup{}
@@ -375,8 +383,84 @@ func TestMissingOrInvalidTerminalBackupResultRecoversOnlyThroughInspection(t *te
 				t.Fatal("incomplete run was not safely replaced after inspection")
 			}
 			assertBackupArtifactsGone(t, client, dynamic, current)
+			if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {
+				t.Fatal("repository-resolved terminal worker Job survived cleanup")
+			}
+			if _, err := client.CoreV1().Pods("apps").Get(context.Background(), workerPod.Name, metav1.GetOptions{}); err == nil {
+				t.Fatal("repository-resolved terminal worker Pod survived cleanup")
+			}
+			assertWorkerDeletedBeforeTemporaryPVCs(t, client.Actions(), worker.Name, workerPod.Name)
 		})
 	}
+}
+
+func TestTerminalBackupDeletionFailurePreservesTemporaryArtifacts(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	result := backupWorkerResult(current, true, run.ComponentResult{}, run.ComponentResult{})
+	encoded, err := run.Encode(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, pod := workerFixture(t, "backup-terminal", "data", run.OperationBackup, true, string(encoded))
+	worker.Status.Failed, worker.Status.Succeeded = 0, 1
+	pvc := enabledPVC("apps", "data")
+	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+	client := fake.NewSimpleClientset(worker, pod, pvc)
+	dynamic := newDynamicClient()
+	seedBackupArtifacts(t, client, dynamic, pvc, current, true)
+	client.PrependReactor("delete", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("worker deletion failed")
+	})
+	o := testOrchestratorWithDynamic(client, dynamic)
+	managed, err := o.kube.ListManagedWork(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciliation, err := o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
+	if err == nil || !reconciliation.blocked {
+		t.Fatalf("reconciliation=%#v err=%v", reconciliation, err)
+	}
+	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("worker deletion failure did not preserve Job: %v", err)
+	}
+	for _, name := range []string{resourceName("clone", "data", current), resourceName("verify", "data", current)} {
+		if _, err := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), name, metav1.GetOptions{}); err != nil {
+			t.Fatalf("worker deletion failure did not preserve %s: %v", name, err)
+		}
+	}
+}
+
+func TestTerminalBackupArtifactCleanupFailureIsReported(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	result := backupWorkerResult(current, true, run.ComponentResult{}, run.ComponentResult{})
+	encoded, err := run.Encode(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, pod := workerFixture(t, "backup-terminal", "data", run.OperationBackup, true, string(encoded))
+	worker.Status.Failed, worker.Status.Succeeded = 0, 1
+	pvc := enabledPVC("apps", "data")
+	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+	client := fake.NewSimpleClientset(worker, pod, pvc)
+	dynamic := newDynamicClient()
+	seedBackupArtifacts(t, client, dynamic, pvc, current, true)
+	cleanupFailure := errors.New("temporary PVC deletion failed")
+	client.PrependReactor("delete", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, cleanupFailure
+	})
+	o := testOrchestratorWithDynamic(client, dynamic)
+	managed, err := o.kube.ListManagedWork(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciliation, err := o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
+	if !errors.Is(err, cleanupFailure) || !reconciliation.blocked {
+		t.Fatalf("reconciliation=%#v err=%v", reconciliation, err)
+	}
+	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("consumed worker Job survived artifact cleanup failure")
+	}
+	assertWorkerDeletedBeforeTemporaryPVCs(t, client.Actions(), worker.Name, pod.Name)
 }
 
 func TestBackupPreparationFailuresRollBackExactArtifacts(t *testing.T) {
@@ -416,16 +500,6 @@ func TestBackupPreparationFailuresRollBackExactArtifacts(t *testing.T) {
 				return false, nil, nil
 			})
 		}},
-		{name: "retained worker delete", configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
-			markSnapshotsReady(dynamic)
-			markPVCsBound(client)
-			worker, pod := workerFixture(t, "old", "data", run.OperationBackup, true, "")
-			_ = client.Tracker().Add(worker)
-			_ = client.Tracker().Add(pod)
-			client.PrependReactor("delete", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
-				return true, nil, errors.New("retained worker delete")
-			})
-		}},
 		{name: "worker create", configure: func(client *fake.Clientset, dynamic *dynamicfake.FakeDynamicClient) {
 			markSnapshotsReady(dynamic)
 			markPVCsBound(client)
@@ -459,16 +533,15 @@ func TestBackupPreparationFailuresRollBackExactArtifacts(t *testing.T) {
 	}
 }
 
-func TestTerminalBackupHistoryIsRetainedUntilSafeReplacement(t *testing.T) {
+func TestTerminalBackupWorkerIsDeletedAfterProjection(t *testing.T) {
 	current := testRunID(t, "0123456789abcdef")
 	for _, tc := range []struct {
 		name       string
 		completed  string
 		withResult bool
-		wantDelete bool
 	}{
-		{name: "not due retains terminal history", completed: recentCompletion},
-		{name: "due deletes history immediately before replacement", completed: oldCompletion, withResult: true, wantDelete: true},
+		{name: "not due", completed: recentCompletion},
+		{name: "due replacement", completed: oldCompletion, withResult: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := backupWorkerResult(current, true, run.ComponentResult{}, run.ComponentResult{})
@@ -489,7 +562,7 @@ func TestTerminalBackupHistoryIsRetainedUntilSafeReplacement(t *testing.T) {
 			}
 			client := fake.NewSimpleClientset(objects...)
 			dynamic := newDynamicClient()
-			if tc.wantDelete {
+			if tc.withResult {
 				markSnapshotsReady(dynamic)
 				markPVCsBound(client)
 			}
@@ -504,12 +577,11 @@ func TestTerminalBackupHistoryIsRetainedUntilSafeReplacement(t *testing.T) {
 			if err := o.runNamespace(context.Background(), "apps", inv); err != nil {
 				t.Fatal(err)
 			}
-			_, err = client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{})
-			if tc.wantDelete && err == nil {
-				t.Fatal("terminal worker survived safe replacement")
+			if _, err = client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {
+				t.Fatal("consumed terminal worker Job survived projection")
 			}
-			if !tc.wantDelete && err != nil {
-				t.Fatalf("terminal worker was deleted before replacement: %v", err)
+			if _, err = client.CoreV1().Pods("apps").Get(context.Background(), pod.Name, metav1.GetOptions{}); err == nil {
+				t.Fatal("consumed terminal worker Pod survived projection")
 			}
 		})
 	}
@@ -671,5 +743,33 @@ func assertBackupArtifactsGone(t *testing.T, client *fake.Clientset, dynamic *dy
 	}
 	if _, err := dynamic.Resource(testSnapshotGVR).Namespace("apps").Get(context.Background(), resourceName("snapshot", "data", id), metav1.GetOptions{}); err == nil {
 		t.Fatal("temporary VolumeSnapshot survived terminal cleanup")
+	}
+}
+
+func assertWorkerDeletedBeforeTemporaryPVCs(t *testing.T, actions []k8stesting.Action, jobName, podName string) {
+	t.Helper()
+	jobDelete, podDelete, pvcDelete := -1, -1, -1
+	for index, action := range actions {
+		if action.GetVerb() != "delete" {
+			continue
+		}
+		deleted := action.(k8stesting.DeleteAction).GetName()
+		switch action.GetResource().Resource {
+		case "jobs":
+			if deleted == jobName {
+				jobDelete = index
+			}
+		case "pods":
+			if deleted == podName {
+				podDelete = index
+			}
+		case "persistentvolumeclaims":
+			if pvcDelete == -1 {
+				pvcDelete = index
+			}
+		}
+	}
+	if jobDelete == -1 || podDelete == -1 || pvcDelete == -1 || !(jobDelete < podDelete && podDelete < pvcDelete) {
+		t.Fatalf("cleanup action order job=%d pod=%d pvc=%d", jobDelete, podDelete, pvcDelete)
 	}
 }

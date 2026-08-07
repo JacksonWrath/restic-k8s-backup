@@ -24,6 +24,9 @@ const (
 type terminalReconciliation struct {
 	evidence  terminalEvidence
 	uncertain []kube.ManagedIdentity
+	// blocked prevents same-invocation replacement when exact worker or
+	// artifact cleanup failed after the terminal result was consumed.
+	blocked bool
 }
 
 // reconcileTerminalWorkers returns uncertainty separately so callers cannot
@@ -31,6 +34,7 @@ type terminalReconciliation struct {
 func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1.PersistentVolumeClaim, workers []kube.ManagedWorker) (terminalReconciliation, error) {
 	var all error
 	known := false
+	blocked := false
 	var uncertain []kube.ManagedIdentity
 	for _, worker := range workers {
 		if worker.Identity.SourcePVC != pvc.Name || !worker.Terminal {
@@ -49,8 +53,14 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			all = errors.Join(all, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
 			continue
 		}
+		if err := o.kube.DeleteManagedWorker(ctx, pvc.Namespace, worker.Job.Name, worker.Identity, o.pollInterval); err != nil {
+			blocked = true
+			all = errors.Join(all, fmt.Errorf("delete terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
+			continue
+		}
 		if result.Operation == run.OperationBackup {
 			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, worker.Identity); err != nil {
+				blocked = true
 				all = errors.Join(all, err)
 			}
 		}
@@ -60,10 +70,10 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 		}
 	}
 	if len(uncertain) != 0 {
-		return terminalReconciliation{evidence: terminalEvidenceUncertain, uncertain: uncertain}, all
+		return terminalReconciliation{evidence: terminalEvidenceUncertain, uncertain: uncertain, blocked: blocked}, all
 	}
 	if known {
-		return terminalReconciliation{evidence: terminalEvidenceKnown}, all
+		return terminalReconciliation{evidence: terminalEvidenceKnown, blocked: blocked}, all
 	}
 	return terminalReconciliation{evidence: terminalEvidenceNone}, all
 }

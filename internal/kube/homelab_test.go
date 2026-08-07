@@ -220,7 +220,7 @@ func TestDeleteManagedWorkerDeletesExactWorkerOnly(t *testing.T) {
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
 		pod := controlledWorkerPod("worker-pod", job)
 		client := fake.NewSimpleClientset(job, pod)
-		if err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity); err != nil {
+		if err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity, time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), job.Name, metav1.GetOptions{}); err == nil {
@@ -229,11 +229,45 @@ func TestDeleteManagedWorkerDeletesExactWorkerOnly(t *testing.T) {
 		if _, err := client.CoreV1().Pods("apps").Get(context.Background(), pod.Name, metav1.GetOptions{}); err == nil {
 			t.Fatal("managed worker Pod survived deletion")
 		}
+		for _, action := range client.Actions() {
+			if action.GetVerb() == "delete" && action.GetResource().Resource == "jobs" {
+				policy := action.(k8stesting.DeleteAction).GetDeleteOptions().PropagationPolicy
+				if policy == nil || *policy != metav1.DeletePropagationForeground {
+					t.Fatalf("Job deletion propagation policy=%v, want foreground", policy)
+				}
+				return
+			}
+		}
+		t.Fatal("managed worker Job delete action not found")
+	})
+	t.Run("waits for Pod disappearance", func(t *testing.T) {
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
+		pod := controlledWorkerPod("worker-pod", job)
+		client := fake.NewSimpleClientset(job, pod)
+		client.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, nil
+		})
+		gets := 0
+		client.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			gets++
+			if gets == 2 {
+				if err := client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "apps", pod.Name); err != nil {
+					return true, nil, err
+				}
+			}
+			return false, nil, nil
+		})
+		if err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity, time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if gets < 2 {
+			t.Fatalf("Pod deletion checks=%d, want at least 2", gets)
+		}
 	})
 	t.Run("unmanaged collision", func(t *testing.T) {
 		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid")}}
 		client := fake.NewSimpleClientset(job)
-		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity)
+		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity, time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "refuse") {
 			t.Fatalf("unmanaged collision error = %v", err)
 		}
@@ -244,21 +278,32 @@ func TestDeleteManagedWorkerDeletesExactWorkerOnly(t *testing.T) {
 		pod := controlledWorkerPod("worker-pod", job)
 		pod.OwnerReferences[0].UID = types.UID("other-job")
 		client := fake.NewSimpleClientset(job, pod)
-		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity)
+		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", job.Name, identity, time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "uncertain") {
 			t.Fatalf("uncertain Pod error = %v", err)
 		}
 		assertNoDeleteActions(t, client.Actions())
 	})
-	t.Run("missing Job with active Pod", func(t *testing.T) {
-		orphan := controlledWorkerPod("orphan", &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}})
-		client := fake.NewSimpleClientset(orphan)
-		err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", "worker", identity)
-		if err == nil || !strings.Contains(err.Error(), "active or uncertain Pod") {
-			t.Fatalf("missing Job preflight error = %v", err)
-		}
-		assertNoDeleteActions(t, client.Actions())
-	})
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+	}{
+		{name: "missing Job with active Pod"},
+		{name: "missing Job with terminal Pod", terminal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orphan := controlledWorkerPod("orphan", &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}})
+			if tc.terminal {
+				orphan.Status.Phase = corev1.PodSucceeded
+			}
+			client := fake.NewSimpleClientset(orphan)
+			err := NewClient(client, nil).DeleteManagedWorker(context.Background(), "apps", "worker", identity, time.Millisecond)
+			if err == nil || !strings.Contains(err.Error(), "still carries run ID") {
+				t.Fatalf("missing Job preflight error = %v", err)
+			}
+			assertNoDeleteActions(t, client.Actions())
+		})
+	}
 }
 
 func TestFinalBuildersRejectContradictorySourcePVC(t *testing.T) {

@@ -270,7 +270,7 @@ The replacement suite contains exactly these four named scenarios:
 
 | Name | Representative product promise |
 | --- | --- |
-| `backup-scheduling` | A fresh enabled PVC is backed up from a CSI snapshot/clone, the exact complete Restic snapshot and PVC milestone agree, temporary data-path resources are cleaned, the terminal worker remains inspectable, an ordinary not-due poll is a no-op, and one force request causes exactly one additional backup. |
+| `backup-scheduling` | A fresh enabled PVC is backed up from a CSI snapshot/clone, the exact complete Restic snapshot and PVC milestone agree, the terminal worker and temporary data-path resources are cleaned after result projection, an ordinary not-due poll is a no-op, and one force request causes exactly one additional backup. |
 | `interrupted-recovery` | Repeated ordinary finite polls while a worker is active do not create duplicate inspection or mutating workers; a poll after terminal completion finalizes the exact snapshot, leaving later not-due polling unblocked. |
 | `verification-restore` | A due verification restores and compares the exact new backup, records `verified`, and a successful explicit restore of that full ID into a recreated empty PVC projects the restore milestone, clears the matching override, and restores the expected file contents and tree. |
 | `cleanup-isolation` | One invalid PVC does not prevent a valid PVC backup, compatible stable NFS infrastructure is reused, explicit cleanup removes only resources authorized by both stable labels, an unmatched sentinel remains, and the Restic repository data remains readable. |
@@ -411,8 +411,8 @@ Do not run a product scenario or either complete suite in E1.
 3. Assert that the source PVC milestone identifies the same run and exact
    completion time as the one `backup-complete` Restic snapshot with the
    expected source tags.
-4. Assert temporary snapshot/clone/verification resources are gone and the
-   most recent terminal backup Job/Pod remains inspectable.
+4. Assert the consumed terminal backup Job/Pod and temporary
+   snapshot/clone/verification resources are gone after result projection.
 5. Run one ordinary finite poll and prove a not-due PVC creates no new backup.
    Add `force-backup=true`, prove it is absent after the accepted run, and prove
    exactly one additional complete backup is produced. Unit tests retain
@@ -449,10 +449,12 @@ Do not run the other replacement scenarios or either complete suite.
    exact restore override, deploy the supported restore-only render, and drive
    it with ordinary finite polls.
 4. Prove the real Restore Job uses the expected public operation and target
-   relationships, completes successfully against the NFS repository and PVC,
-   and leaves its most recent terminal Job/Pod inspectable.
-5. Verify the exact restore milestone, cleared matching snapshot override,
-   restored file contents, nested directory tree, and empty directory.
+   relationships and reaches terminal success against the NFS repository and
+   PVC before its result is consumed.
+5. Continue ordinary finite polls until the result is projected. Verify the
+   terminal Restore Job/Pod are gone, the exact restore milestone is recorded,
+   the matching snapshot override is cleared, and the expected file contents,
+   nested directory tree, and empty directory were restored.
 6. Do not duplicate active-mount or non-empty-target rejection in minikube.
    Those acceptance and authorization branches remain in focused Go tests. Do
    not inject verification failure, corrupt repository data, or reproduce

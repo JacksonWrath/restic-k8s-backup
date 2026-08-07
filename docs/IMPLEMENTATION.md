@@ -134,10 +134,12 @@ Verification failure leaves the backup milestone intact but does not add the
 Retention or prune failure never revokes a completed backup, although the
 overall invocation reports failure so monitoring can alert.
 
-Terminal worker cleanup deletes temporary snapshots and PVCs. The most recent
-terminal Job and Pod for each operation are retained until their replacement is
-about to be created. Read-only inspection Jobs are deleted after their result
-is consumed.
+After a terminal result is safely consumed and successful milestones are
+recorded, the exact worker Job and Pod are deleted. The orchestrator waits for
+the Pod object to disappear before deleting temporary snapshots and PVCs.
+Workers with unresolved results or unrecorded successful milestones are left
+intact for a later invocation or operator inspection. Read-only inspection Jobs
+are deleted after their result is consumed.
 
 ## Restore-only recovery workflow
 

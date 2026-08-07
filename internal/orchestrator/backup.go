@@ -124,19 +124,16 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return false, fmt.Errorf("repository inspection: %s", result.Error)
 	}
 	if current != "" {
+		identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}
 		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
-			identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}
-			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, identity); err != nil {
-				return false, err
-			}
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
 				return false, err
 			}
 		} else {
-			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}); err != nil {
-				return false, err
-			}
 			replacingIncomplete = true
+		}
+		if err := o.cleanupResolvedBackupRun(ctx, pvc.Namespace, identity); err != nil {
+			return false, err
 		}
 	}
 	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
@@ -260,9 +257,6 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 		}
 	}
 	ref, _ := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
-	if err := o.deleteRetainedWorkers(ctx, pvc.Namespace, pvc.Name, run.OperationBackup); err != nil {
-		return err
-	}
 	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"backup"}, Env: backupWorkerEnv(ref, id, init, verification != "", state.policy, state.pruneDue), ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification})
 	if err == nil {
 		workerCreated = true
@@ -270,23 +264,15 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 	return err
 }
 
-func (o *Orchestrator) deleteRetainedWorkers(ctx context.Context, namespace, pvc string, operation run.Operation) error {
-	managed, err := o.kube.ListManagedWork(ctx, namespace, kube.WorkerSelector{Instance: o.config.ClusterName, SourcePVC: pvc, Operation: operation})
-	if err != nil {
-		return err
-	}
-	for _, worker := range managed.Workers {
-		if worker.Terminal {
-			if err := o.kube.DeleteManagedWorker(ctx, namespace, worker.Job.Name, worker.Identity); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func backupWorkerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool) []corev1.EnvVar {
 	return append(workerIdentityEnv(ref, id), corev1.EnvVar{Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, corev1.EnvVar{Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, corev1.EnvVar{Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)})
+}
+
+func (o *Orchestrator) cleanupResolvedBackupRun(ctx context.Context, ns string, id kube.ManagedIdentity) error {
+	if err := o.kube.DeleteManagedWorker(ctx, ns, resourceName("backup", id.SourcePVC, id.RunID), id, o.pollInterval); err != nil {
+		return err
+	}
+	return o.cleanupBackupArtifacts(ctx, ns, id)
 }
 
 func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {

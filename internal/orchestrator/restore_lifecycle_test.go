@@ -122,7 +122,7 @@ func TestRestoreRejectsMalformedAndForeignInspectionEvidence(t *testing.T) {
 	}
 }
 
-func TestRestoreCapacityIsRequiredBeforeAuthorizationOrRetainedHistoryMutation(t *testing.T) {
+func TestRestoreCapacityIsRequiredBeforeAuthorizationButNotTerminalCleanup(t *testing.T) {
 	pvc := enabledPVC("apps", "data")
 	pvc.Annotations = map[string]string{run.AnnotationRestoreAllowNonEmpty: "true"}
 	inspection, inspectionPod := terminalRestoreInspection(t, "inspect", "data", "", restoreInspectionResult(repository.InspectionRepositoryReadable, restoreLookup(restoreSnapshotNewest), "", repository.InspectionLookup{}))
@@ -143,10 +143,10 @@ func TestRestoreCapacityIsRequiredBeforeAuthorizationOrRetainedHistoryMutation(t
 	if updated.Annotations[run.AnnotationRestoreAllowNonEmpty] != "true" {
 		t.Fatal("capacity exhaustion consumed restore authorization")
 	}
-	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), previous.Name, metav1.GetOptions{}); err != nil {
-		t.Fatalf("capacity exhaustion deleted retained restore history: %v", err)
+	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), previous.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("capacity exhaustion prevented consumed terminal worker cleanup")
 	}
-	if jobCount(t, client, "apps") != 2 { // busy worker plus retained restore worker; inspection was consumed.
+	if jobCount(t, client, "apps") != 1 { // Only the busy worker remains; inspection and terminal restore were consumed.
 		t.Fatalf("jobs=%d, want terminal inspection consumed without replacement", jobCount(t, client, "apps"))
 	}
 }
@@ -345,6 +345,13 @@ func TestTerminalRestoreTransitionsPreserveEvidenceAndProjectOnlySuccess(t *test
 			if tc.wantRetained {
 				if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err != nil {
 					t.Fatalf("uncertain terminal restore was not retained: %v", err)
+				}
+			} else {
+				if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {
+					t.Fatal("consumed terminal restore Job survived cleanup")
+				}
+				if _, err := client.CoreV1().Pods("apps").Get(context.Background(), pod.Name, metav1.GetOptions{}); err == nil {
+					t.Fatal("consumed terminal restore Pod survived cleanup")
 				}
 			}
 		})

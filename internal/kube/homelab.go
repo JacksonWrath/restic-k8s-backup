@@ -554,8 +554,12 @@ func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Jo
 
 // DeleteManagedWorker removes one exact final worker and its sole controlled
 // Pod. It preflights both identities before deleting the Job first, preventing
-// a still-present controller from recreating Pod work during cleanup.
-func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string, identity ManagedIdentity) error {
+// a still-present controller from recreating Pod work during cleanup, and
+// waits for the Pod object to disappear before returning.
+func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string, identity ManagedIdentity, interval time.Duration) error {
+	if interval <= 0 {
+		return fmt.Errorf("managed worker deletion wait interval must be positive")
+	}
 	jobs := c.typed.BatchV1().Jobs(namespace)
 	job, err := jobs.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -578,14 +582,27 @@ func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string
 		return fmt.Errorf("refuse to delete managed worker Pod %s/%s: %w", namespace, pod.Name, err)
 	}
 	jobUID := job.UID
-	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
+	foreground := metav1.DeletePropagationForeground
+	if err := jobs.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}, PropagationPolicy: &foreground}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete managed worker Job %s/%s: %w", namespace, name, err)
 	}
 	podUID := pod.UID
 	if err := c.typed.CoreV1().Pods(namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete managed worker Pod %s/%s: %w", namespace, pod.Name, err)
 	}
-	return nil
+	return managedPoll(ctx, interval, func() (bool, error) {
+		remaining, err := c.typed.CoreV1().Pods(namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("get managed worker Pod %s/%s while waiting for deletion: %w", namespace, pod.Name, err)
+		}
+		if remaining.UID != podUID {
+			return false, fmt.Errorf("managed worker Pod %s/%s was replaced while waiting for deletion", namespace, pod.Name)
+		}
+		return false, nil
+	})
 }
 
 func (c *Client) assertNoActivePodForMissingWorkerJob(ctx context.Context, namespace, name string, identity ManagedIdentity) error {
@@ -598,10 +615,10 @@ func (c *Client) assertNoActivePodForMissingWorkerJob(ctx context.Context, names
 	}
 	for index := range pods.Items {
 		pod := &pods.Items[index]
-		if isTerminalPod(pod) || pod.GetLabels()[run.LabelRunID] != string(identity.RunID) {
+		if pod.GetLabels()[run.LabelRunID] != string(identity.RunID) {
 			continue
 		}
-		return fmt.Errorf("refuse missing worker Job %s/%s deletion: active or uncertain Pod %s still carries run ID %q", namespace, name, pod.Name, identity.RunID)
+		return fmt.Errorf("refuse missing worker Job %s/%s deletion: Pod %s still carries run ID %q", namespace, name, pod.Name, identity.RunID)
 	}
 	return nil
 }

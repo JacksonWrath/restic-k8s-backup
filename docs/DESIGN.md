@@ -233,10 +233,9 @@ misclassified as absent.
 
 An active inspection Job is reattached and consumes one concurrency slot. An
 uncertain inspection reserves that slot. After its terminal result is
-consumed, its Job and Pod are deleted; it is not the retained most recent
-backup or restore worker. This short-lived preflight is the only application
-resource that may precede recording a new backup `current-run`, because it
-cannot create or change repository or source data.
+consumed, its Job and Pod are deleted. This short-lived preflight is the only
+application resource that may precede recording a new backup `current-run`,
+because it cannot create or change repository or source data.
 
 Before applying new-cluster baseline safety, it resolves any PVC
 `current-run`. If exactly one snapshot for that run has `backup-complete` and
@@ -434,7 +433,8 @@ The next orchestrator invocation handles prior Kubernetes work as follows:
 
 - An active worker within its deadline is reattached and observed.
 - A terminal worker is read and its completed milestones are finalized if the
-  orchestrator stopped before recording them.
+  orchestrator stopped before recording them. After its result is safely
+  consumed, its exact Job and Pod are deleted.
 - A failed, expired, missing, or only partially prepared run is cleaned and
   replaced from the beginning, up to one replacement attempt for that PVC in
   the invocation.
@@ -448,25 +448,32 @@ The next orchestrator invocation handles prior Kubernetes work as follows:
 Redoing backup work is preferred to reconstructing a large intermediate state
 machine. Local-network bandwidth is not a reason to preserve incomplete work.
 
-## 10. Kubernetes cleanup and retained Pods
+## 10. Kubernetes cleanup and terminal workers
 
-After a worker becomes terminal, the orchestrator deletes its temporary
-verification PVC, clone PVC, and VolumeSnapshot regardless of the component
-outcomes. A terminal Pod is not retained to preserve data-path resources.
+After a worker becomes terminal, the orchestrator safely resolves its outcome
+from its structured result or, for backup recovery, the exact current-run
+repository inspection. It records any successful milestones durably on the
+source PVC and logs its concise outcome summary. It then deletes the exact
+worker Job and Pod and waits for the Pod object to be gone before deleting the
+temporary verification PVC, clone PVC, and VolumeSnapshot. This applies to
+successful workers and workers with a safely resolved failed result;
+completed worker objects are not retained as Kubernetes history.
 
-The most recent completed worker Job and Pod for a PVC operation are kept for
-ordinary inspection. Immediately before a new worker of that operation is
-created, the prior completed Job and Pod are deleted. This applies equally to
-successful and failed workers and bounds retained Kubernetes history without
-using result-specific cleanup rules.
+If the terminal outcome cannot be safely resolved or a successful milestone
+cannot be recorded, the worker and its temporary resources are left intact as
+uncertain evidence for a later invocation or operator inspection. They are
+not ordinary retained history and cannot be deleted merely to unblock
+temporary PVC cleanup.
 
 Read-only inspection Jobs are preflight helpers rather than retained workers.
 They are deleted after their terminal result is consumed. If the orchestrator
 stops first, the next invocation reattaches an active inspection or consumes
 and deletes a terminal one using its exact managed identity.
 
-External log retention, rather than PVC annotations or indefinitely retained
-Kubernetes objects, is responsible for diagnostic history.
+Source PVC milestones are the durable local evidence of successful backup and
+restore outcomes, while Restic snapshot tags prove complete and verified
+repository state. External log retention, rather than PVC annotations or
+retained worker objects, is responsible for diagnostic history.
 
 ## 11. Restore-only mode
 
@@ -583,9 +590,10 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 
 The primary inspection surfaces are intentionally ordinary:
 
-- CronJob, Job, and Pod status for overall execution.
-- Worker logs for detailed backup, verification, retention, prune, and restore
-  diagnostics.
+- CronJob status and Job and Pod status while those objects exist for overall
+  execution.
+- Worker logs while a worker exists, and externally retained logs thereafter,
+  for detailed backup, verification, retention, prune, and restore diagnostics.
 - PVC milestone annotations for the most recent completed backup,
   verification, prune, and restore.
 - `restic snapshots` and its tags for complete and verified repository state.
@@ -628,8 +636,8 @@ Local tests must cover:
   later retry of retention/prune after a due verification failure.
 - Retention filtering and current-snapshot preservation.
 - Global prune cadence and retry after failure.
-- Active-worker reattachment, worker expiry, terminal finalization, and fresh
-  restart of partial preparation.
+- Active-worker reattachment, worker expiry, terminal finalization and
+  deletion, and fresh restart of partial preparation.
 - Crash recovery after `backup-complete` is added but before the PVC milestone
   and current-run cleanup are patched.
 - Read-only repository inspection for absent, readable, unreadable, ambiguous,
