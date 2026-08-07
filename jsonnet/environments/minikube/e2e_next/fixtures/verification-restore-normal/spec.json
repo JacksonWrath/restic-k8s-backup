@@ -1,0 +1,14 @@
+{
+  "apiVersion": "tanka.dev/v1alpha1",
+  "kind": "Environment",
+  "metadata": {
+    "name": "environments/minikube/e2e_next/fixtures/verification-restore-normal",
+    "namespace": "environments/minikube/e2e_next/fixtures/verification-restore-normal/main.jsonnet"
+  },
+  "spec": {
+    "apiServer": "https://127.0.0.1:59584",
+    "namespace": "default",
+    "resourceDefaults": {},
+    "expectVersions": {}
+  }
+}

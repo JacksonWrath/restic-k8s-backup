@@ -34,7 +34,12 @@ FORCE_BACKUP = "backup.restic.io/force-backup"
 CURRENT_RUN = "backup.restic.io/current-run"
 LAST_BACKUP_RUN = "backup.restic.io/last-backup-run"
 LAST_BACKUP_COMPLETED_AT = "backup.restic.io/last-backup-completed-at"
+LAST_VERIFICATION_COMPLETED_AT = "backup.restic.io/last-verification-completed-at"
+RESTORE_SNAPSHOT = "backup.restic.io/restore-snapshot"
+LAST_RESTORE_SNAPSHOT = "backup.restic.io/last-restore-snapshot"
+LAST_RESTORE_COMPLETED_AT = "backup.restic.io/last-restore-completed-at"
 BACKUP_COMPLETE = "backup-complete"
+VERIFIED = "verified"
 SOURCE_SECRET = "restic-repo-passwords"
 SOURCE_SECRET_KEY = "default-password"
 INSPECTOR_SECRET = "e2e-restic-reader"
@@ -91,12 +96,14 @@ class ObservedBackupRun:
     pod: ResourceReference
 
 
-def managed_selector(identity: ScenarioIdentity, run_id: str | None = None) -> str:
+def managed_selector(
+    identity: ScenarioIdentity, run_id: str | None = None, *, operation: str = "backup"
+) -> str:
     pairs = [
         f"{MANAGED_BY}={MANAGED_BY_VALUE}",
         f"{INSTANCE}={CLUSTER_NAME}",
         f"{SOURCE_PVC}={identity.source_pvc}",
-        f"{OPERATION}=backup",
+        f"{OPERATION}={operation}",
     ]
     if run_id is not None:
         pairs.append(f"{RUN_ID}={run_id}")
@@ -189,6 +196,16 @@ def exact_complete_snapshot(
         raise HarnessError("backup-complete Restic snapshot did not have a full lowercase ID")
     canonical_snapshot_time(selected.get("time"))
     return selected
+
+
+def assert_verified_snapshot(snapshot: dict[str, Any], identity: ScenarioIdentity, run_id: str) -> None:
+    """Verify the final exact Restic identity retains all expected public tags."""
+
+    exact_complete_snapshot((snapshot,), identity, run_id)
+    tags = snapshot.get("tags")
+    assert isinstance(tags, list)  # Established by exact_complete_snapshot.
+    if VERIFIED not in tags:
+        raise HarnessError("exact backup-complete Restic snapshot was not tagged verified")
 
 
 def complete_snapshots(snapshots: Iterable[dict[str, Any]], identity: ScenarioIdentity) -> list[dict[str, Any]]:
@@ -294,10 +311,84 @@ def assert_worker_active_or_just_completed(worker: dict[str, Any], pod: dict[str
     raise HarnessError("ordinary poll did not retain an active or successfully completed backup worker")
 
 
-class BackupScenario:
-    """Shared fixture and public-observation helpers for the E2 scenarios."""
+def assert_restore_worker_relationship(worker: dict[str, Any], identity: ScenarioIdentity) -> None:
+    """Check only the documented restore operation and its public PVC relationships."""
 
-    def __init__(self, config: HarnessConfig, name: str, *, payload_mebibytes: int) -> None:
+    worker_labels = labels(worker)
+    if worker_labels.get(MANAGED_BY) != MANAGED_BY_VALUE or worker_labels.get(INSTANCE) != CLUSTER_NAME:
+        raise HarnessError("Restore Job did not have the stable management labels")
+    if worker_labels.get(OPERATION) != "restore":
+        raise HarnessError("Restore Job did not identify the restore operation")
+    if worker_labels.get(SOURCE_PVC) != identity.source_pvc:
+        raise HarnessError("Restore Job did not identify the recreated target PVC")
+    if not worker_labels.get(RUN_ID):
+        raise HarnessError("Restore Job did not have a run identity")
+    template = worker.get("spec", {}).get("template") if isinstance(worker.get("spec"), dict) else None
+    pod_spec = template.get("spec") if isinstance(template, dict) else None
+    volumes = pod_spec.get("volumes") if isinstance(pod_spec, dict) else None
+    if not isinstance(volumes, list):
+        raise HarnessError("Restore Job did not expose Pod volumes")
+
+    def pvc_volumes(claim_name: str) -> list[dict[str, Any]]:
+        return [
+            volume
+            for volume in volumes
+            if isinstance(volume, dict)
+            and isinstance(volume.get("persistentVolumeClaim"), dict)
+            and volume["persistentVolumeClaim"].get("claimName") == claim_name
+        ]
+
+    target = exactly_one(pvc_volumes(identity.source_pvc), "Restore Job volume for the recreated target PVC")
+    target_source = target.get("persistentVolumeClaim")
+    assert isinstance(target_source, dict)  # Selected by pvc_volumes.
+    if target_source.get("readOnly") is True:
+        raise HarnessError("Restore Job mounted the recreated target PVC read-only")
+    repository = exactly_one(pvc_volumes(NFS_CLAIM), "Restore Job volume for the managed NFS repository")
+    repository_source = repository.get("persistentVolumeClaim")
+    assert isinstance(repository_source, dict)  # Selected by pvc_volumes.
+    if repository_source.get("readOnly") is True:
+        raise HarnessError("Restore Job mounted the managed NFS repository read-only")
+
+
+def restore_workers_mounting_target(
+    jobs: Iterable[dict[str, Any]], identity: ScenarioIdentity
+) -> list[dict[str, Any]]:
+    """Select real restore workers by their documented target-PVC relationship.
+
+    Read-only repository inspections intentionally share the restore operation
+    label, but do not mount the restore target.  A job that mounts the target
+    is selected here and then subjected to the complete relationship check.
+    """
+
+    selected: list[dict[str, Any]] = []
+    for job in jobs:
+        spec = job.get("spec")
+        template = spec.get("template") if isinstance(spec, dict) else None
+        pod_spec = template.get("spec") if isinstance(template, dict) else None
+        volumes = pod_spec.get("volumes") if isinstance(pod_spec, dict) else None
+        if not isinstance(volumes, list):
+            continue
+        if any(
+            isinstance(volume, dict)
+            and isinstance(volume.get("persistentVolumeClaim"), dict)
+            and volume["persistentVolumeClaim"].get("claimName") == identity.source_pvc
+            for volume in volumes
+        ):
+            selected.append(job)
+    return selected
+
+
+class BackupScenario:
+    """Shared fixture and public-observation helpers for the E2/E3 scenarios."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        name: str,
+        *,
+        payload_mebibytes: int,
+        render_environment_name: str | None = None,
+    ) -> None:
         self.config = config
         self.identity = ScenarioIdentity.create(name)
         self.payload_mebibytes = payload_mebibytes
@@ -306,6 +397,11 @@ class BackupScenario:
         self.reads = KubeReads(self.tools)
         self.poller = FinitePoller(self.reads, self.tools)
         self.infrastructure = InfrastructureSmoke(config)
+        self.render_environment = (
+            self.infrastructure.environment
+            if render_environment_name is None
+            else self.infrastructure.environment / "e2e_next" / "fixtures" / render_environment_name
+        )
         self.manifest = ""
 
     def run(self, scenario: Callable[[], None]) -> None:
@@ -318,7 +414,7 @@ class BackupScenario:
 
     def _run(self, scenario: Callable[[], None]) -> None:
         self.infrastructure.prepare_for_scenario()
-        self.manifest = self.tools.render(self.infrastructure.environment, self.config.image_tag)
+        self.manifest = self.tools.render(self.render_environment, self.config.image_tag)
         self.tools.apply_rendered(self.manifest)
         self._apply_source_fixture()
         scenario()
@@ -387,17 +483,32 @@ class BackupScenario:
             raise HarnessError("source PVC annotations were not a string object")
         return values
 
-    def observe_active_path(self, run_id: str) -> ObservedBackupRun:
+    def observe_active_path(self, run_id: str, *, expect_verification: bool = False) -> ObservedBackupRun:
         selector = managed_selector(self.identity, run_id)
         snapshot = exactly_one(
             self.reads.list("volumesnapshot", namespace=self.identity.namespace, selector=selector),
             "managed VolumeSnapshot for the current run",
         )
         temporary_pvcs = self.reads.list("pvc", namespace=self.identity.namespace, selector=selector)
+        snapshot_name = metadata_value(snapshot, "name", "managed VolumeSnapshot")
         clone = exactly_one(
-            temporary_pvcs,
+            [
+                pvc
+                for pvc in temporary_pvcs
+                if isinstance(pvc.get("spec"), dict)
+                and pvc["spec"].get("dataSource")
+                == {"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": snapshot_name}
+            ],
             "managed clone PVC for the current run",
         )
+        verification_pvcs = [pvc for pvc in temporary_pvcs if pvc is not clone]
+        if expect_verification:
+            verification = exactly_one(verification_pvcs, "managed verification PVC for the current run")
+            verification_spec = verification.get("spec")
+            if not isinstance(verification_spec, dict) or verification_spec.get("dataSource") is not None:
+                raise HarnessError("managed verification PVC was not an empty temporary PVC")
+        elif verification_pvcs:
+            raise HarnessError("backup with verification disabled created an unexpected temporary PVC")
         worker = exactly_one(
             self.reads.list("job", namespace=self.identity.namespace, selector=selector),
             "managed backup Job for the current run",
@@ -406,6 +517,27 @@ class BackupScenario:
         if not isinstance(status, dict) or not isinstance(status.get("active"), int) or status["active"] < 1:
             raise HarnessError("backup worker was not observable as active")
         assert_snapshot_clone_relationship(snapshot, clone, worker, self.identity.source_pvc)
+        if expect_verification:
+            verification_name = metadata_value(verification, "name", "managed verification PVC")
+            template = worker.get("spec", {}).get("template") if isinstance(worker.get("spec"), dict) else None
+            pod_spec = template.get("spec") if isinstance(template, dict) else None
+            volumes = pod_spec.get("volumes") if isinstance(pod_spec, dict) else None
+            if not isinstance(volumes, list):
+                raise HarnessError("verification-enabled backup Job did not expose Pod volumes")
+            verification_volume = exactly_one(
+                [
+                    volume
+                    for volume in volumes
+                    if isinstance(volume, dict)
+                    and isinstance(volume.get("persistentVolumeClaim"), dict)
+                    and volume["persistentVolumeClaim"].get("claimName") == verification_name
+                ],
+                "backup Job volume for the verification PVC",
+            )
+            verification_source = verification_volume.get("persistentVolumeClaim")
+            assert isinstance(verification_source, dict)
+            if verification_source.get("readOnly") is True:
+                raise HarnessError("backup Job mounted the verification PVC read-only")
         worker_reference = resource_reference(worker, "active backup Job")
         pod = exactly_one(
             self.reads.list("pod", namespace=self.identity.namespace, selector=f"job-name={worker_reference.name}"),
@@ -474,6 +606,13 @@ class BackupScenario:
         if completion != canonical_snapshot_time(snapshot.get("time")):
             raise HarnessError("PVC backup completion milestone did not equal the exact Restic snapshot time")
         return snapshot
+
+    def assert_verification_projected(self, run_id: str, pvc: dict[str, Any], snapshot: dict[str, Any]) -> None:
+        assert_verified_snapshot(snapshot, self.identity, run_id)
+        verification_completed = self.annotations(pvc).get(LAST_VERIFICATION_COMPLETED_AT)
+        if not verification_completed:
+            raise HarnessError("verified snapshot did not advance the source PVC verification milestone")
+        canonical_snapshot_time(verification_completed)
 
     def assert_consumed_worker_and_temporary_cleanup(self, run_id: str, observed: ObservedBackupRun) -> None:
         selector = managed_selector(self.identity, run_id)
@@ -551,6 +690,139 @@ class BackupScenario:
             raise HarnessError("force-backup remained after the forced run was accepted")
         return run_id
 
+    def recreate_empty_source_for_restore(self, snapshot_id: str) -> None:
+        if not _SNAPSHOT_ID.fullmatch(snapshot_id):
+            raise HarnessError("restore override must use the exact full snapshot ID")
+        self.tools.kubectl(
+            "delete", "pvc", self.identity.source_pvc, "--namespace", self.identity.namespace, "--wait=true"
+        )
+        while True:
+            pvcs = self.reads.list("pvc", namespace=self.identity.namespace)
+            if not any(metadata_value(pvc, "name", "source PVC") == self.identity.source_pvc for pvc in pvcs):
+                break
+            time.sleep(1)
+        resource = self._empty_source_pvc_resource({RESTORE_SNAPSHOT: snapshot_id})
+        self.tools.kubectl("apply", "-f", "-", input_text=json.dumps(resource))
+        self._wait_for_pvc(self.identity.source_pvc)
+        annotations = self.annotations(self.source_pvc())
+        if annotations.get(RESTORE_SNAPSHOT) != snapshot_id:
+            raise HarnessError("recreated empty source PVC did not retain the exact restore override")
+
+    def deploy_restore_only_render(self) -> None:
+        self.tools.kubectl("delete", "-f", "-", "--ignore-not-found", input_text=self.manifest)
+        restore_environment = self.infrastructure.environment / "e2e_next" / "fixtures" / "verification-restore-only"
+        self.manifest = self.tools.render(restore_environment, self.config.image_tag)
+        self.tools.apply_rendered(self.manifest)
+        cronjob = self.reads.get("cronjob", CRONJOB_NAME, CONTROLLER_NAMESPACE)
+        template = cronjob.get("spec", {}).get("jobTemplate") if isinstance(cronjob.get("spec"), dict) else None
+        pod_template = template.get("spec", {}).get("template") if isinstance(template, dict) and isinstance(template.get("spec"), dict) else None
+        containers = pod_template.get("spec", {}).get("containers") if isinstance(pod_template, dict) and isinstance(pod_template.get("spec"), dict) else None
+        if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
+            raise HarnessError("restore-only rendered CronJob did not have exactly one container")
+        args = containers[0].get("args")
+        if not isinstance(args, list) or "--restore-only" not in args:
+            raise HarnessError("rendered CronJob did not use the supported restore-only mode")
+
+    def poll_until_restore_worker(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        while True:
+            operation_jobs = self.reads.list(
+                "job", namespace=self.identity.namespace, selector=managed_selector(self.identity, operation="restore")
+            )
+            workers = restore_workers_mounting_target(operation_jobs, self.identity)
+            if workers:
+                worker = exactly_one(workers, "target-mounting managed Restore Job")
+                assert_restore_worker_relationship(worker, self.identity)
+                worker_name = metadata_value(worker, "name", "managed Restore Job")
+                pod = exactly_one(
+                    self.reads.list("pod", namespace=self.identity.namespace, selector=f"job-name={worker_name}"),
+                    "Pod for the exact Restore Job",
+                )
+                return worker, pod
+            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+
+    def wait_for_restore_terminal_success(self, worker: dict[str, Any], pod: dict[str, Any]) -> None:
+        worker_name = metadata_value(worker, "name", "managed Restore Job")
+        worker_uid = metadata_value(worker, "uid", "managed Restore Job")
+        pod_name = metadata_value(pod, "name", "Pod for the exact Restore Job")
+        pod_uid = metadata_value(pod, "uid", "Pod for the exact Restore Job")
+        while True:
+            current_worker = self.reads.get("job", worker_name, self.identity.namespace)
+            current_pod = self.reads.get("pod", pod_name, self.identity.namespace)
+            if metadata_value(current_worker, "uid", "managed Restore Job") != worker_uid:
+                raise HarnessError("Restore Job was replaced before its result was consumed")
+            if metadata_value(current_pod, "uid", "Pod for the exact Restore Job") != pod_uid:
+                raise HarnessError("Restore Job Pod was replaced before its result was consumed")
+            worker_status = current_worker.get("status")
+            pod_status = current_pod.get("status")
+            succeeded = worker_status.get("succeeded", 0) if isinstance(worker_status, dict) else 0
+            phase = pod_status.get("phase") if isinstance(pod_status, dict) else None
+            if succeeded >= 1 and phase == "Succeeded":
+                return
+            if (isinstance(worker_status, dict) and worker_status.get("failed", 0) > 0) or phase == "Failed":
+                raise HarnessError("Restore Job failed before its result could be projected")
+            time.sleep(1)
+
+    def poll_until_restore_projected(self, snapshot_id: str) -> dict[str, Any]:
+        while True:
+            pvc = self.source_pvc()
+            annotations = self.annotations(pvc)
+            if annotations.get(LAST_RESTORE_SNAPSHOT) == snapshot_id:
+                completed = annotations.get(LAST_RESTORE_COMPLETED_AT)
+                if not completed:
+                    raise HarnessError("restore milestone had a snapshot without a completion time")
+                canonical_snapshot_time(completed)
+                if RESTORE_SNAPSHOT in annotations:
+                    raise HarnessError("matching successful restore did not clear the snapshot override")
+                return pvc
+            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+
+    def assert_consumed_restore_worker(self, worker: dict[str, Any], pod: dict[str, Any]) -> None:
+        # A later ordinary restore-only poll can create a new read-only
+        # operation=restore inspection.  It is not a Restore worker because it
+        # does not mount the target PVC.  Continue to reject any such
+        # target-mounting worker while allowing that documented preflight.
+        operation_jobs = self.reads.list(
+            "job",
+            namespace=self.identity.namespace,
+            selector=managed_selector(self.identity, operation="restore"),
+        )
+        if restore_workers_mounting_target(operation_jobs, self.identity):
+            raise HarnessError("consumed terminal Restore Job remained after result projection")
+        assert_observed_resources_absent(
+            self.reads.list("job", namespace=self.identity.namespace),
+            (resource_reference(worker, "exact Restore Job"),),
+            "exact consumed Restore Job",
+        )
+        assert_observed_resources_absent(
+            self.reads.list("pod", namespace=self.identity.namespace),
+            (resource_reference(pod, "Pod for the exact Restore Job"),),
+            "exact consumed Restore Job Pod",
+        )
+
+    def assert_restored_tree(self) -> None:
+        pod_name = f"{self.identity.name}-restored-tree-reader"
+        resource = {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": pod_name, "namespace": self.identity.namespace, "labels": {"e2e.restic.io/fixture": "restored-tree-reader"}},
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "reader", "image": COMBINED_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["/bin/sh", "-ec", "sleep 3600"], "volumeMounts": [{"name": "source", "mountPath": "/data", "readOnly": True}]}],
+                "volumes": [{"name": "source", "persistentVolumeClaim": {"claimName": self.identity.source_pvc, "readOnly": True}}],
+            },
+        }
+        self.tools.kubectl("apply", "-f", "-", input_text=json.dumps(resource))
+        self._wait_for_ready_pod(pod_name)
+        self.tools.kubectl(
+            "exec", pod_name, "--namespace", self.identity.namespace, "--", "/bin/sh", "-ec",
+            "test -f /data/nested/regular.txt; "
+            "test \"$(cat /data/nested/regular.txt)\" = e2e-nested-file; "
+            "test -s /data/nested/payload.bin; "
+            "test -d /data/nested; "
+            "test -d /data/nested/empty-directory; "
+            "test -z \"$(ls -A /data/nested/empty-directory)\"",
+        )
+
     def _ensure_inspector(self) -> None:
         pods = self.reads.list("pod", namespace=self.identity.namespace, selector="e2e.restic.io/fixture=restic-reader")
         if not pods:
@@ -569,9 +841,28 @@ class BackupScenario:
             {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": SOURCE_SECRET, "namespace": CONTROLLER_NAMESPACE}, "type": "Opaque", "stringData": {SOURCE_SECRET_KEY: "minikube-local-test-secret"}},
             {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": self.identity.namespace}},
             {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": INSPECTOR_SECRET, "namespace": self.identity.namespace}, "type": "Opaque", "stringData": {"password": "minikube-local-test-secret"}},
-            {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": self.identity.source_pvc, "namespace": self.identity.namespace, "labels": {ENABLED: "true"}}, "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "csi-hostpath-sc", "resources": {"requests": {"storage": "2Gi"}}}},
+            self._empty_source_pvc_resource(),
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": self._writer_pod_name(), "namespace": self.identity.namespace, "labels": {"e2e.restic.io/fixture": "source-writer"}}, "spec": {"restartPolicy": "Never", "containers": [{"name": "writer", "image": COMBINED_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["/bin/sh", "-ec", "sleep 3600"], "volumeMounts": [{"name": "source", "mountPath": "/data"}]}], "volumes": [{"name": "source", "persistentVolumeClaim": {"claimName": self.identity.source_pvc}}]}},
         ]
+
+    def _empty_source_pvc_resource(self, annotations: dict[str, str] | None = None) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "name": self.identity.source_pvc,
+            "namespace": self.identity.namespace,
+            "labels": {ENABLED: "true"},
+        }
+        if annotations:
+            metadata["annotations"] = annotations
+        return {
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": metadata,
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "csi-hostpath-sc",
+                "resources": {"requests": {"storage": "2Gi"}},
+            },
+        }
 
     def _writer_pod_name(self) -> str:
         return f"{self.identity.name}-source-writer"
@@ -652,8 +943,36 @@ def interrupted_recovery(config: HarnessConfig) -> None:
     scenario.run(exercise)
 
 
-def verification_restore(_config: HarnessConfig) -> None:
-    raise ScenarioNotImplemented('scenario "verification-restore" is not implemented (E2 owns only backup/recovery)')
+def verification_restore(config: HarnessConfig) -> None:
+    scenario = BackupScenario(
+        config,
+        "verification-restore",
+        payload_mebibytes=192,
+        render_environment_name="verification-restore-normal",
+    )
+
+    def exercise() -> None:
+        backup_run = scenario.initial_backup_run()
+        backup_resources = scenario.observe_active_path(backup_run, expect_verification=True)
+        projected_backup = scenario.poll_until_projected(backup_run)
+        backup_snapshot = scenario.assert_projected_snapshot(backup_run, projected_backup)
+        scenario.assert_verification_projected(backup_run, projected_backup, backup_snapshot)
+        scenario.assert_consumed_worker_and_temporary_cleanup(backup_run, backup_resources)
+
+        snapshot_id = backup_snapshot.get("id")
+        if not isinstance(snapshot_id, str) or not _SNAPSHOT_ID.fullmatch(snapshot_id):
+            raise HarnessError("verified backup did not provide a full snapshot ID for explicit restore")
+        scenario.recreate_empty_source_for_restore(snapshot_id)
+        scenario.deploy_restore_only_render()
+        restore_worker, restore_pod = scenario.poll_until_restore_worker()
+        scenario.wait_for_restore_terminal_success(restore_worker, restore_pod)
+        projected_restore = scenario.poll_until_restore_projected(snapshot_id)
+        if scenario.annotations(projected_restore).get(LAST_RESTORE_SNAPSHOT) != snapshot_id:
+            raise HarnessError("source PVC restore milestone did not record the exact verified snapshot ID")
+        scenario.assert_consumed_restore_worker(restore_worker, restore_pod)
+        scenario.assert_restored_tree()
+
+    scenario.run(exercise)
 
 
 def cleanup_isolation(_config: HarnessConfig) -> None:

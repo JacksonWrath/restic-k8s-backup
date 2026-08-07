@@ -7,19 +7,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from e2e_next.errors import HarnessError
+from e2e_next.kubernetes import exactly_one
 from e2e_next.scenarios import (
     BACKUP_COMPLETE,
     RUN_ID,
     ResourceReference,
     ScenarioIdentity,
     assert_observed_resources_absent,
+    assert_restore_worker_relationship,
     assert_same_active_run,
     assert_snapshot_clone_relationship,
+    assert_verified_snapshot,
     assert_worker_active_or_just_completed,
     canonical_snapshot_time,
     exact_complete_snapshot,
     inspector_snapshot_arguments,
     managed_selector,
+    restore_workers_mounting_target,
     snapshot_ids,
 )
 
@@ -59,6 +63,23 @@ class ScenarioFactsTests(unittest.TestCase):
         self.assertIs(snapshot, exact_complete_snapshot([snapshot], self.identity, self.run_id))
         with self.assertRaisesRegex(HarnessError, "exactly one"):
             exact_complete_snapshot([snapshot, dict(snapshot, id="b" * 64)], self.identity, self.run_id)
+
+    def test_verified_snapshot_requires_the_final_tag(self) -> None:
+        snapshot = {
+            "id": "a" * 64,
+            "time": "2026-08-05T12:34:56.1Z",
+            "tags": [
+                "cluster:minikube",
+                "namespace:e2e-backup-scheduling",
+                "pvc:backup-scheduling-source",
+                "run:" + self.run_id,
+                BACKUP_COMPLETE,
+            ],
+        }
+        with self.assertRaisesRegex(HarnessError, "verified"):
+            assert_verified_snapshot(snapshot, self.identity, self.run_id)
+        snapshot["tags"].append("verified")
+        assert_verified_snapshot(snapshot, self.identity, self.run_id)
 
     def test_independent_inspector_disables_repository_locking(self) -> None:
         self.assertEqual(
@@ -124,6 +145,71 @@ class ScenarioFactsTests(unittest.TestCase):
         assert_worker_active_or_just_completed({"status": {"succeeded": 1}}, {"status": {"phase": "Succeeded"}})
         with self.assertRaisesRegex(HarnessError, "active or successfully completed"):
             assert_worker_active_or_just_completed({"status": {"failed": 1}}, {"status": {"phase": "Failed"}})
+
+    def test_restore_worker_uses_public_operation_and_target_relationships(self) -> None:
+        worker = {
+            "metadata": {
+                "labels": {
+                    "backup.restic.io/managed-by": "restic-k8s-backup",
+                    "backup.restic.io/instance": "minikube",
+                    "backup.restic.io/operation": "restore",
+                    "backup.restic.io/run-id": self.run_id,
+                    "backup.restic.io/source-pvc": self.identity.source_pvc,
+                }
+            },
+            "spec": {
+                "template": {
+                    "spec": {
+                        "volumes": [
+                            {"name": "repository", "persistentVolumeClaim": {"claimName": "backup-nfs-pvc"}},
+                            {"name": "target", "persistentVolumeClaim": {"claimName": self.identity.source_pvc}},
+                        ]
+                    }
+                }
+            },
+        }
+        assert_restore_worker_relationship(worker, self.identity)
+        worker["spec"]["template"]["spec"]["volumes"][1]["persistentVolumeClaim"]["readOnly"] = True
+        with self.assertRaisesRegex(HarnessError, "read-only"):
+            assert_restore_worker_relationship(worker, self.identity)
+
+    def test_restore_worker_locator_ignores_read_only_restore_inspections(self) -> None:
+        inspection = {
+            "metadata": {"name": "inspect", "labels": {"backup.restic.io/operation": "restore"}},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "volumes": [
+                            {"name": "repository", "persistentVolumeClaim": {"claimName": "backup-nfs-pvc", "readOnly": True}}
+                        ]
+                    }
+                }
+            },
+        }
+        worker = {
+            "metadata": {"name": "restore"},
+            "spec": {
+                "template": {
+                    "spec": {
+                        "volumes": [
+                            {"name": "target", "persistentVolumeClaim": {"claimName": self.identity.source_pvc}}
+                        ]
+                    }
+                }
+            },
+        }
+        self.assertEqual([], restore_workers_mounting_target([inspection], self.identity))
+        self.assertEqual([worker], restore_workers_mounting_target([inspection, worker], self.identity))
+
+    def test_restore_worker_locator_preserves_target_worker_ambiguity(self) -> None:
+        target_volume = {"name": "target", "persistentVolumeClaim": {"claimName": self.identity.source_pvc}}
+        first = {"metadata": {"name": "restore-one"}, "spec": {"template": {"spec": {"volumes": [target_volume]}}}}
+        second = {"metadata": {"name": "restore-two"}, "spec": {"template": {"spec": {"volumes": [target_volume]}}}}
+        with self.assertRaisesRegex(HarnessError, "exactly one"):
+            exactly_one(
+                restore_workers_mounting_target([first, second], self.identity),
+                "target-mounting managed Restore Job",
+            )
 
 
 if __name__ == "__main__":
