@@ -47,7 +47,7 @@ func TestInspectionJobIsNFSOnlyReadOnlyAndHasLifecycle(t *testing.T) {
 	if len(job.Spec.Template.Spec.Volumes) != 1 || len(container.VolumeMounts) != 1 || !job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ReadOnly || !container.VolumeMounts[0].ReadOnly {
 		t.Fatalf("inspection volumes = %#v / %#v, want only read-only NFS", job.Spec.Template.Spec.Volumes, container.VolumeMounts)
 	}
-	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 || job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != 60 || job.Spec.Template.Spec.RestartPolicy != corev1.RestartPolicyNever {
+	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != 0 || job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != 60 || job.Spec.Template.Spec.RestartPolicy != corev1.RestartPolicyNever || container.ImagePullPolicy != corev1.PullIfNotPresent {
 		t.Fatalf("inspection lifecycle = %#v", job.Spec)
 	}
 	if container.TerminationMessagePath != run.TerminationLogPath || envNamed(container.Env, "RESTIC_PASSWORD") == nil {
@@ -152,7 +152,9 @@ func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *tes
 		{"changed selector", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels[batchv1.ControllerUidLabel] = "other" }},
 		{"unexpected selector label", func(job *batchv1.Job) { job.Spec.Selector.MatchLabels["unexpected"] = "value" }},
 		{"selector label missing from template", func(job *batchv1.Job) { delete(job.Spec.Template.Labels, batchv1.ControllerUidLabel) }},
+		{"generated UID label differs", func(job *batchv1.Job) { job.Spec.Template.Labels["controller-uid"] = "other" }},
 		{"wrong generated UID label", func(job *batchv1.Job) { job.Spec.Template.Labels[batchv1.ControllerUidLabel] = "other" }},
+		{"generated Job name label differs", func(job *batchv1.Job) { job.Spec.Template.Labels["job-name"] = "other" }},
 		{"wrong generated Job name label", func(job *batchv1.Job) { job.Spec.Template.Labels[batchv1.JobNameLabel] = "other" }},
 		{"missing generated Job name labels", func(job *batchv1.Job) {
 			delete(job.Spec.Template.Labels, batchv1.JobNameLabel)
@@ -165,6 +167,7 @@ func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *tes
 		}},
 		{"changed claim", func(job *batchv1.Job) { job.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "other" }},
 		{"changed image", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Image = "other@sha256:def" }},
+		{"changed image pull policy", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullAlways }},
 		{"changed args", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Args = []string{"backup"} }},
 		{"changed request env", func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Env[0].Value = "{}" }},
 		{"extra env", func(job *batchv1.Job) {
@@ -224,7 +227,9 @@ func serverDefaultedInspectionJob(expected *batchv1.Job) *batchv1.Job {
 	job.Spec.ManualSelector, job.Spec.Suspend, job.Spec.CompletionMode, job.Spec.PodReplacementPolicy = &manualSelector, &suspend, &completionMode, &podReplacementPolicy
 	uid := string(job.UID)
 	job.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{batchv1.ControllerUidLabel: uid}}
+	job.Spec.Template.Labels["controller-uid"] = uid
 	job.Spec.Template.Labels[batchv1.ControllerUidLabel] = uid
+	job.Spec.Template.Labels["job-name"] = job.Name
 	job.Spec.Template.Labels[batchv1.JobNameLabel] = job.Name
 	pod := &job.Spec.Template.Spec
 	pod.ServiceAccountName = "default"
@@ -238,7 +243,6 @@ func serverDefaultedInspectionJob(expected *batchv1.Job) *batchv1.Job {
 	pod.EnableServiceLinks = &enableServiceLinks
 	preemptionPolicy := corev1.PreemptLowerPriority
 	pod.PreemptionPolicy = &preemptionPolicy
-	pod.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
 	return job
 }
 

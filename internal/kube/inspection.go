@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
@@ -154,7 +153,7 @@ func BuildInspectionJob(spec InspectionJobSpec) (*batchv1.Job, error) {
 		BackoffLimit: &backoff, ActiveDeadlineSeconds: &seconds,
 		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: copyManagedLabels(metadata.Labels)}, Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever, Volumes: volumes,
-			Containers: []corev1.Container{{Name: WorkerContainerName, Image: spec.Image, Args: append([]string(nil), spec.Args...), Env: env, VolumeMounts: mounts, TerminationMessagePath: run.TerminationLogPath, TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}},
+			Containers: []corev1.Container{{Name: WorkerContainerName, Image: spec.Image, ImagePullPolicy: corev1.PullIfNotPresent, Args: append([]string(nil), spec.Args...), Env: env, VolumeMounts: mounts, TerminationMessagePath: run.TerminationLogPath, TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}},
 		}},
 	}}, nil
 }
@@ -306,11 +305,13 @@ func normalizeGeneratedInspectionMetadata(job *batchv1.Job) error {
 		return fmt.Errorf("inspection Job selector differs")
 	}
 	labels := job.Spec.Template.Labels
-	if labels[batchv1.ControllerUidLabel] != uid || labels[batchv1.JobNameLabel] != job.Name {
+	if labels["controller-uid"] != uid || labels[batchv1.ControllerUidLabel] != uid || labels["job-name"] != job.Name || labels[batchv1.JobNameLabel] != job.Name {
 		return fmt.Errorf("inspection Pod template generated labels differ")
 	}
 	job.Spec.Selector = nil
+	delete(labels, "controller-uid")
 	delete(labels, batchv1.ControllerUidLabel)
+	delete(labels, "job-name")
 	delete(labels, batchv1.JobNameLabel)
 	return nil
 }
@@ -349,18 +350,6 @@ func normalizeInspectionPodDefaults(pod *corev1.PodSpec) {
 	normalizeBoolDefault(&pod.EnableServiceLinks, true)
 	if pod.PreemptionPolicy != nil && *pod.PreemptionPolicy == corev1.PreemptLowerPriority {
 		pod.PreemptionPolicy = nil
-	}
-	for index := range pod.InitContainers {
-		normalizeDigestImagePullPolicy(&pod.InitContainers[index])
-	}
-	for index := range pod.Containers {
-		normalizeDigestImagePullPolicy(&pod.Containers[index])
-	}
-}
-
-func normalizeDigestImagePullPolicy(container *corev1.Container) {
-	if container.ImagePullPolicy == corev1.PullIfNotPresent && strings.Contains(container.Image, "@sha256:") {
-		container.ImagePullPolicy = ""
 	}
 }
 
