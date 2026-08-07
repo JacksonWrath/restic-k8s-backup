@@ -453,6 +453,7 @@ class BackupScenario:
         *,
         payload_mebibytes: int,
         render_environment_name: str | None = None,
+        infrastructure: InfrastructureSmoke | None = None,
     ) -> None:
         self.config = config
         self.identity = ScenarioIdentity.create(name)
@@ -461,11 +462,12 @@ class BackupScenario:
         self.tools = Tools(self.runner, config.profile)
         self.reads = KubeReads(self.tools)
         self.poller = FinitePoller(self.reads, self.tools)
-        self.infrastructure = InfrastructureSmoke(config)
+        self.infrastructure = infrastructure if infrastructure is not None else InfrastructureSmoke(config)
+        self._owns_infrastructure = infrastructure is None
         self.render_environment = (
             self.infrastructure.environment
             if render_environment_name is None
-            else self.infrastructure.environment / "e2e_next" / "fixtures" / render_environment_name
+            else self.infrastructure.environment / "e2e" / "fixtures" / render_environment_name
         )
         self.manifest = ""
 
@@ -478,7 +480,8 @@ class BackupScenario:
         )
 
     def _run(self, scenario: Callable[[], None]) -> None:
-        self.infrastructure.prepare_for_scenario()
+        if self._owns_infrastructure:
+            self.infrastructure.prepare_for_scenario()
         self.manifest = self.tools.render(self.render_environment, self.config.image_tag)
         self.tools.apply_rendered(self.manifest)
         self._apply_source_fixture()
@@ -493,7 +496,8 @@ class BackupScenario:
         if self.manifest:
             self.tools.kubectl("delete", "-f", "-", "--ignore-not-found", input_text=self.manifest)
         self.tools.kubectl("delete", "secret", SOURCE_SECRET, "--namespace", CONTROLLER_NAMESPACE, "--ignore-not-found")
-        self.infrastructure.cleanup_after_scenario_success()
+        if self._owns_infrastructure:
+            self.infrastructure.cleanup_after_scenario_success()
 
     def _apply_source_fixture(self) -> None:
         self.tools.kubectl(
@@ -775,7 +779,7 @@ class BackupScenario:
 
     def deploy_restore_only_render(self) -> None:
         self.tools.kubectl("delete", "-f", "-", "--ignore-not-found", input_text=self.manifest)
-        restore_environment = self.infrastructure.environment / "e2e_next" / "fixtures" / "verification-restore-only"
+        restore_environment = self.infrastructure.environment / "e2e" / "fixtures" / "verification-restore-only"
         self.manifest = self.tools.render(restore_environment, self.config.image_tag)
         self.tools.apply_rendered(self.manifest)
         cronjob = self.reads.get("cronjob", CRONJOB_NAME, CONTROLLER_NAMESPACE)
@@ -976,8 +980,13 @@ class CleanupIsolationScenario(BackupScenario):
     post_cleanup_pvc_name = "cleanup-isolation-post-cleanup-reader-pvc"
     post_cleanup_pod_name = "cleanup-isolation-post-cleanup-reader"
 
-    def __init__(self, config: HarnessConfig) -> None:
-        super().__init__(config, "cleanup-isolation", payload_mebibytes=192)
+    def __init__(self, config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None) -> None:
+        super().__init__(
+            config,
+            "cleanup-isolation",
+            payload_mebibytes=192,
+            infrastructure=infrastructure,
+        )
 
     def _source_resources(self) -> list[dict[str, Any]]:
         resources = super()._source_resources()
@@ -1091,7 +1100,7 @@ class CleanupIsolationScenario(BackupScenario):
 
     def deploy_cleanup_mode(self) -> None:
         self.tools.kubectl("delete", "-f", "-", "--ignore-not-found", input_text=self.manifest)
-        cleanup_environment = self.infrastructure.environment / "e2e_next" / "fixtures" / "cleanup-isolation"
+        cleanup_environment = self.infrastructure.environment / "e2e" / "fixtures" / "cleanup-isolation"
         self.manifest = self.tools.render(cleanup_environment, self.config.image_tag)
         self.tools.apply_rendered(self.manifest)
         cronjob = self.reads.get("cronjob", CRONJOB_NAME, CONTROLLER_NAMESPACE)
@@ -1220,8 +1229,13 @@ class CleanupIsolationScenario(BackupScenario):
         super()._cleanup_after_success()
 
 
-def backup_scheduling(config: HarnessConfig) -> None:
-    scenario = BackupScenario(config, "backup-scheduling", payload_mebibytes=192)
+def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None) -> None:
+    scenario = BackupScenario(
+        config,
+        "backup-scheduling",
+        payload_mebibytes=192,
+        infrastructure=infrastructure,
+    )
 
     def exercise() -> None:
         first_run = scenario.initial_backup_run()
@@ -1246,8 +1260,13 @@ def backup_scheduling(config: HarnessConfig) -> None:
     scenario.run(exercise)
 
 
-def interrupted_recovery(config: HarnessConfig) -> None:
-    scenario = BackupScenario(config, "interrupted-recovery", payload_mebibytes=512)
+def interrupted_recovery(config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None) -> None:
+    scenario = BackupScenario(
+        config,
+        "interrupted-recovery",
+        payload_mebibytes=512,
+        infrastructure=infrastructure,
+    )
 
     def exercise() -> None:
         run_id = scenario.initial_backup_run()
@@ -1261,12 +1280,13 @@ def interrupted_recovery(config: HarnessConfig) -> None:
     scenario.run(exercise)
 
 
-def verification_restore(config: HarnessConfig) -> None:
+def verification_restore(config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None) -> None:
     scenario = BackupScenario(
         config,
         "verification-restore",
         payload_mebibytes=192,
         render_environment_name="verification-restore-normal",
+        infrastructure=infrastructure,
     )
 
     def exercise() -> None:
@@ -1293,8 +1313,8 @@ def verification_restore(config: HarnessConfig) -> None:
     scenario.run(exercise)
 
 
-def cleanup_isolation(config: HarnessConfig) -> None:
-    scenario = CleanupIsolationScenario(config)
+def cleanup_isolation(config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None) -> None:
+    scenario = CleanupIsolationScenario(config, infrastructure)
 
     def exercise() -> None:
         # The invalid sibling remains enabled throughout the first backup.  The
@@ -1330,7 +1350,7 @@ def cleanup_isolation(config: HarnessConfig) -> None:
     scenario.run(exercise)
 
 
-_DISPATCH: dict[str, Callable[[HarnessConfig], None]] = {
+_DISPATCH: dict[str, Callable[[HarnessConfig, InfrastructureSmoke | None], None]] = {
     "backup-scheduling": backup_scheduling,
     "interrupted-recovery": interrupted_recovery,
     "verification-restore": verification_restore,
@@ -1338,9 +1358,34 @@ _DISPATCH: dict[str, Callable[[HarnessConfig], None]] = {
 }
 
 
-def run_scenario(name: str, config: HarnessConfig) -> None:
+def run_scenario(
+    name: str, config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None
+) -> None:
     validate_scenario(name)
-    _DISPATCH[name](config)
+    _DISPATCH[name](config, infrastructure)
+
+
+def run_complete_suite(config: HarnessConfig) -> None:
+    """Run one smoke-asserted clean profile through all isolated scenarios."""
+
+    infrastructure = InfrastructureSmoke(config)
+    diagnostics = Diagnostics(infrastructure.reads)
+
+    def run_all() -> None:
+        infrastructure.prepare_for_complete_suite()
+        for scenario_name in (
+            "backup-scheduling",
+            "interrupted-recovery",
+            "verification-restore",
+            "cleanup-isolation",
+        ):
+            run_scenario(scenario_name, config, infrastructure)
+
+    run_with_cleanup(
+        run_all,
+        infrastructure.cleanup_after_scenario_success,
+        lambda error: diagnostics.preserve(error, "e2e-infra"),
+    )
 
 
 def run_infrastructure_smoke(config: HarnessConfig) -> None:

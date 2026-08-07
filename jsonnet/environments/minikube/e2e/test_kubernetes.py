@@ -6,8 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from e2e_next.errors import SelectionError
-from e2e_next.kubernetes import exactly_one
+from e2e.errors import SelectionError
+from e2e.kubernetes import exactly_one
 
 
 class ExactSelectionTests(unittest.TestCase):

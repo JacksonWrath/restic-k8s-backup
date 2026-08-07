@@ -2,8 +2,8 @@
   "apiVersion": "tanka.dev/v1alpha1",
   "kind": "Environment",
   "metadata": {
-    "name": "environments/minikube/e2e_next/fixtures/cleanup-isolation",
-    "namespace": "environments/minikube/e2e_next/fixtures/cleanup-isolation/main.jsonnet"
+    "name": "environments/minikube/e2e/fixtures/cleanup-isolation",
+    "namespace": "environments/minikube/e2e/fixtures/cleanup-isolation/main.jsonnet"
   },
   "spec": {
     "apiServer": "https://127.0.0.1:59584",

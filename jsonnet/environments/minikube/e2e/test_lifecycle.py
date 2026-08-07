@@ -5,11 +5,14 @@ import sys
 import io
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from e2e_next.errors import CommandFailure
-from e2e_next.lifecycle import CleanupPlan, is_infrastructure_startup_failure, run_with_cleanup
+from e2e.errors import CommandFailure
+from e2e.config import HarnessConfig
+from e2e.lifecycle import CleanupPlan, is_infrastructure_startup_failure, run_with_cleanup
+from e2e import scenarios
 
 
 class LifecycleTests(unittest.TestCase):
@@ -25,11 +28,11 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(["second", "first"], events)
         self.assertEqual(
             [
-                "e2e-next cleanup: starting",
-                "e2e-next cleanup: starting second resource",
-                "e2e-next cleanup: completed second resource",
-                "e2e-next cleanup: starting first resource",
-                "e2e-next cleanup: completed first resource",
+                "e2e cleanup: reached successful cleanup; cleaning registered resources",
+                "e2e cleanup: starting second resource",
+                "e2e cleanup: completed second resource",
+                "e2e cleanup: starting first resource",
+                "e2e cleanup: completed first resource",
             ],
             logs,
         )
@@ -53,9 +56,9 @@ class LifecycleTests(unittest.TestCase):
 
         self.assertIs(first, raised.exception)
         self.assertEqual(["first"], events)
-        self.assertIn("e2e-next cleanup: failed first cleanup: first cleanup failure", logs)
-        self.assertNotIn("e2e-next cleanup: starting later cleanup", logs)
-        self.assertNotIn("e2e-next cleanup: starting dedicated profile", logs)
+        self.assertIn("e2e cleanup: failed first cleanup: first cleanup failure", logs)
+        self.assertNotIn("e2e cleanup: starting later cleanup", logs)
+        self.assertNotIn("e2e cleanup: starting dedicated profile", logs)
 
     def test_cleanup_plan_replaces_a_reregistered_action(self) -> None:
         events: list[str] = []
@@ -94,6 +97,41 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(is_infrastructure_startup_failure(configuration))
         self.assertFalse(is_infrastructure_startup_failure(assertion))
         self.assertFalse(is_infrastructure_startup_failure(kubectl))
+
+    def test_complete_suite_prepares_once_runs_serially_and_cleans_once(self) -> None:
+        events: list[str] = []
+
+        class SharedInfrastructure:
+            def __init__(self, _config: HarnessConfig) -> None:
+                self.reads = object()
+
+            def prepare_for_complete_suite(self) -> None:
+                events.append("prepare")
+
+            def cleanup_after_scenario_success(self) -> None:
+                events.append("cleanup")
+
+        def run_scenario(name: str, _config: HarnessConfig, infrastructure: SharedInfrastructure) -> None:
+            self.assertEqual("prepare", events[0])
+            self.assertIsInstance(infrastructure, SharedInfrastructure)
+            events.append(name)
+
+        with patch("e2e.scenarios.InfrastructureSmoke", SharedInfrastructure), patch(
+            "e2e.scenarios.run_scenario", side_effect=run_scenario
+        ):
+            scenarios.run_complete_suite(HarnessConfig(profile="e2e-test"))
+
+        self.assertEqual(
+            [
+                "prepare",
+                "backup-scheduling",
+                "interrupted-recovery",
+                "verification-restore",
+                "cleanup-isolation",
+                "cleanup",
+            ],
+            events,
+        )
 
 
 if __name__ == "__main__":

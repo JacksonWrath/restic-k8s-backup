@@ -4,7 +4,7 @@ local imageTag = std.extVar('imageTag');
 backup.backupOrchestrator({
   namespace: 'default',
   targetNamespace: '',
-  // This in-profile test endpoint is supplied only by e2e_next.infrastructure.
+  // This in-profile test endpoint is supplied only by the E2E infrastructure fixture.
   // Production renders retain their configured NFS endpoint and CSI driver.
   nfsServer: 'e2e-nfs-server.e2e-infra.svc.cluster.local',
   nfsPath: '/',

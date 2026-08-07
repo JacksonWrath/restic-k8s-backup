@@ -64,10 +64,50 @@ Review the final CronJob arguments and stable installation labels, the
 retain-style NFS PV behavior, and the least-privilege RBAC rules. Rendering is
 not an E2E acceptance run.
 
-## E2E validation is deferred
+## Minikube E2E validation
 
-The existing minikube E2E harness describes the removed architecture. Do not
-run it, repair it, or use it to validate production changes. Its replacement is
-defined only by [HOMELAB_E2E_SIMPLIFICATION_PLAN.md](HOMELAB_E2E_SIMPLIFICATION_PLAN.md).
-Until that separate workstream performs its final documentation cutover, this
-warning is the authoritative E2E guidance.
+The Minikube suite is a disposable, black-box check of the rendered runtime,
+CSI snapshot and clone path, pinned in-profile NFS fixture, combined image,
+and the documented PVC and Restic outcomes. It uses the explicit
+`MINIKUBE_PROFILE` value (default `restic-e2e-test`) for every Minikube command
+and its matching explicit Kubernetes context; it never relies on the caller's
+current context.
+
+Use these focused debugging commands:
+
+```sh
+make e2e-infra-smoke
+make e2e-scenario E2E_SCENARIO=backup-scheduling
+make e2e-scenario E2E_SCENARIO=interrupted-recovery
+make e2e-scenario E2E_SCENARIO=verification-restore
+make e2e-scenario E2E_SCENARIO=cleanup-isolation
+```
+
+Each focused command recreates its dedicated profile. The infrastructure smoke
+proves the shared fixtures and removes a successful profile. A focused scenario
+then establishes those prerequisites and runs exactly the selected scenario.
+The four workflows cover backup scheduling and a one-shot force request,
+active-work recovery, verification plus explicit full-ID restore, and
+independent-PVC progress with label-authorized cleanup and repository-data
+preservation.
+
+Run the final clean-suite gate once only after focused verification is complete:
+
+```sh
+make e2e
+```
+
+This command recreates one profile, builds and loads the image once, completes
+the infrastructure smoke assertions without tearing the successful smoke down,
+then runs all four scenarios serially in that same profile. It performs one
+successful-profile cleanup only after every scenario passes. A failed smoke,
+scenario, diagnostic, or cleanup preserves its profile and scenario evidence
+and prints explicit inspection commands; diagnose the first failure with the
+focused command rather than rerunning the complete suite. The harness may make
+one clean-profile retry only for an unambiguous infrastructure startup or
+transport failure before assertions begin.
+
+E2E intentionally samples only cross-component workflows. Configuration and
+state-machine matrices remain in Go tests, while detailed Restic selection,
+tag, retention, prune, and comparison semantics remain in
+`make restic-integration`.

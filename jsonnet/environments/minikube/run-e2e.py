@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Temporary entry point for the replacement Minikube E2E harness."""
+"""Entry point for the Minikube E2E harness."""
 
 from __future__ import annotations
 
 import sys
 
-from e2e_next.harness import main
+from e2e.harness import main
 
 
 if __name__ == "__main__":

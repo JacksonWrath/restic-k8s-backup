@@ -54,14 +54,16 @@ def validate_scenario(name: str | None) -> str:
 
 
 def parse_invocation(argv: Sequence[str]) -> Invocation:
-    """Accept only the two focused interfaces described by the approved plan."""
+    """Accept the two focused interfaces and the final complete suite."""
 
     if list(argv) == ["infra-smoke"]:
         return Invocation(command="infra-smoke")
+    if list(argv) == ["suite"]:
+        return Invocation(command="suite")
     if len(argv) == 2 and argv[0] == "scenario":
         return Invocation(command="scenario", scenario=validate_scenario(argv[1]))
     raise InputError(
-        "usage: run-e2e-next.py infra-smoke | "
-        "run-e2e-next.py scenario <backup-scheduling|interrupted-recovery|"
+        "usage: run-e2e.py infra-smoke | run-e2e.py suite | "
+        "run-e2e.py scenario <backup-scheduling|interrupted-recovery|"
         "verification-restore|cleanup-isolation>"
     )

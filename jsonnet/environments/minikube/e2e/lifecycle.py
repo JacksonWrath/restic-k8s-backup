@@ -40,18 +40,18 @@ class CleanupPlan:
         self._actions.append(CleanupAction(name, action))
 
     def run(self) -> None:
-        self._log("e2e-next cleanup: starting")
+        self._log("e2e cleanup: reached successful cleanup; cleaning registered resources")
         for cleanup in reversed(self._actions):
-            self._log(f"e2e-next cleanup: starting {cleanup.name}")
+            self._log(f"e2e cleanup: starting {cleanup.name}")
             try:
                 cleanup.action()
             except BaseException as error:
-                self._log(f"e2e-next cleanup: failed {cleanup.name}: {error}")
+                self._log(f"e2e cleanup: failed {cleanup.name}: {error}")
                 # Further actions may remove the profile and the evidence needed
                 # to diagnose this cleanup failure, so preserve it unchanged.
                 raise
             else:
-                self._log(f"e2e-next cleanup: completed {cleanup.name}")
+                self._log(f"e2e cleanup: completed {cleanup.name}")
 
     @staticmethod
     def _print(message: str) -> None:

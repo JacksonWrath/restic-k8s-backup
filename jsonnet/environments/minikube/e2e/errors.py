@@ -14,10 +14,6 @@ class InputError(HarnessError):
     """Raised before any external command when invocation input is invalid."""
 
 
-class ScenarioNotImplemented(HarnessError):
-    """Raised for a valid E0 scenario that a later task must implement."""
-
-
 class SelectionError(HarnessError):
     """Raised when a public resource lookup is not exactly one object."""
 

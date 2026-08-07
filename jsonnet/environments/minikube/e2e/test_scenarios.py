@@ -6,9 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from e2e_next.errors import HarnessError
-from e2e_next.kubernetes import exactly_one
-from e2e_next.scenarios import (
+from e2e.errors import HarnessError
+from e2e.kubernetes import exactly_one
+from e2e.scenarios import (
     BACKUP_COMPLETE,
     RUN_ID,
     ResourceReference,

@@ -8,8 +8,8 @@ this precedence:
 1. `docs/DESIGN.md` is the approved architecture and behavioral contract.
 2. `docs/IMPLEMENTATION.md` describes the final implementation, deployment,
    and operator-facing configuration surface.
-3. `docs/TESTING.md` describes local verification. Its E2E deferral notice is
-   authoritative until the separate E2E workstream completes.
+3. `docs/TESTING.md` describes local verification, including the final
+   Minikube E2E commands.
 4. `docs/HOMELAB_SIMPLIFICATION_PLAN.md` records the completed runtime cutover,
    while `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md` is the only approved plan
    for the later replacement E2E suite.
@@ -29,10 +29,9 @@ resource lifecycle, Restic jobs, scheduling, cleanup, deployment, or tests:
    invariant; document the conflict and ask the user to approve a design
    change.
 
-E2E validation remains deferred. Do not run, repair, or treat the current E2E
-harness as an acceptance baseline. Only the later
-`docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md` workstream may replace this stop
-boundary and publish active E2E instructions.
+The final Minikube E2E harness is a narrow acceptance check for the four
+documented product workflows. Use the commands and execution boundaries in
+`docs/TESTING.md`; historical harness material is not a specification.
 
 ## Change workflow
 
@@ -65,19 +64,24 @@ go test ./...
 go vet ./...
 ```
 
-Do not run the current minikube suite during the runtime simplification. It is
-obsolete, is not an acceptance baseline, and must not drive production changes.
-During the later E2E workstream, use only the focused and final gates assigned
-by `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md`. After that plan's final cutover,
-the refreshed `docs/TESTING.md` becomes the normal source for E2E commands.
+For Minikube E2E work, use `make e2e-infra-smoke` or
+`make e2e-scenario E2E_SCENARIO=<scenario-name>` to diagnose one concern.
+Each focused command recreates the dedicated profile. `make e2e` is the single
+final clean-suite gate: it recreates one profile, builds and loads the image
+once, completes the infrastructure smoke assertions without successful-smoke
+teardown, then runs the four scenarios serially in that profile. Do not rerun
+the full suite to diagnose a failure. The sole automatic retry is one clean
+profile retry for an unambiguous infrastructure startup or transport failure
+before infrastructure assertions begin.
 
-## E2E stop boundary
+## Minikube E2E discipline
 
-The existing minikube E2E harness describes the removed architecture. It is
-not trusted and must not be run, repaired, or used to direct production
-changes. E2E validation is deferred to
-`docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md`; that separate workstream alone may
-define its replacement harness and supported workflows.
+Use the explicit `MINIKUBE_PROFILE` (default `restic-e2e-test`) and matching
+explicit Kubernetes context for every E2E operation; never rely on or mutate
+the caller's current context. A successful focused run cleans its profile. A
+failed smoke, scenario, diagnostic, or cleanup preserves the first failure and
+its resources for inspection. The final suite likewise cleans only after all
+four scenarios succeed.
 
 ## Documentation editing restrictions
 

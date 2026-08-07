@@ -85,6 +85,16 @@ class InfrastructureSmoke:
         self._assert_csi_snapshot_and_clone_support()
         self._assert_loaded_image_digest()
 
+    def prepare_for_complete_suite(self) -> None:
+        """Prepare one profile and complete smoke assertions before all scenarios."""
+
+        self._build_combined_image_once()
+        retry_startup_once(self._prepare_profile_before_assertions)
+        self._assert_render_uses_test_nfs_fixture()
+        self._assert_csi_snapshot_and_clone_support()
+        self._assert_loaded_image_digest()
+        self._assert_repository_persistence()
+
     def cleanup_after_scenario_success(self) -> None:
         self.cleanup.run()
 
@@ -378,7 +388,7 @@ class InfrastructureSmoke:
 
     @staticmethod
     def _progress(message: str) -> None:
-        print(f"e2e-next infra: {message}", flush=True)
+        print(f"e2e infra: {message}", flush=True)
 
     def _nfs_server_resources(self) -> list[dict[str, Any]]:
         backing_directory = f"/var/lib/restic-e2e/{self.config.profile}/nfs-export"
