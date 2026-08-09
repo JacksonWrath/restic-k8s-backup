@@ -92,6 +92,15 @@ See [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for every CLI option and
 the [minikube environment](jsonnet/environments/minikube) for a complete local
 example.
 
+## Repository storage layout
+
+Each backed-up PVC gets one Restic repository. They are organized by the provided cluster name,
+then namespace, then PVC name.
+
+```text
+<nfsExport>/<nfsSubpath>/<cluster-name>/<namespace>/<pvc>/
+```
+
 ## Configuration
 
 Common Jsonnet settings are:
