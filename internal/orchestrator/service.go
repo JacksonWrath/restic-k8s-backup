@@ -73,6 +73,14 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	inv.applyUncertain(uncertain)
 	for _, ns := range namespaces {
+		pvcs, err := o.kube.ListEnabledPVCs(ctx, ns)
+		if err != nil {
+			all = errors.Join(all, fmt.Errorf("discover enabled PVCs in %s: %w", ns, err))
+			continue
+		}
+		if len(pvcs) == 0 {
+			continue
+		}
 		if err := o.prepareNamespace(ctx, ns, password); err != nil {
 			all = errors.Join(all, fmt.Errorf("prepare %s: %w", ns, err))
 			continue

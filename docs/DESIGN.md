@@ -525,8 +525,11 @@ restore-only mode again.
 
 ## 12. Stable NFS and credential infrastructure
 
-The orchestrator maintains one stable NFS PV/PVC pair for each target
-namespace and one namespace-local Restic credential Secret.
+The orchestrator creates or validates one stable NFS PV/PVC pair and one
+namespace-local Restic credential Secret only when its current discovery finds
+at least one enabled PVC in that target namespace. Existing managed
+infrastructure is not deleted during normal operation when no enabled PVCs
+remain.
 
 NFS infrastructure follows this state table:
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -63,6 +64,33 @@ func TestRunNormalPreparesNamespaceAndContinuesIndependentPVCs(t *testing.T) {
 	jobs, err := client.BatchV1().Jobs("apps").List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(jobs.Items) != 1 || jobs.Items[0].Labels[run.LabelSourcePVC] != "good" || jobs.Items[0].Labels[run.LabelOperation] != string(run.OperationBackup) {
 		t.Fatalf("normal Run inspection jobs = %#v, %v", jobs.Items, err)
+	}
+}
+
+func TestRunNormalSkipsInfrastructureInNamespacesWithoutEnabledPVCs(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		runtimeSourceSecret(),
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps-with-backup"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps-without-backup"}},
+		enabledPVC("apps-with-backup", "data"),
+		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "apps-without-backup"}},
+	)
+	o := runtimeOrchestrator(client, config.ModeNormal, "")
+
+	if err := o.Run(context.Background()); err != nil {
+		t.Fatalf("normal Run = %v", err)
+	}
+	if _, err := client.CoreV1().PersistentVolumes().Get(context.Background(), "backup-nfs-pv-apps-with-backup", metav1.GetOptions{}); err != nil {
+		t.Fatalf("managed NFS PV was not created for enabled PVC namespace: %v", err)
+	}
+	if _, err := client.CoreV1().PersistentVolumes().Get(context.Background(), "backup-nfs-pv-apps-without-backup", metav1.GetOptions{}); err == nil {
+		t.Fatal("managed NFS PV was created for namespace without enabled PVCs")
+	}
+	if _, err := client.CoreV1().PersistentVolumeClaims("apps-without-backup").Get(context.Background(), kube.ManagedNFSClaimName, metav1.GetOptions{}); err == nil {
+		t.Fatal("managed NFS PVC was created for namespace without enabled PVCs")
+	}
+	if _, err := client.CoreV1().Secrets("apps-without-backup").Get(context.Background(), kube.ManagedCredentialSecretName, metav1.GetOptions{}); err == nil {
+		t.Fatal("managed credential was created for namespace without enabled PVCs")
 	}
 }
 
