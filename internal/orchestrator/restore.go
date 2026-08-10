@@ -65,7 +65,11 @@ func (o *Orchestrator) restore(ctx context.Context, pvc *corev1.PersistentVolume
 			return false, err
 		}
 	}
+	o.logger.Info("restore preflight completed", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "snapshot_id", lookup.Snapshot.ID, "non_empty_authorized", allow)
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationRestore}
 	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("restore", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"restore"}, Env: restoreWorkerEnv(ref, id, lookup.Snapshot.ID, allow), ActiveDeadline: o.config.WorkerActiveDeadline, TargetPVCName: pvc.Name})
+	if err == nil {
+		o.logger.Info("restore worker dispatched", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "snapshot_id", lookup.Snapshot.ID, "job", resourceName("restore", pvc.Name, id))
+	}
 	return err == nil, err
 }

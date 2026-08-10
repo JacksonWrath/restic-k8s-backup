@@ -129,6 +129,7 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
 				return false, err
 			}
+			o.logger.Info("backup PVC milestone recovered", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", current, "snapshot_id", result.CurrentRun.Snapshot.ID, "completed_at", result.CurrentRun.Snapshot.Time)
 		} else {
 			replacingIncomplete = true
 		}
@@ -173,6 +174,7 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
 		return false, err
 	}
+	o.logger.Info("backup run recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "forced", state.force)
 	if err := o.createBackup(ctx, fresh, id, init, state); err != nil {
 		return false, err
 	}
@@ -232,6 +234,7 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 	if err = o.kube.WaitForManagedVolumeSnapshotReady(ctx, pvc.Namespace, snap, identity, o.pollInterval); err != nil {
 		return err
 	}
+	o.logger.Info("volume snapshot ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "volume_snapshot", snap)
 	cp, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: clone, SourcePVC: pvc, Identity: identity, SnapshotName: snap})
 	if err != nil {
 		return err
@@ -242,6 +245,7 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 	if err = o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, clone, identity, o.pollInterval); err != nil {
 		return err
 	}
+	o.logger.Info("clone PVC ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "clone_pvc", clone)
 	verification := ""
 	if state.verificationDue {
 		verification = resourceName("verify", pvc.Name, id)
@@ -255,11 +259,13 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 		if err := o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, verification, identity, o.pollInterval); err != nil {
 			return err
 		}
+		o.logger.Info("verification PVC ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "verification_pvc", verification)
 	}
 	ref, _ := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
 	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"backup"}, Env: backupWorkerEnv(ref, id, init, verification != "", state.policy, state.pruneDue), ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification})
 	if err == nil {
 		workerCreated = true
+		o.logger.Info("backup worker dispatched", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "job", resourceName("backup", pvc.Name, id), "verification_due", state.verificationDue, "prune_due", state.pruneDue)
 	}
 	return err
 }

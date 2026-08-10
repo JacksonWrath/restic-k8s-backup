@@ -47,7 +47,7 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			all = errors.Join(all, fmt.Errorf("read terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
 			continue
 		}
-		o.logger.Info("PVC worker terminal result", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "snapshot", result.BackupSnapshotID, "backup", result.Backup, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune, "restore", result.Restore)
+		o.logger.Info("worker result consumed", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID, "backup_snapshot_id", result.BackupSnapshotID, "restore_snapshot_id", result.RestoreSnapshotID, "backup", result.Backup, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune, "restore", result.Restore)
 		if err := o.projectWorkerMilestones(ctx, pvc, result); err != nil {
 			uncertain = append(uncertain, worker.Identity)
 			all = errors.Join(all, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
@@ -62,7 +62,11 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, worker.Identity); err != nil {
 				blocked = true
 				all = errors.Join(all, err)
+			} else {
+				o.logger.Info("temporary resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)
 			}
+		} else {
+			o.logger.Info("worker resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)
 		}
 		if !worker.Succeeded {
 			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", worker.Identity.Operation, "job", worker.Job.Name)
@@ -93,16 +97,19 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(result.RunID))}, map[string]string{run.AnnotationLastBackupRun: string(result.RunID), run.AnnotationLastBackupCompletedAt: result.BackupCompletedAt}, run.AnnotationCurrentRun); err != nil {
 				return err
 			}
+			o.logger.Info("backup PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "snapshot_id", result.BackupSnapshotID, "completed_at", result.BackupCompletedAt)
 		}
 		if result.Verification.Succeeded {
 			if err := o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastVerificationCompletedAt: result.VerificationCompletedAt}); err != nil {
 				return err
 			}
+			o.logger.Info("verification PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "completed_at", result.VerificationCompletedAt)
 		}
 		if result.Prune.Succeeded {
 			if err := o.kube.PatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]string{run.AnnotationLastPruneCompletedAt: result.PruneCompletedAt}); err != nil {
 				return err
 			}
+			o.logger.Info("prune PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "completed_at", result.PruneCompletedAt)
 		}
 	}
 	if result.Operation == run.OperationRestore && result.Restore.Succeeded {
@@ -119,6 +126,7 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 				return err
 			}
 		}
+		o.logger.Info("restore PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "snapshot_id", result.RestoreSnapshotID, "completed_at", result.RestoreCompletedAt)
 	}
 	return nil
 }

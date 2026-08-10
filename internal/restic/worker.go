@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,6 +101,8 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 	defer func() {
 		if err := worker.writeResult(result); err != nil {
 			returned = errors.Join(returned, fmt.Errorf("write worker termination result: %w", err))
+		} else if returned == nil {
+			slog.Info("backup worker completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "current_snapshot_id", result.BackupSnapshotID, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune)
 		}
 	}()
 
@@ -123,6 +126,9 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		if err != nil {
 			return worker.fail(&result, fmt.Errorf("list initialized repository snapshots: %w", err))
 		}
+		slog.Info("repository ready", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "state", "initialized")
+	} else {
+		slog.Info("repository ready", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "state", "opened")
 	}
 
 	lockContext, cancel := context.WithTimeout(ctx, worker.lockCleanupTimeout())
@@ -141,6 +147,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 			return worker.fail(&result, fmt.Errorf("forget abandoned candidate %s: %w", candidate.ID, err))
 		}
 	}
+	slog.Info("repository cleanup completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "abandoned_candidates_removed", len(abandoned))
 
 	parent, err := repository.NewestCompleteSnapshot(snapshots, input.Repository)
 	if err != nil && !errors.Is(err, repository.ErrSnapshotNotFound) {
@@ -198,6 +205,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 	result.Backup.Succeeded = true
 	result.BackupSnapshotID = completed.ID
 	result.BackupCompletedAt = timestamp(completed.Time)
+	slog.Info("backup completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "snapshot_id_at_milestone", completed.ID, "completed_at", result.BackupCompletedAt)
 
 	if input.VerificationDue {
 		result.Verification.Attempted = true
@@ -229,6 +237,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		result.BackupCompletedAt = timestamp(completed.Time)
 		result.Verification.Succeeded = true
 		result.VerificationCompletedAt = timestamp(worker.now())
+		slog.Info("verification completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "snapshot_id_at_milestone", completed.ID, "completed_at", result.VerificationCompletedAt)
 	}
 
 	result.Retention.Attempted = true
@@ -242,6 +251,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		return worker.fail(&result, fmt.Errorf("apply retention: %w", err))
 	}
 	result.Retention.Succeeded = true
+	slog.Info("retention completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "keep_daily", input.RetentionPolicy.KeepDaily, "keep_weekly", input.RetentionPolicy.KeepWeekly)
 
 	if input.PruneDue {
 		result.Prune.Attempted = true
@@ -250,6 +260,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		}
 		result.Prune.Succeeded = true
 		result.PruneCompletedAt = timestamp(worker.now())
+		slog.Info("prune completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "completed_at", result.PruneCompletedAt)
 	}
 	return result, nil
 }
@@ -260,6 +271,8 @@ func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result
 	defer func() {
 		if err := worker.writeResult(result); err != nil {
 			returned = errors.Join(returned, fmt.Errorf("write worker termination result: %w", err))
+		} else if returned == nil {
+			slog.Info("restore worker completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "snapshot_id", result.RestoreSnapshotID)
 		}
 	}()
 	if err := input.Repository.Validate(); err != nil {
@@ -281,6 +294,7 @@ func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result
 	if err := validateRestoreTarget(input.TargetPath, input.AllowNonEmpty); err != nil {
 		return worker.fail(&result, err)
 	}
+	slog.Info("restore target validated", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "non_empty_authorized", input.AllowNonEmpty)
 	result.Restore.Attempted = true
 	arguments := []string{"-r", repositoryPath, "restore", snapshotSubpath(input.SnapshotID, BackupSourcePath), "--target", input.TargetPath}
 	if input.AllowNonEmpty {
@@ -292,6 +306,7 @@ func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result
 	result.Restore.Succeeded = true
 	result.RestoreSnapshotID = input.SnapshotID
 	result.RestoreCompletedAt = timestamp(worker.now())
+	slog.Info("restore completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "snapshot_id", input.SnapshotID, "completed_at", result.RestoreCompletedAt, "delete_existing", input.AllowNonEmpty)
 	return result, nil
 }
 

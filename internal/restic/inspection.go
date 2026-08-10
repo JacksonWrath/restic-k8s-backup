@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"unicode"
@@ -79,6 +80,10 @@ func (inspector Inspector) Inspect(ctx context.Context, request repository.Inspe
 	defer func() {
 		if err := inspector.writeResult(result); err != nil {
 			returned = errors.Join(returned, fmt.Errorf("write inspection termination result: %w", err))
+		} else if returned == nil {
+			currentRunFound := result.CurrentRun != nil && result.CurrentRun.Found
+			requestedSnapshotFound := result.RequestedSnapshot != nil && result.RequestedSnapshot.Found
+			slog.Info("repository inspection completed", "cluster", request.Repository.ClusterName, "namespace", request.Repository.Namespace, "pvc", request.Repository.PVC, "operation", request.Operation, "run_id", request.RunID, "status", result.Status, "newest_complete_snapshot_id", result.NewestComplete.Snapshot.ID, "current_run_found", currentRunFound, "requested_snapshot_found", requestedSnapshotFound)
 		}
 	}()
 

@@ -44,6 +44,7 @@ func main() {
 		os.Exit(2)
 	}
 	logger := newLogger(cfg.LogLevel)
+	logger.Info("orchestrator invocation started", "mode", cfg.Mode, "cluster", cfg.ClusterName, "namespace", cfg.Namespace, "max_workers", cfg.MaxWorkers)
 
 	restConfig, err := loadKubeConfig(cfg.Kubeconfig)
 	if err != nil {
@@ -66,6 +67,7 @@ func main() {
 		reportRunFailure(logger, err)
 		os.Exit(1)
 	}
+	logger.Info("orchestrator invocation completed", "mode", cfg.Mode, "cluster", cfg.ClusterName, "namespace", cfg.Namespace)
 }
 
 func reportRunFailure(logger *slog.Logger, err error) {

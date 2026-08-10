@@ -45,6 +45,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		for _, ns := range namespaces {
 			if err := o.kube.CleanupManagedInstallation(ctx, ns, o.config.ClusterName); err != nil {
 				all = errors.Join(all, fmt.Errorf("cleanup %s: %w", ns, err))
+			} else {
+				o.logger.Info("managed cleanup completed", "cluster", o.config.ClusterName, "namespace", ns)
 			}
 		}
 		return all
@@ -107,7 +109,11 @@ func (o *Orchestrator) prepareNamespace(ctx context.Context, ns, password string
 	if err = o.kube.EnsureManagedNFSInfrastructure(ctx, pv, pvc, o.config.ClusterName); err != nil {
 		return err
 	}
-	return o.kube.CreateManagedCredentialSecret(ctx, ns, o.config.ClusterName, password)
+	if err := o.kube.CreateManagedCredentialSecret(ctx, ns, o.config.ClusterName, password); err != nil {
+		return err
+	}
+	o.logger.Info("namespace infrastructure ready", "cluster", o.config.ClusterName, "namespace", ns)
+	return nil
 }
 
 func joinNFS(root, sub string) string {

@@ -55,6 +55,7 @@ func (o *Orchestrator) inspect(ctx context.Context, pvc *corev1.PersistentVolume
 		if err := o.kube.DeleteInspectionJob(ctx, spec); err != nil {
 			return repository.InspectionResult{}, false, false, err
 		}
+		o.logger.Info("inspection result consumed", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", request.Operation, "run_id", request.RunID, "status", result.Status)
 		if request.Operation != op || request.Repository != ref || request.CurrentRunID != current || request.RequestedSnapshotID != requested {
 			if !canCreate {
 				return repository.InspectionResult{}, false, false, nil
@@ -89,6 +90,9 @@ func (o *Orchestrator) createInspection(ctx context.Context, pvc *corev1.Persist
 		return repository.InspectionResult{}, false, false, err
 	}
 	_, err = o.kube.CreateInspectionJob(ctx, spec)
+	if err == nil {
+		o.logger.Info("inspection dispatched", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", op, "run_id", id, "job", spec.Name)
+	}
 	return repository.InspectionResult{}, false, true, err
 }
 
