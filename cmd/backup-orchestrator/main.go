@@ -51,7 +51,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	kubeClient, err := kube.NewForConfig(restConfig)
+	kubeClient, err := kube.NewForConfig(restConfig, logger)
 	if err != nil {
 		logger.Error("failed to build Kubernetes client", "error", err)
 		os.Exit(1)

@@ -945,6 +945,12 @@ func (c *Client) EnsureManagedNFSInfrastructure(ctx context.Context, expectedPV 
 		return fmt.Errorf("get NFS PVC %s/%s: %w", expectedPVC.Namespace, expectedPVC.Name, pvcErr)
 	}
 	if apierrors.IsNotFound(pvErr) != apierrors.IsNotFound(pvcErr) {
+		if apierrors.IsNotFound(pvErr) {
+			c.logger.Error("managed NFS PV is missing", "namespace", expectedPVC.Namespace, "pv", expectedPV.Name)
+		}
+		if apierrors.IsNotFound(pvcErr) {
+			c.logger.Error("managed NFS PVC is missing", "namespace", expectedPVC.Namespace, "pvc", expectedPVC.Name)
+		}
 		return fmt.Errorf("managed NFS infrastructure is partial; run explicit cleanup before recreating it")
 	}
 	if !apierrors.IsNotFound(pvErr) {

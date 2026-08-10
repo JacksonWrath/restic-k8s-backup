@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,9 +29,10 @@ var volumeSnapshotGVR = schema.GroupVersionResource{
 type Client struct {
 	typed   kubernetes.Interface
 	dynamic dynamic.Interface
+	logger  *slog.Logger
 }
 
-func NewForConfig(config *rest.Config) (*Client, error) {
+func NewForConfig(config *rest.Config, loggers ...*slog.Logger) (*Client, error) {
 	typed, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("build typed Kubernetes client: %w", err)
@@ -39,12 +41,16 @@ func NewForConfig(config *rest.Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build dynamic Kubernetes client: %w", err)
 	}
-	return NewClient(typed, dynamicClient), nil
+	return NewClient(typed, dynamicClient, loggers...), nil
 }
 
 // NewClient supports focused tests with client-go fake clients.
-func NewClient(typed kubernetes.Interface, dynamicClient dynamic.Interface) *Client {
-	return &Client{typed: typed, dynamic: dynamicClient}
+func NewClient(typed kubernetes.Interface, dynamicClient dynamic.Interface, loggers ...*slog.Logger) *Client {
+	logger := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		logger = loggers[0]
+	}
+	return &Client{typed: typed, dynamic: dynamicClient, logger: logger}
 }
 
 func (c *Client) ListNamespaces(ctx context.Context) ([]string, error) {
