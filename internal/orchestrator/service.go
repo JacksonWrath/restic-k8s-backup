@@ -56,42 +56,21 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return err
 	}
 
-	// Inventory precedes every dispatch. Terminal inspections whose source is no
-	// longer enabled are consumed first; the refreshed inventory below is also a
-	// fresh capacity budget. Enabled PVCs consume their exact result while
-	// reconciling that PVC.
-	inv, err := o.inventory(ctx, namespaces)
-	if err != nil {
-		return err
-	}
-	var all error
-	if err := o.consumeTerminalInspections(ctx, inv); err != nil {
-		all = errors.Join(all, err)
-	}
-	uncertain := inv.uncertain
-	inv, err = o.inventory(ctx, namespaces)
-	if err != nil {
-		return errors.Join(all, err)
-	}
-	inv.applyUncertain(uncertain)
-	for _, ns := range namespaces {
-		pvcs, err := o.kube.ListEnabledPVCs(ctx, ns)
-		if err != nil {
-			all = errors.Join(all, fmt.Errorf("discover enabled PVCs in %s: %w", ns, err))
-			continue
-		}
-		if len(pvcs) == 0 {
-			continue
-		}
+	items, represented, discoveryErr := o.captureWorkSet(ctx, namespaces)
+	var all error = discoveryErr
+	readyItems := make([]workSetItem, 0, len(items))
+	for _, ns := range represented {
 		if err := o.prepareNamespace(ctx, ns, password); err != nil {
 			all = errors.Join(all, fmt.Errorf("prepare %s: %w", ns, err))
 			continue
 		}
-		if err := o.runNamespace(ctx, ns, inv); err != nil {
-			all = errors.Join(all, err)
+		for index := range items {
+			if items[index].pvc.Namespace == ns {
+				readyItems = append(readyItems, items[index])
+			}
 		}
 	}
-	return all
+	return errors.Join(all, o.runWorkSet(ctx, namespaces, readyItems))
 }
 
 func (o *Orchestrator) namespaces(ctx context.Context) ([]string, error) {

@@ -13,6 +13,11 @@ backups can be restored with the expected file contents and directory tree.
 The application is a finite CLI run by a Kubernetes CronJob. It is not a
 long-running controller and does not define custom resources.
 
+A normal or restore-only invocation captures one fixed invocation work set of
+enabled PVCs, drains every safe action for that work set through terminal
+worker result projection and cleanup, and then exits. It does not continuously
+discover new PVCs or new requests while it is running.
+
 ## 2. Goals
 
 - Back up a crash-consistent CSI snapshot rather than a live mounted PVC.
@@ -232,10 +237,25 @@ contradictory, ambiguous, or fails authentication is an error, never
 misclassified as absent.
 
 An active inspection Job is reattached and consumes one concurrency slot. An
-uncertain inspection reserves that slot. After its terminal result is
-consumed, its Job and Pod are deleted. This short-lived preflight is the only
-application resource that may precede recording a new backup `current-run`,
-because it cannot create or change repository or source data.
+uncertain inspection reserves that slot. The orchestrator waits for an exact
+created or reattached inspection to become terminal, validates and consumes
+its bounded result, deletes its exact Job and Pod, and continues the PVC in the
+same invocation. A valid terminal transition observed after an earlier
+inventory is consumed normally rather than deferred to another invocation.
+An exact compatible non-terminal inspection with no controlled Pod yet remains
+pending whether it was created by this invocation or reattached after an
+interruption. The Job active deadline and caller context bound that interval;
+a terminal Job with no exact Pod, multiple controlled Pods, a wrong owner, or
+an incompatible Job remains uncertain evidence and fails closed.
+This short-lived preflight is the only application resource that may precede
+recording a new backup `current-run`, because it cannot create or change
+repository or source data.
+
+In normal mode, a PVC without `current-run` that is conclusively not due from
+its local backup milestone and has no force request is a no-op without a
+repository inspection. Current-run recovery, every due backup candidate, and
+every restore-only candidate still require exact inspection before any
+mutating worker can be created.
 
 Before applying new-cluster baseline safety, it resolves any PVC
 `current-run`. If exactly one snapshot for that run has `backup-complete` and
@@ -344,6 +364,14 @@ The worker:
 The worker uses Restic's locking. No additional repository writer protocol is
 needed because a repository has one live cluster writer and one serial worker.
 
+The orchestrator observes every worker it dispatches until the Job becomes
+terminal. It consumes the strongest valid structured result, projects every
+achieved milestone, performs ownership-validated cleanup, and only then
+releases that capacity slot for another PVC in the invocation work set.
+The same bounded zero-Pod rule applies to an exact compatible non-terminal
+worker created or reattached before its first Pod appears; terminal, duplicate,
+or contradictory Pod evidence still fails closed.
+
 ### 8.4 Backup completion
 
 A backup milestone is recorded only after the snapshot has
@@ -357,14 +385,15 @@ backup.restic.io/last-backup-completed-at=<timestamp>
 It does not store diagnostic text or a general success value that could blur
 backup, verification, and maintenance outcomes.
 
-The same PVC patch clears `backup.restic.io/current-run`. On restart, exactly
-one `backup-complete` snapshot with the PVC's current run tag is sufficient to
-finalize that run after its source tags are validated, even if the worker died
-before emitting its final structured result. After finalization, the
-orchestrator evaluates the exact snapshot completion time against the backup
-interval and may start one newly due backup in the same invocation. A current
-run with no complete snapshot is failed or incomplete work and is replaced
-from the beginning.
+The same PVC patch clears `backup.restic.io/current-run`. During the ordinary
+invocation, the orchestrator applies this patch before considering the worker
+result consumed. After interruption, exactly one `backup-complete` snapshot
+with the PVC's current run tag is sufficient to finalize that run after its
+source tags are validated, even if the worker died before emitting its final
+structured result. After finalization, the orchestrator evaluates the exact
+snapshot completion time against the backup interval and may start one newly
+due backup in the same invocation. A current run with no complete snapshot is
+failed or incomplete work and is replaced from the beginning.
 
 When verification succeeds, the source PVC additionally updates:
 
@@ -429,9 +458,11 @@ candidates from inactive runs. Immediate prune is unnecessary; the next
 scheduled prune reclaims their unreferenced data. Cleanup never selects a
 snapshot only by timestamp, prefix, or raw `latest`.
 
-The next orchestrator invocation handles prior Kubernetes work as follows:
+At startup, an orchestrator invocation incorporates prior Kubernetes work into
+its fixed work set and handles it as follows:
 
-- An active worker within its deadline is reattached and observed.
+- An active worker within its deadline is reattached and observed through its
+  terminal result when its source PVC can still be reconciled safely.
 - A terminal worker is read and its completed milestones are finalized if the
   orchestrator stopped before recording them. After its result is safely
   consumed, its exact Job and Pod are deleted.
@@ -444,6 +475,10 @@ The next orchestrator invocation handles prior Kubernetes work as follows:
   remains active, it cannot reserve capacity or block later backups.
 - Only active workers and active read-only inspection Jobs consume the
   configured concurrency limit.
+- If the orchestrator itself is interrupted, the next invocation reattaches
+  exact active work or consumes exact terminal evidence. Interruption is a
+  recovery path, not the ordinary boundary between inspection, worker
+  dispatch, worker completion, and milestone projection.
 
 Redoing backup work is preferred to reconstructing a large intermediate state
 machine. Local-network bandwidth is not a reason to preserve incomplete work.
@@ -466,17 +501,18 @@ not ordinary retained history and cannot be deleted merely to unblock
 temporary PVC cleanup.
 
 Read-only inspection Jobs are preflight helpers rather than retained workers.
-They are deleted after their terminal result is consumed. If the orchestrator
-stops first, the next invocation reattaches an active inspection or consumes
-and deletes a terminal one using its exact managed identity.
+They are deleted after their terminal result is consumed. The orchestrator
+waits for inspection completion and continues from the result in the same
+invocation. If the orchestrator stops first, the next invocation reattaches an
+active inspection or consumes and deletes a terminal one using its exact
+managed identity.
 
-The refreshed inventory is the capacity snapshot for one invocation. If exact
-reattachment observes that an inspection classified as active by that snapshot
-has since become terminal, the transition is not an error. That invocation
-conservatively retains the inspection's slot and terminal evidence without
-consuming its result or dispatching replacement work. The next invocation's
-refreshed inventory classifies it as terminal, releases the slot, and consumes
-the result through the normal exact-identity path above.
+Managed-work inventory is refreshed whenever an inspection or worker becomes
+terminal. A terminal transition observed after a prior inventory immediately
+updates capacity after exact result consumption and required projection; it is
+not deferred to the next Cron wake. Uncertain identity, result, or projection
+evidence remains preserved and cannot release capacity merely because a Job
+appears terminal.
 
 Source PVC milestones are the durable local evidence of successful backup and
 restore outcomes, while Restic snapshot tags prove complete and verified
@@ -502,7 +538,8 @@ For every enabled PVC in scope, restore-only mode:
 6. If `backup.restic.io/restore-allow-non-empty` is present, consumes it with an
    exact compare-and-patch. It then runs one Restore Job with the exact resolved
    snapshot ID and the target PVC mounted read-write.
-7. On success, records:
+7. Waits for that exact Restore Job to become terminal and consumes its bounded
+   result. On success, records:
 
    ```text
    backup.restic.io/last-restore-snapshot=<full-snapshot-id>
@@ -512,6 +549,8 @@ For every enabled PVC in scope, restore-only mode:
 8. Clears `backup.restic.io/restore-snapshot` after successful readback of the
    PVC update. The non-empty authorization was already consumed before Job
    creation.
+9. Deletes the safely resolved terminal Restore Job and Pod before considering
+   the PVC complete for the invocation.
 
 A successful restore milestone is a valid local baseline for later normal
 backups. It does not claim that restore created a backup or that the restored
@@ -585,17 +624,37 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 - The Cron schedule is a polling cadence. It should be shorter than or equal
   to the backup interval; the difference bounds how late a due backup may
   start.
+- A normal or restore-only invocation captures one fixed work set from its
+  initial enabled-PVC discovery. New PVCs and requests that appear afterward
+  wait for the next Cron wake, so the CLI remains finite rather than becoming
+  a controller.
 - The orchestrator has a configurable maximum number of active PVC workers and
   read-only inspection Jobs, defaulting to one.
-- Before dispatch, it counts active workers and inspections carrying the
-  stable installation labels.
+- Before dispatch and after every terminal transition, it inventories active
+  workers and inspections carrying the stable installation labels.
 - A PVC never has more than one active worker or inspection Job.
 - Existing active workers are observed even if the configured limit has since
   been reduced.
 - Existing active inspection Jobs are observed under the same rule.
-- Workers and inspections classified as terminal by the dispatch inventory do
-  not consume capacity. Work that becomes terminal after that snapshot retains
-  its slot conservatively until the next refreshed inventory.
+- An inspection and the worker authorized by its result use one continuous
+  capacity reservation. The slot transfers from inspection to worker without
+  briefly authorizing unrelated work between them.
+- The orchestrator fills every available slot, waits when undispatched items in
+  the work set remain behind active Jobs, and reuses each slot after exact
+  terminal result consumption, milestone projection, and required cleanup.
+- The orchestrator waits for every worker it dispatches to become terminal and
+  projects its strongest valid result before completing the invocation. The
+  final worker wave is not left for an ordinary later wake to finalize.
+- A successful invocation ends only after every PVC in the work set is
+  conclusively a no-op or has had its dispatched work safely resolved,
+  projected, and cleaned.
+  Safely resolved component failures contribute to a nonzero aggregate result
+  but do not stop independent PVCs. Uncertain evidence is preserved, reported,
+  and never converted into success merely to drain the work set.
+- The fixed work set, one-attempt limits, worker active deadlines, and caller
+  context bound the invocation. If the process is interrupted, later recovery
+  resumes from Kubernetes resources and PVC milestones rather than from a
+  private in-memory queue.
 - An API error that prevents proving whether a worker or inspection is active
   stops new dispatch for the affected PVC without deleting uncertain work.
 
@@ -656,6 +715,12 @@ Local tests must cover:
 - Read-only repository inspection for absent, readable, unreadable, ambiguous,
   current-run, newest-complete, and exact-ID cases; inspection must not issue
   repository-mutating Restic commands.
+- Same-invocation inspection completion, result consumption, and backup or
+  restore worker dispatch, including created and reattached zero-Pod intervals
+  for exact non-terminal inspections and workers, and an active-to-terminal
+  observation transition.
+- Fixed-work-set processing through terminal worker results, milestone
+  projection, and cleanup before orchestrator success.
 - Minimal PVC milestone patches.
 - Empty-only restore, default selection, exact-ID rollback, active-mount
   refusal, one-shot non-empty authorization, refusal after a partial restore
@@ -663,8 +728,9 @@ Local tests must cover:
 - Minimal NFS create-or-validate behavior and refusal of partial, unmanaged, or
   incompatible pairs.
 - Label-authorized explicit cleanup and repository-data preservation.
-- Concurrency, including active or uncertain inspection Jobs, and independent
-  PVC failure isolation.
+- Concurrency, including active or uncertain inspection Jobs, continuous
+  inspection-to-worker slot transfer, capacity reuse across multiple worker
+  waves, and independent PVC failure isolation.
 
 The integrated Kubernetes suite must run against a disposable dedicated minikube
 cluster. It verifies the supported product workflow from clean prerequisites;

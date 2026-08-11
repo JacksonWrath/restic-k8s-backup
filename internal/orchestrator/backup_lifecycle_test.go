@@ -152,10 +152,12 @@ func TestBackupForcePatchIsExactAndOneShot(t *testing.T) {
 		}, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
 			pvc := enabledPVC("apps", "data")
 			pvc.Annotations = map[string]string{run.AnnotationForceBackup: "true"}
 			job, pod := terminalInspection(t, "inspect", "data", "", inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil))
 			client := fake.NewSimpleClientset(pvc, job, pod)
+			installTerminalWorkerCreate(t, client, backupWorkerResult(newRun, true, run.ComponentResult{}, run.ComponentResult{}), true)
 			if tc.configure != nil {
 				tc.configure(client)
 			}
@@ -165,11 +167,7 @@ func TestBackupForcePatchIsExactAndOneShot(t *testing.T) {
 			o := testOrchestratorWithDynamic(client, dynamic)
 			o.ids = fixedIDs()
 			o.pollInterval = time.Millisecond
-			inv, err := o.inventory(context.Background(), []string{"apps"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = o.runNamespace(context.Background(), "apps", inv)
+			err := runCapturedWorkSet(context.Background(), o, "apps")
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v", err)
 			}
@@ -189,8 +187,8 @@ func TestBackupForcePatchIsExactAndOneShot(t *testing.T) {
 			if _, found := updated.Annotations[run.AnnotationForceBackup]; found {
 				t.Fatal("force authorization was not consumed")
 			}
-			if updated.Annotations[run.AnnotationCurrentRun] == "" || jobCount(t, client, "apps") != 1 {
-				t.Fatal("force backup did not atomically record current run and create worker")
+			if updated.Annotations[run.AnnotationCurrentRun] != "" || updated.Annotations[run.AnnotationLastBackupRun] != string(newRun) || jobCount(t, client, "apps") != 0 {
+				t.Fatal("force backup was not drained through terminal projection and cleanup")
 			}
 		})
 	}
@@ -200,13 +198,12 @@ func TestBackupCurrentRunTransitions(t *testing.T) {
 	current := testRunID(t, "0123456789abcdef")
 	newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
 	for _, tc := range []struct {
-		name     string
-		lookup   repository.InspectionLookup
-		newest   repository.InspectionLookup
-		wantNext bool
+		name   string
+		lookup repository.InspectionLookup
+		newest repository.InspectionLookup
 	}{
-		{name: "complete current run finalizes from exact snapshot time", lookup: repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}, newest: repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}, wantNext: true},
-		{name: "incomplete current run is cleaned and replaced once", lookup: repository.InspectionLookup{}, newest: repository.InspectionLookup{}, wantNext: true},
+		{name: "complete current run finalizes from exact snapshot time", lookup: repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}, newest: repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, oldCompletion)}},
+		{name: "incomplete current run is cleaned and replaced once", lookup: repository.InspectionLookup{}, newest: repository.InspectionLookup{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pvc := enabledPVC("apps", "data")
@@ -215,6 +212,7 @@ func TestBackupCurrentRunTransitions(t *testing.T) {
 			result := inspectionResult(repository.InspectionRepositoryReadable, tc.newest, &lookup)
 			inspect, inspectPod := terminalInspection(t, "inspect-current", "data", current, result)
 			client := fake.NewSimpleClientset(pvc, inspect, inspectPod)
+			installTerminalWorkerCreate(t, client, backupWorkerResult(newRun, true, run.ComponentResult{}, run.ComponentResult{}), true)
 			dynamic := newDynamicClient()
 			seedBackupArtifacts(t, client, dynamic, pvc, current, true)
 			markSnapshotsReady(dynamic)
@@ -223,11 +221,10 @@ func TestBackupCurrentRunTransitions(t *testing.T) {
 			o.ids = fixedIDs()
 			o.now = func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }
 			o.pollInterval = time.Millisecond
-			inv, err := o.inventory(context.Background(), []string{"apps"})
-			if err != nil {
-				t.Fatal(err)
+			if tc.lookup.Found {
+				o.config.BackupInterval = 24 * time.Hour
 			}
-			if err := o.runNamespace(context.Background(), "apps", inv); err != nil {
+			if err := runCapturedWorkSet(context.Background(), o, "apps"); err != nil {
 				t.Fatal(err)
 			}
 			updated := pvcForTest(t, client)
@@ -236,12 +233,12 @@ func TestBackupCurrentRunTransitions(t *testing.T) {
 					t.Fatalf("backup completion=%q, want exact snapshot time %q", got, oldCompletion)
 				}
 			}
-			if tc.wantNext && updated.Annotations[run.AnnotationCurrentRun] != string(newRun) {
-				t.Fatalf("replacement current run=%q", updated.Annotations[run.AnnotationCurrentRun])
+			if updated.Annotations[run.AnnotationCurrentRun] != "" {
+				t.Fatalf("current run was not terminally resolved: %q", updated.Annotations[run.AnnotationCurrentRun])
 			}
 			assertBackupArtifactsGone(t, client, dynamic, current)
-			if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), resourceName("backup", "data", newRun), metav1.GetOptions{}); err != nil {
-				t.Fatalf("new due backup was not created: %v", err)
+			if !tc.lookup.Found && updated.Annotations[run.AnnotationLastBackupRun] != string(newRun) {
+				t.Fatalf("replacement backup was not drained: %#v", updated.Annotations)
 			}
 		})
 	}
@@ -256,11 +253,7 @@ func TestUnreadableCurrentRunInspectionPreservesEvidence(t *testing.T) {
 	dynamic := newDynamicClient()
 	seedBackupArtifacts(t, client, dynamic, pvc, current, true)
 	o := testOrchestratorWithDynamic(client, dynamic)
-	inv, err := o.inventory(context.Background(), []string{"apps"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := o.runNamespace(context.Background(), "apps", inv); err == nil {
+	if err := runCapturedWorkSet(context.Background(), o, "apps"); err == nil {
 		t.Fatal("unreadable current-run inspection was accepted")
 	}
 	if pvcForTest(t, client).Annotations[run.AnnotationCurrentRun] != string(current) {
@@ -367,11 +360,7 @@ func TestMissingOrInvalidTerminalBackupResultRecoversOnlyThroughInspection(t *te
 			o.ids = fixedIDs()
 			o.now = func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }
 			o.pollInterval = time.Millisecond
-			inv, err := o.inventory(context.Background(), []string{"apps"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := o.runNamespace(context.Background(), "apps", inv); err == nil {
+			if err := runCapturedWorkSet(context.Background(), o, "apps"); err == nil {
 				t.Fatal("uncertain terminal evidence must still report an invocation failure")
 			}
 			updated := pvcForTest(t, client)
@@ -550,7 +539,7 @@ func TestTerminalBackupWorkerIsDeletedAfterProjection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			worker, pod := workerFixture(t, "backup-old", "data", run.OperationBackup, true, string(encoded))
+			worker, pod := workerFixture(t, resourceName("backup", "data", current), "data", run.OperationBackup, true, string(encoded))
 			worker.Status.Failed, worker.Status.Succeeded = 0, 1
 			pvc := enabledPVC("apps", "data")
 			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
@@ -561,6 +550,10 @@ func TestTerminalBackupWorkerIsDeletedAfterProjection(t *testing.T) {
 				objects = append(objects, inspection, inspectionPod)
 			}
 			client := fake.NewSimpleClientset(objects...)
+			if tc.withResult {
+				newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+				installTerminalWorkerCreate(t, client, backupWorkerResult(newRun, true, run.ComponentResult{}, run.ComponentResult{}), true)
+			}
 			dynamic := newDynamicClient()
 			if tc.withResult {
 				markSnapshotsReady(dynamic)
@@ -570,11 +563,7 @@ func TestTerminalBackupWorkerIsDeletedAfterProjection(t *testing.T) {
 			o.ids = fixedIDs()
 			o.now = func() time.Time { return time.Date(2026, 8, 4, 14, 0, 0, 0, time.UTC) }
 			o.pollInterval = time.Millisecond
-			inv, err := o.inventory(context.Background(), []string{"apps"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := o.runNamespace(context.Background(), "apps", inv); err != nil {
+			if err := runCapturedWorkSet(context.Background(), o, "apps"); err != nil {
 				t.Fatal(err)
 			}
 			if _, err = client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {

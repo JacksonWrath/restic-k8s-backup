@@ -13,11 +13,7 @@ func TestUnreadableTerminalWorkerEvidencePreventsReplacement(t *testing.T) {
 	job, pod := workerFixture(t, "backup-old", "data", run.OperationBackup, true, "not-json")
 	client := fake.NewSimpleClientset(job, pod, enabledPVC("apps", "data"))
 	o := testOrchestrator(client)
-	inv, err := o.inventory(context.Background(), []string{"apps"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := o.runNamespace(context.Background(), "apps", inv); err == nil {
+	if err := runCapturedWorkSet(context.Background(), o, "apps"); err == nil {
 		t.Fatal("unreadable terminal worker did not fail")
 	}
 	if jobCount(t, client, "apps") != 1 {

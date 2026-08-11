@@ -18,7 +18,8 @@ backup.backupOrchestrator({
   verificationInterval: '0s',
   pruneInterval: '168h',
   workerActiveDeadline: '2h',
-  maxWorkers: 1,
+  // D4 exercises one finite invocation with three due PVCs across two slots.
+  maxWorkers: 2,
   defaultKeepDaily: 7,
   defaultKeepWeekly: 4,
 })

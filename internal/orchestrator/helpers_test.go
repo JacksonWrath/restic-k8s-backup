@@ -2,7 +2,9 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +21,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+func runCapturedWorkSet(ctx context.Context, o *Orchestrator, namespaces ...string) error {
+	items, _, captureErr := o.captureWorkSet(ctx, namespaces)
+	return errors.Join(captureErr, o.runWorkSet(ctx, namespaces, items))
+}
 
 func testOrchestrator(client *fake.Clientset) *Orchestrator {
 	return New(kube.NewClient(client, nil), config.Config{ClusterName: "home", Mode: config.ModeNormal, MaxWorkers: 1, DefaultKeepDaily: 7, DefaultKeepWeekly: 4, DefaultSnapshotClass: "snap", BackupInterval: time.Hour, PruneInterval: time.Hour, WorkerActiveDeadline: time.Minute, ResticImage: "example/repo:v1"}, slog.Default())
@@ -41,16 +49,23 @@ func workerFixture(t *testing.T, name, source string, operation run.Operation, t
 	id := testRunID(t, "0123456789abcdef")
 	identity := kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: source, Operation: operation}
 	spec := kube.WorkerSpec{Name: name, Namespace: "apps", Identity: identity, Image: "example/repo:v1", Args: []string{string(operation)}, ActiveDeadline: time.Minute}
+	ref, err := repository.NewRepositoryRef("home", "apps", source)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if operation == run.OperationBackup {
-		spec.ClonePVCName = "clone"
+		spec.ClonePVCName = resourceName("clone", source, id)
+		spec.Env = backupWorkerEnv(ref, id, false, false, run.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4}, false)
 	} else {
 		spec.TargetPVCName = source
+		spec.Env = restoreWorkerEnv(ref, id, strings.Repeat("a", 64), false)
 	}
 	job, err := kube.BuildWorkerJob(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	job.UID = types.UID(name + "-uid")
+	job.CreationTimestamp = metav1.NewTime(time.Now())
 	if terminal {
 		job.Status.Failed = 1
 	}
@@ -76,6 +91,7 @@ func inspectionFixture(t *testing.T, name, source string, operation run.Operatio
 		t.Fatal(err)
 	}
 	job.UID = types.UID(name + "-uid")
+	job.CreationTimestamp = metav1.NewTime(time.Now())
 	if terminal {
 		job.Status.Succeeded = 1
 	}
@@ -119,6 +135,20 @@ func jobCount(t *testing.T, client *fake.Clientset, namespace string) int {
 		t.Fatal(err)
 	}
 	return len(jobs.Items)
+}
+
+func createdJob(t *testing.T, client *fake.Clientset, namespace, name string) (*batchv1.Job, bool) {
+	t.Helper()
+	for _, action := range client.Actions() {
+		if !action.Matches("create", "jobs") || action.GetNamespace() != namespace {
+			continue
+		}
+		job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		if job.Name == name {
+			return job.DeepCopy(), true
+		}
+	}
+	return nil, false
 }
 
 var testSnapshotGVR = schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}

@@ -102,18 +102,23 @@ operation label. Names alone never establish ownership.
 ## Normal backup workflow
 
 The Cron schedule is a polling cadence, not a backup schedule. On each finite
-invocation the orchestrator discovers enabled PVCs, observes active managed
-work, and processes independent PVCs without letting one failure stop the
-others. A backup is due when there is no prior successful backup, the exact
-snapshot completion time is older than `--backup-interval`, or the PVC has a
-force-backup request. A manually created Job from the CronJob follows the same
-per-PVC due check.
+invocation the orchestrator captures one fixed invocation work set of enabled
+PVCs, observes active managed work, and drains the work set without letting one
+safely resolved failure stop the others. It does not continuously discover new
+work while it runs. A backup is due when there is no prior successful backup,
+the exact snapshot completion time is older than `--backup-interval`, or the
+PVC has a force-backup request. A PVC with no current run that is locally not
+due does not spend capacity on repository inspection. A manually created Job
+from the CronJob follows the same per-PVC due check and drains its invocation
+work set.
 
 Before creating mutable work, a read-only inspection Job obtains exact
-repository facts. Normal backup may initialize an absent repository only when
-the PVC has no local backup or restore baseline. A complete repository without
-a local baseline is refused; use restore-only mode instead. The application
-never adopts a repository or automatically restores a PVC.
+repository facts. The orchestrator waits for the exact inspection, consumes
+and deletes it, and continues from its bounded result in the same invocation.
+Normal backup may initialize an absent repository only when the PVC has no
+local backup or restore baseline. A complete repository without a local
+baseline is refused; use restore-only mode instead. The application never
+adopts a repository or automatically restores a PVC.
 
 For an accepted run, the orchestrator records `current-run`, creates a CSI
 snapshot and read-only clone, and creates an empty verification PVC only when
@@ -134,12 +139,15 @@ Verification failure leaves the backup milestone intact but does not add the
 Retention or prune failure never revokes a completed backup, although the
 overall invocation reports failure so monitoring can alert.
 
-After a terminal result is safely consumed and successful milestones are
-recorded, the exact worker Job and Pod are deleted. The orchestrator waits for
-the Pod object to disappear before deleting temporary snapshots and PVCs.
-Workers with unresolved results or unrecorded successful milestones are left
-intact for a later invocation or operator inspection. Read-only inspection Jobs
-are deleted after their result is consumed.
+The orchestrator waits for every worker it dispatches. After a terminal result
+is safely consumed and successful milestones are recorded, the exact worker
+Job and Pod are deleted. The orchestrator waits for the Pod object to disappear
+before deleting temporary snapshots and PVCs, then reuses the released slot
+for another PVC in the work set. It exits only after the entire work set has
+been processed: each PVC is either a conclusive no-op or has reached safely
+resolved terminal projection and cleanup. Workers with unresolved results or
+unrecorded successful milestones are left intact for a later invocation or
+operator inspection and make the invocation fail.
 
 ## Restore-only recovery workflow
 
@@ -160,9 +168,11 @@ roll back a named snapshot:
    present non-empty authorization with an exact compare-and-patch before it
    creates the Restore Job. A failed or interrupted attempt requires fresh
    authorization.
-7. After success, the restore milestone becomes a valid local baseline. Remove
-   any restore-only deployment/configuration and return to normal mode before
-   resuming scheduled backup and workloads.
+7. The orchestrator waits for the exact Restore Job, projects its terminal
+   result, and deletes the safely resolved Job and Pod. After success, the
+   restore milestone becomes a valid local baseline. Remove any restore-only
+   deployment/configuration and return to normal mode before resuming scheduled
+   backup and workloads.
 
 The optional snapshot override is cleared after a successful restore. A failed
 restore can have written partial data; recreate or clean the PVC before trying
@@ -186,6 +196,11 @@ Jsonnet renders the CronJob with `concurrencyPolicy: Forbid`, `backoffLimit: 0`,
 and `restartPolicy: Never`. It stamps the stable labels on the CronJob and its
 Pod template, keeps one successful and one failed history entry, and grants
 only the concrete Kubernetes permissions required by the implementation.
+
+The orchestrator Job may span multiple inspection and worker waves. It keeps
+no durable private queue: its work set is fixed in memory for that invocation,
+while Kubernetes resources, Restic tags, and PVC milestones remain the durable
+recovery state if the process is interrupted.
 
 Render the desired configuration before applying it. The normal, verification,
 restore-only, and cleanup render shapes are covered by Jsonnet tests. For local

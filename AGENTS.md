@@ -10,9 +10,10 @@ this precedence:
    and operator-facing configuration surface.
 3. `docs/TESTING.md` describes local verification, including the final
    Minikube E2E commands.
-4. `docs/HOMELAB_SIMPLIFICATION_PLAN.md` records the completed runtime cutover,
-   while `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md` is the only approved plan
-   for the later replacement E2E suite.
+4. `docs/ORCHESTRATOR_WORK_SET_PLAN.md` is the active approved implementation
+   workstream.
+5. `docs/HOMELAB_SIMPLIFICATION_PLAN.md` and
+   `docs/HOMELAB_E2E_SIMPLIFICATION_PLAN.md` are prior workstream records.
 
 Do not preserve removed repository protocols, pipeline vocabulary, recovery
 behavior, or E2E scenarios merely because an historical execution plan refers

@@ -262,14 +262,27 @@ func (c *Client) DeleteInspectionJob(ctx context.Context, spec InspectionJobSpec
 		return fmt.Errorf("refuse to delete inspection Pod %s/%s: %w", spec.Namespace, pod.Name, err)
 	}
 	jobUID := job.UID
-	if err := jobs.Delete(ctx, spec.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}}); err != nil && !apierrors.IsNotFound(err) {
+	foreground := metav1.DeletePropagationForeground
+	if err := jobs.Delete(ctx, spec.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &jobUID}, PropagationPolicy: &foreground}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
 	podUID := pod.UID
 	if err := c.typed.CoreV1().Pods(spec.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &podUID}}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete inspection Pod %s/%s: %w", spec.Namespace, pod.Name, err)
 	}
-	return nil
+	return managedPoll(ctx, 100*time.Millisecond, func() (bool, error) {
+		remaining, err := c.typed.CoreV1().Pods(spec.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("get inspection Pod %s/%s while waiting for deletion: %w", spec.Namespace, pod.Name, err)
+		}
+		if remaining.UID != podUID {
+			return false, fmt.Errorf("inspection Pod %s/%s was replaced while waiting for deletion", spec.Namespace, pod.Name)
+		}
+		return false, nil
+	})
 }
 
 // validateInspectionJobCompatibility accepts only exact Kubernetes defaults
@@ -281,7 +294,7 @@ func validateInspectionJobCompatibility(actual, expected *batchv1.Job) error {
 	}
 	actualCopy := actual.DeepCopy()
 	expectedCopy := expected.DeepCopy()
-	if err := normalizeGeneratedInspectionMetadata(actualCopy); err != nil {
+	if err := normalizeGeneratedJobMetadata(actualCopy); err != nil {
 		return err
 	}
 	normalizeInspectionJobDefaults(&actualCopy.Spec)
@@ -292,21 +305,21 @@ func validateInspectionJobCompatibility(actual, expected *batchv1.Job) error {
 	return nil
 }
 
-func normalizeGeneratedInspectionMetadata(job *batchv1.Job) error {
+func normalizeGeneratedJobMetadata(job *batchv1.Job) error {
 	selector := job.Spec.Selector
 	if selector == nil {
 		return nil // Fake clients do not apply server defaults.
 	}
 	uid := string(job.UID)
 	if uid == "" || job.Name == "" {
-		return fmt.Errorf("inspection Job generated metadata has no Job UID or name")
+		return fmt.Errorf("managed Job generated metadata has no Job UID or name")
 	}
 	if len(selector.MatchLabels) != 1 || len(selector.MatchExpressions) != 0 || selector.MatchLabels[batchv1.ControllerUidLabel] != uid {
-		return fmt.Errorf("inspection Job selector differs")
+		return fmt.Errorf("managed Job selector differs")
 	}
 	labels := job.Spec.Template.Labels
 	if labels["controller-uid"] != uid || labels[batchv1.ControllerUidLabel] != uid || labels["job-name"] != job.Name || labels[batchv1.JobNameLabel] != job.Name {
-		return fmt.Errorf("inspection Pod template generated labels differ")
+		return fmt.Errorf("managed Job Pod template generated labels differ")
 	}
 	job.Spec.Selector = nil
 	delete(labels, "controller-uid")

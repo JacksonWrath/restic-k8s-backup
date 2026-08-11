@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
@@ -132,12 +133,15 @@ func TestRestoreCapacityIsRequiredBeforeAuthorizationButNotTerminalCleanup(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous, previousPod := workerFixture(t, "restore-old", "data", run.OperationRestore, true, string(encoded))
+	id := testRunID(t, "0123456789abcdef")
+	previous, previousPod := workerFixture(t, resourceName("restore", "data", id), "data", run.OperationRestore, true, string(encoded))
 	client := fake.NewSimpleClientset(pvc, inspection, inspectionPod, busy, busyPod, previous, previousPod)
 	o := restoreOrchestrator(client)
 	o.config.MaxWorkers = 1
-	if err := runRestoreNamespace(t, o); err == nil {
-		t.Fatal("terminal restore failure was not reported")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := runCapturedWorkSet(ctx, o, "apps"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v, want deadline while inventory-only worker holds capacity", err)
 	}
 	updated := pvcForTest(t, client)
 	if updated.Annotations[run.AnnotationRestoreAllowNonEmpty] != "true" {
@@ -146,8 +150,8 @@ func TestRestoreCapacityIsRequiredBeforeAuthorizationButNotTerminalCleanup(t *te
 	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), previous.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("capacity exhaustion prevented consumed terminal worker cleanup")
 	}
-	if jobCount(t, client, "apps") != 1 { // Only the busy worker remains; inspection and terminal restore were consumed.
-		t.Fatalf("jobs=%d, want terminal inspection consumed without replacement", jobCount(t, client, "apps"))
+	if jobCount(t, client, "apps") != 2 { // Busy worker plus terminal inspection retained until a reservation is available.
+		t.Fatalf("jobs=%d, want busy worker and reserved terminal inspection", jobCount(t, client, "apps"))
 	}
 }
 
@@ -181,6 +185,8 @@ func TestRestoreTargetMountAndAuthorizationTransitions(t *testing.T) {
 				objects = append(objects, mountingPod("apps", "target-user", "data"))
 			}
 			client := fake.NewSimpleClientset(objects...)
+			newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+			installTerminalWorkerCreate(t, client, restoreResult(newRun, true), true)
 			if tc.listFailure {
 				client.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 					if action.(k8stesting.ListAction).GetListRestrictions().Labels.String() == "" {
@@ -216,8 +222,9 @@ func TestRestoreTargetMountAndAuthorizationTransitions(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v", err)
 			}
-			if (jobCount(t, client, "apps") == 1) != tc.wantWorker {
-				t.Fatalf("restore worker creation=%t, want %t", jobCount(t, client, "apps") == 1, tc.wantWorker)
+			worker, created := createdJob(t, client, "apps", resourceName("restore", "data", newRun))
+			if created != tc.wantWorker {
+				t.Fatalf("restore worker creation=%t, want %t", created, tc.wantWorker)
 			}
 			updated := pvcForTest(t, client)
 			if tc.wantAuthorization == "true" && updated.Annotations[run.AnnotationRestoreAllowNonEmpty] != "true" {
@@ -227,7 +234,6 @@ func TestRestoreTargetMountAndAuthorizationTransitions(t *testing.T) {
 				t.Fatal("changed authorization was consumed")
 			}
 			if tc.wantWorker {
-				worker := restoreWorker(t, client)
 				if got := environmentValue(worker.Spec.Template.Spec.Containers[0].Env, "RESTIC_WORKER_ALLOW_NON_EMPTY"); got != tc.wantAllow {
 					t.Fatalf("allow non-empty=%q, want %q", got, tc.wantAllow)
 				}
@@ -245,6 +251,8 @@ func TestRestoreLeavesBackupControlAnnotationsUntouched(t *testing.T) {
 	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: current, run.AnnotationForceBackup: "true"}
 	inspection, pod := terminalRestoreInspection(t, "inspect", "data", "", restoreInspectionResult(repository.InspectionRepositoryReadable, restoreLookup(restoreSnapshotNewest), "", repository.InspectionLookup{}))
 	client := fake.NewSimpleClientset(pvc, inspection, pod)
+	newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+	installTerminalWorkerCreate(t, client, restoreResult(newRun, true), true)
 	o := restoreOrchestrator(client)
 	o.ids = fixedIDs()
 	runRestoreNamespace(t, o)
@@ -256,15 +264,21 @@ func TestRestoreLeavesBackupControlAnnotationsUntouched(t *testing.T) {
 
 func TestRestoreReplacementAfterFailureRequiresFreshNonEmptyAuthorization(t *testing.T) {
 	pvc := enabledPVC("apps", "data")
-	failed, failedPod := workerFixture(t, "restore-old", "data", run.OperationRestore, true, string(mustRestoreResult(t, false)))
+	id := testRunID(t, "0123456789abcdef")
+	failed, failedPod := workerFixture(t, resourceName("restore", "data", id), "data", run.OperationRestore, true, string(mustRestoreResult(t, false)))
 	inspection, inspectionPod := terminalRestoreInspection(t, "inspect", "data", "", restoreInspectionResult(repository.InspectionRepositoryReadable, restoreLookup(restoreSnapshotNewest), "", repository.InspectionLookup{}))
 	client := fake.NewSimpleClientset(pvc, failed, failedPod, inspection, inspectionPod)
+	newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
+	installTerminalWorkerCreate(t, client, restoreResult(newRun, true), true)
 	o := restoreOrchestrator(client)
 	o.ids = fixedIDs()
 	if err := runRestoreNamespace(t, o); err == nil {
 		t.Fatal("failed retained restore did not report an invocation failure")
 	}
-	worker := restoreWorker(t, client)
+	worker, created := createdJob(t, client, "apps", resourceName("restore", "data", newRun))
+	if !created {
+		t.Fatal("replacement restore worker was not created")
+	}
 	if got := environmentValue(worker.Spec.Template.Spec.Containers[0].Env, "RESTIC_WORKER_ALLOW_NON_EMPTY"); got != "false" {
 		t.Fatalf("replacement allowed non-empty target=%q; worker could bypass its pre-Restic empty-target check", got)
 	}
@@ -300,7 +314,8 @@ func TestTerminalRestoreTransitionsPreserveEvidenceAndProjectOnlySuccess(t *test
 			if tc.override != "" {
 				pvc.Annotations = map[string]string{run.AnnotationRestoreSnapshot: tc.override}
 			}
-			worker, pod := workerFixture(t, "restore-old", "data", run.OperationRestore, true, tc.result)
+			id := testRunID(t, "0123456789abcdef")
+			worker, pod := workerFixture(t, resourceName("restore", "data", id), "data", run.OperationRestore, true, tc.result)
 			if tc.jobSucceeded {
 				worker.Status.Failed, worker.Status.Succeeded = 0, 1
 			}
@@ -330,7 +345,12 @@ func TestTerminalRestoreTransitionsPreserveEvidenceAndProjectOnlySuccess(t *test
 				})
 			}
 			o := restoreOrchestrator(client)
-			err := runRestoreNamespace(t, o)
+			inv, inventoryErr := o.inventory(context.Background(), []string{"apps"})
+			if inventoryErr != nil {
+				t.Fatal(inventoryErr)
+			}
+			fresh := pvcForTest(t, client)
+			_, err := o.reconcileTerminalWorkers(context.Background(), fresh, inv.byNamespace["apps"].workers)
 			if (err != nil) != tc.wantInvocation {
 				t.Fatalf("err=%v", err)
 			}
@@ -378,16 +398,13 @@ func TestRestoreContinuesIndependentPVCs(t *testing.T) {
 func restoreOrchestrator(client *fake.Clientset) *Orchestrator {
 	o := testOrchestrator(client)
 	o.config.Mode = config.ModeRestoreOnly
+	o.pollInterval = time.Millisecond
 	return o
 }
 
 func runRestoreNamespace(t *testing.T, o *Orchestrator) error {
 	t.Helper()
-	inv, err := o.inventory(context.Background(), []string{"apps"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return o.runNamespace(context.Background(), "apps", inv)
+	return runCapturedWorkSet(context.Background(), o, "apps")
 }
 
 func restoreLookup(id string) repository.InspectionLookup {

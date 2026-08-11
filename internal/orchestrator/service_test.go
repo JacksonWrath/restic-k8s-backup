@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
@@ -77,8 +78,10 @@ func TestRunNormalSkipsInfrastructureInNamespacesWithoutEnabledPVCs(t *testing.T
 	)
 	o := runtimeOrchestrator(client, config.ModeNormal, "")
 
-	if err := o.Run(context.Background()); err != nil {
-		t.Fatalf("normal Run = %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := o.Run(ctx); err == nil {
+		t.Fatal("normal Run completed while its dispatched inspection was unresolved")
 	}
 	if _, err := client.CoreV1().PersistentVolumes().Get(context.Background(), "backup-nfs-pv-apps-with-backup", metav1.GetOptions{}); err != nil {
 		t.Fatalf("managed NFS PV was not created for enabled PVC namespace: %v", err)
@@ -98,8 +101,10 @@ func TestRunRestoreOnlyDispatchesRestoreInspection(t *testing.T) {
 	client := fake.NewSimpleClientset(runtimeSourceSecret(), enabledPVC("apps", "data"))
 	o := runtimeOrchestrator(client, config.ModeRestoreOnly, "apps")
 
-	if err := o.Run(context.Background()); err != nil {
-		t.Fatalf("restore-only Run = %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := o.Run(ctx); err == nil {
+		t.Fatal("restore-only Run completed while its dispatched inspection was unresolved")
 	}
 	jobs, err := client.BatchV1().Jobs("apps").List(context.Background(), metav1.ListOptions{})
 	if err != nil || len(jobs.Items) != 1 || jobs.Items[0].Labels[run.LabelOperation] != string(run.OperationRestore) || len(jobs.Items[0].Spec.Template.Spec.Containers) != 1 || jobs.Items[0].Spec.Template.Spec.Containers[0].Args[0] != "inspect" {
@@ -118,9 +123,12 @@ func TestRunNormalHonorsGlobalCapacityAcrossNamespaces(t *testing.T) {
 		enabledPVC("apps-b", "data"),
 	)
 	o := runtimeOrchestrator(client, config.ModeNormal, "")
+	o.pollInterval = time.Millisecond
 
-	if err := o.Run(context.Background()); err != nil {
-		t.Fatalf("normal Run with active global worker = %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := o.Run(ctx); err == nil {
+		t.Fatal("normal Run completed while inventory-only active work exhausted capacity")
 	}
 	jobs, err := client.BatchV1().Jobs("apps-b").List(context.Background(), metav1.ListOptions{})
 	if err != nil {

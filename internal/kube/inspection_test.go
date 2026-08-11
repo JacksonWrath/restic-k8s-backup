@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func kubeInspectionRequest(t *testing.T, identity ManagedIdentity) repository.InspectionRequest {
@@ -141,6 +142,17 @@ func TestInspectionJobCompatibilityAcceptsServerDefaultsAndRejectsChanges(t *tes
 	}
 	if err := kubeClient.DeleteInspectionJob(context.Background(), spec); err != nil {
 		t.Fatalf("server-defaulted deletion = %v", err)
+	}
+	foundForegroundDelete := false
+	for _, action := range client.Actions() {
+		if !action.Matches("delete", "jobs") {
+			continue
+		}
+		policy := action.(k8stesting.DeleteAction).GetDeleteOptions().PropagationPolicy
+		foundForegroundDelete = policy != nil && *policy == metav1.DeletePropagationForeground
+	}
+	if !foundForegroundDelete {
+		t.Fatal("inspection Job deletion did not use foreground propagation")
 	}
 
 	for _, test := range []struct {

@@ -27,8 +27,23 @@ The local suite covers final configuration and flags; repository paths and
 tags; full snapshot-ID validation; bounded read-only inspection; worker results
 and exact snapshot completion times; normal backup, verification, retention,
 and prune outcomes; restore-only safety; one-shot annotations; active-work
-capacity; Kubernetes ownership checks; NFS validation; and explicit
-managed-resource cleanup.
+capacity and slot reuse; fixed-work-set terminal projection; Kubernetes
+ownership checks; NFS validation; and explicit managed-resource cleanup.
+
+Focused orchestrator coverage for the invocation work-set change must prove:
+
+- one invocation creates or reattaches an inspection, waits for its exact
+  terminal result, and continues to the corresponding worker;
+- a newly created or reattached exact inspection or worker may have zero Pods
+  temporarily while non-terminal, but terminal zero-Pod evidence and duplicate
+  or incorrectly owned Pods still fail closed;
+- `max-workers=1` with at least three due PVCs never exceeds one active Job and
+  reuses the slot until all three worker results are projected and cleaned;
+- worker, verification, retention, prune, and restore failures still project
+  every achieved milestone and do not stop independent PVCs in the work set;
+- cancellation preserves exact active work for the next invocation; and
+- an unreadable result or failed milestone projection preserves evidence and
+  prevents a successful orchestrator exit.
 
 ## Docker-backed Restic integration
 
@@ -90,6 +105,19 @@ The four workflows cover backup scheduling and a one-shot force request,
 active-work recovery, verification plus explicit full-ID restore, and
 independent-PVC progress with label-authorized cleanup and repository-data
 preservation.
+
+The backup-scheduling workflow must include more due PVCs than `max-workers`
+and prove that one CronJob-derived orchestrator Job waits across worker waves,
+projects every final result, cleans every safely resolved temporary resource,
+and exits only after the invocation work set is drained. The verification/restore
+workflow must likewise prove that inspection, Restore worker completion, and
+restore milestone projection occur within one orchestrator Job invocation.
+The interrupted-recovery workflow must stop one exact in-flight orchestrator
+after it has dispatched child work, then prove that one replacement invocation
+reattaches and finishes that work without a duplicate. Cleanup isolation must
+prove that its one expected-failing invocation still drains the independent
+valid PVC; repeated successful progression polls are not acceptance evidence
+for either workflow.
 
 Run the final clean-suite gate once only after focused verification is complete:
 

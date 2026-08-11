@@ -21,7 +21,8 @@ from e2e.scenarios import (
     assert_snapshot_clone_relationship,
     assert_unmatched_cleanup_sentinel,
     assert_verified_snapshot,
-    assert_worker_active_or_just_completed,
+    assert_cronjob_invocation_contract,
+    assert_cronjob_max_workers,
     canonical_snapshot_time,
     exact_complete_snapshot,
     inspector_snapshot_arguments,
@@ -30,6 +31,7 @@ from e2e.scenarios import (
     restore_workers_mounting_target,
     snapshot_ids,
     stable_nfs_pair,
+    WorkerCapacityTracker,
 )
 
 
@@ -199,12 +201,6 @@ class ScenarioFactsTests(unittest.TestCase):
         with self.assertRaisesRegex(HarnessError, "full lowercase"):
             snapshot_ids([{"id": "short"}])
 
-    def test_prompt_poll_accepts_only_active_or_successfully_completed_same_worker(self) -> None:
-        assert_worker_active_or_just_completed({"status": {"active": 1}}, {"status": {"phase": "Running"}})
-        assert_worker_active_or_just_completed({"status": {"succeeded": 1}}, {"status": {"phase": "Succeeded"}})
-        with self.assertRaisesRegex(HarnessError, "active or successfully completed"):
-            assert_worker_active_or_just_completed({"status": {"failed": 1}}, {"status": {"phase": "Failed"}})
-
     def test_restore_worker_uses_public_operation_and_target_relationships(self) -> None:
         worker = {
             "metadata": {
@@ -269,6 +265,58 @@ class ScenarioFactsTests(unittest.TestCase):
                 restore_workers_mounting_target([first, second], self.identity),
                 "target-mounting managed Restore Job",
             )
+
+    def test_cronjob_contract_retains_forbid_zero_backoff_and_never_restart(self) -> None:
+        cronjob = {
+            "spec": {
+                "concurrencyPolicy": "Forbid",
+                "jobTemplate": {"spec": {"backoffLimit": 0, "template": {"spec": {"restartPolicy": "Never"}}}},
+            }
+        }
+        assert_cronjob_invocation_contract(cronjob)
+        cronjob["spec"]["jobTemplate"]["spec"]["backoffLimit"] = 1
+        with self.assertRaisesRegex(HarnessError, "backoffLimit"):
+            assert_cronjob_invocation_contract(cronjob)
+
+    def test_cronjob_max_workers_is_read_from_the_rendered_argument(self) -> None:
+        cronjob = {
+            "spec": {
+                "jobTemplate": {
+                    "spec": {
+                        "template": {"spec": {"containers": [{"args": ["--max-workers=2"]}]}}
+                    }
+                }
+            }
+        }
+        assert_cronjob_max_workers(cronjob, 2)
+        with self.assertRaisesRegex(HarnessError, "max-workers=3"):
+            assert_cronjob_max_workers(cronjob, 3)
+
+    def test_capacity_tracker_rejects_oversubscription_and_requires_full_capacity(self) -> None:
+        jobs = [
+            {
+                "metadata": {
+                    "labels": {
+                        "backup.restic.io/managed-by": "restic-k8s-backup",
+                        "backup.restic.io/instance": "minikube",
+                        "backup.restic.io/source-pvc": name,
+                    }
+                },
+                "status": {"active": 1},
+            }
+            for name in ("first", "second")
+        ]
+
+        class Reads:
+            def list(self, *_args, **_kwargs):
+                return jobs
+
+        tracker = WorkerCapacityTracker(Reads(), "scenario", ("first", "second", "third"), 2)
+        tracker.observe(None)
+        tracker.assert_refilled_capacity()
+        jobs.append(dict(jobs[0], metadata={"labels": dict(jobs[0]["metadata"]["labels"], **{"backup.restic.io/source-pvc": "third"})}))
+        with self.assertRaisesRegex(HarnessError, "exceeded"):
+            tracker.observe(None)
 
 
 if __name__ == "__main__":

@@ -127,6 +127,22 @@ func TestListManagedWorkAccountsForActivePods(t *testing.T) {
 			t.Fatalf("exact controlled Pod discovery = %#v, %v", managed, err)
 		}
 	})
+	t.Run("Pod appearing after the first Job list triggers one exact refresh", func(t *testing.T) {
+		pod := controlledWorkerPod("controlled", job)
+		client := fake.NewSimpleClientset(job, pod)
+		jobLists := 0
+		client.PrependReactor("list", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+			jobLists++
+			if jobLists == 1 {
+				return true, &batchv1.JobList{}, nil
+			}
+			return false, nil, nil
+		})
+		managed, err := NewClient(client, nil).ListManagedWork(context.Background(), "apps", WorkerSelector{Instance: testInstance})
+		if err != nil || jobLists != 2 || len(managed.Workers) != 1 || managed.Workers[0].Job.Name != job.Name {
+			t.Fatalf("refreshed exact discovery = %#v, Job lists=%d, error=%v", managed, jobLists, err)
+		}
+	})
 	t.Run("terminal orphan does not reserve capacity", func(t *testing.T) {
 		orphan := controlledWorkerPod("terminal", job)
 		orphan.Status.Phase = corev1.PodSucceeded
@@ -173,7 +189,7 @@ func TestBuildWorkerJobHasFinalLifecycleAndMountContract(t *testing.T) {
 		t.Fatalf("worker Job lifecycle = %#v", job.Spec)
 	}
 	container := job.Spec.Template.Spec.Containers[0]
-	if container.TerminationMessagePath != run.TerminationLogPath || container.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+	if container.ImagePullPolicy != corev1.PullIfNotPresent || container.TerminationMessagePath != run.TerminationLogPath || container.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
 		t.Fatalf("worker termination handling = %#v", container)
 	}
 	if envNamed(container.Env, "RESTIC_PASSWORD") == nil || envNamed(container.Env, "RESTIC_PASSWORD").ValueFrom.SecretKeyRef.Name != ManagedCredentialSecretName {

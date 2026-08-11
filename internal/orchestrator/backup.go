@@ -103,64 +103,61 @@ func dueTime(value string, interval time.Duration, now func() time.Time) bool {
 	return !now().UTC().Before(at.Add(interval))
 }
 
-func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, inspections []kube.ManagedInspection, canCreate bool) (bool, error) {
+// authorizeBackupWorker retains all backup current-run recovery, due checks,
+// one-shot force consumption, and artifact construction in backup.go.  The
+// lifecycle runner owns only the reservation around the resulting exact Job.
+func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result repository.InspectionResult, canCreate bool) (pvcWorkerAuthorization, error) {
 	state, err := o.parseBackupState(pvc)
 	if err != nil {
-		return false, err
+		return pvcWorkerAuthorization{}, err
 	}
-	ref, err := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
-	if err != nil {
-		return false, err
+	// An unreadable inspection is never evidence that current work is
+	// incomplete. Preserve the worker and artifacts for exact later recovery.
+	if result.Status == repository.InspectionRepositoryError {
+		if state.current != "" {
+			return pvcWorkerAuthorization{}, blockedAuthorizationError(fmt.Errorf("repository inspection: %s", result.Error))
+		}
+		return pvcWorkerAuthorization{}, fmt.Errorf("repository inspection: %s", result.Error)
 	}
 	current, replacingIncomplete := state.current, false
-	result, ready, created, err := o.inspect(ctx, pvc, ref, run.OperationBackup, current, "", inspections, canCreate)
-	if err != nil || !ready {
-		return created, err
-	}
-	// Inspection errors are not evidence that an in-progress run failed. Do
-	// not clean or replace any of its artifacts until an exact readable
-	// inspection establishes the current-run outcome.
-	if result.Status == repository.InspectionRepositoryError {
-		return false, fmt.Errorf("repository inspection: %s", result.Error)
-	}
 	if current != "" {
 		identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}
 		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
 			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
-				return false, err
+				return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 			}
 			o.logger.Info("backup PVC milestone recovered", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", current, "snapshot_id", result.CurrentRun.Snapshot.ID, "completed_at", result.CurrentRun.Snapshot.Time)
 		} else {
 			replacingIncomplete = true
 		}
 		if err := o.cleanupResolvedBackupRun(ctx, pvc.Namespace, identity); err != nil {
-			return false, err
+			return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 		}
 	}
 	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
 	if err != nil {
-		return false, err
+		return pvcWorkerAuthorization{}, err
 	}
 	state, err = o.parseBackupState(fresh)
 	if err != nil {
-		return false, err
+		return pvcWorkerAuthorization{}, err
 	}
 	// A restore establishes the local repository baseline but is not a backup
 	// milestone.  The first normal backup after restore is therefore due; only
 	// a recorded backup completion can defer the backup interval.
 	if !(state.force || !state.hasBackup || !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) && !replacingIncomplete {
-		return false, nil
+		return pvcWorkerAuthorization{}, nil
 	}
 	init, err := validateBackupBaseline(result, state, replacingIncomplete)
 	if err != nil {
-		return false, err
+		return pvcWorkerAuthorization{}, err
 	}
 	if !canCreate {
-		return false, nil
+		return pvcWorkerAuthorization{}, nil
 	}
 	id, err := o.ids.New()
 	if err != nil {
-		return false, err
+		return pvcWorkerAuthorization{}, err
 	}
 	expected := map[string]*string{run.AnnotationCurrentRun: nil}
 	if state.current != "" {
@@ -172,13 +169,17 @@ func (o *Orchestrator) backup(ctx context.Context, pvc *corev1.PersistentVolumeC
 		expected[run.AnnotationForceBackup] = &v
 	}
 	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
-		return false, err
+		return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 	}
 	o.logger.Info("backup run recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "forced", state.force)
-	if err := o.createBackup(ctx, fresh, id, init, state); err != nil {
-		return false, err
+	spec, err := o.prepareBackupWorker(ctx, fresh, id, init, state)
+	if err != nil {
+		return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 	}
-	return true, nil
+	o.logger.Info("backup worker authorized", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "job", spec.Name, "verification_due", state.verificationDue, "prune_due", state.pruneDue)
+	return pvcWorkerAuthorization{Worker: &spec, OnCreateFailure: func(cleanupCtx context.Context) error {
+		return o.cleanupBackupArtifacts(cleanupCtx, pvc.Namespace, spec.Identity)
+	}}, nil
 }
 
 // validateBackupBaseline distinguishes a genuinely absent repository from an
@@ -215,35 +216,51 @@ func validateBackupBaseline(result repository.InspectionResult, state backupStat
 	}
 }
 
-func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) (returned error) {
+func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) error {
+	spec, err := o.prepareBackupWorker(ctx, pvc, id, init, state)
+	if err != nil {
+		return err
+	}
+	if _, err := o.kube.CreateWorker(ctx, spec); err != nil {
+		return errors.Join(err, o.cleanupBackupArtifacts(ctx, pvc.Namespace, spec.Identity))
+	}
+	return nil
+}
+
+// prepareBackupWorker keeps backup resource construction in its existing
+// policy owner while allowing the PVC lifecycle reservation to create and
+// wait for the exact worker it authorizes.
+func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) (spec kube.WorkerSpec, returned error) {
 	workerCreated := false
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}
 	defer func() {
 		if returned != nil && !workerCreated {
-			returned = errors.Join(returned, o.cleanupBackupArtifacts(ctx, pvc.Namespace, identity))
+			if cleanupErr := o.cleanupBackupArtifacts(ctx, pvc.Namespace, identity); cleanupErr != nil {
+				returned = blockedAuthorizationError(errors.Join(returned, cleanupErr))
+			}
 		}
 	}()
 	snap, clone := resourceName("snapshot", pvc.Name, id), resourceName("clone", pvc.Name, id)
 	expected, err := kube.BuildManagedVolumeSnapshot(kube.SnapshotSpec{Name: snap, Namespace: pvc.Namespace, Identity: identity, SourcePVCName: pvc.Name, SnapshotClass: state.snapshotClass})
 	if err != nil {
-		return err
+		return kube.WorkerSpec{}, err
 	}
 	if err = o.kube.CreateManagedVolumeSnapshot(ctx, expected, identity); err != nil {
-		return err
+		return kube.WorkerSpec{}, err
 	}
 	if err = o.kube.WaitForManagedVolumeSnapshotReady(ctx, pvc.Namespace, snap, identity, o.pollInterval); err != nil {
-		return err
+		return kube.WorkerSpec{}, err
 	}
 	o.logger.Info("volume snapshot ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "volume_snapshot", snap)
 	cp, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: clone, SourcePVC: pvc, Identity: identity, SnapshotName: snap})
 	if err != nil {
-		return err
+		return kube.WorkerSpec{}, err
 	}
 	if err = o.kube.CreateManagedPVC(ctx, cp, identity); err != nil {
-		return err
+		return kube.WorkerSpec{}, err
 	}
 	if err = o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, clone, identity, o.pollInterval); err != nil {
-		return err
+		return kube.WorkerSpec{}, err
 	}
 	o.logger.Info("clone PVC ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "clone_pvc", clone)
 	verification := ""
@@ -251,23 +268,20 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 		verification = resourceName("verify", pvc.Name, id)
 		verifyPVC, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: verification, SourcePVC: pvc, Identity: identity, Verification: true})
 		if err != nil {
-			return err
+			return kube.WorkerSpec{}, err
 		}
 		if err := o.kube.CreateManagedPVC(ctx, verifyPVC, identity); err != nil {
-			return err
+			return kube.WorkerSpec{}, err
 		}
 		if err := o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, verification, identity, o.pollInterval); err != nil {
-			return err
+			return kube.WorkerSpec{}, err
 		}
 		o.logger.Info("verification PVC ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "verification_pvc", verification)
 	}
 	ref, _ := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
-	_, err = o.kube.CreateWorker(ctx, kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"backup"}, Env: backupWorkerEnv(ref, id, init, verification != "", state.policy, state.pruneDue), ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification})
-	if err == nil {
-		workerCreated = true
-		o.logger.Info("backup worker dispatched", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "job", resourceName("backup", pvc.Name, id), "verification_due", state.verificationDue, "prune_due", state.pruneDue)
-	}
-	return err
+	workerCreated = true
+	spec = kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"backup"}, Env: backupWorkerEnv(ref, id, init, verification != "", state.policy, state.pruneDue), ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification}
+	return spec, nil
 }
 
 func backupWorkerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool, p run.RetentionPolicy, prune bool) []corev1.EnvVar {

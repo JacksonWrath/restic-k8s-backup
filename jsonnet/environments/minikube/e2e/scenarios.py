@@ -1,4 +1,4 @@
-"""The two E2 black-box workflows and the future-scenario dispatcher."""
+"""The four approved black-box workflows and their scenario dispatcher."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from .commands import CommandRunner, Tools
 from .config import HarnessConfig, validate_scenario
 from .diagnostics import Diagnostics
 from .errors import HarnessError
+from .invocation import ExactInvocation, InvocationObservation
 from .infrastructure import (
     COMBINED_IMAGE,
     NFS_CSI_DRIVER,
@@ -50,6 +51,7 @@ SOURCE_SECRET = "restic-repo-passwords"
 SOURCE_SECRET_KEY = "default-password"
 INSPECTOR_SECRET = "e2e-restic-reader"
 NFS_CLAIM = "backup-nfs-pvc"
+MAX_WORKERS = 2
 _SNAPSHOT_ID = re.compile(r"^[0-9a-f]{64}$")
 _RFC3339 = re.compile(
     r"^(?P<second>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
@@ -110,13 +112,90 @@ class StableNFSPair:
     pvc: ResourceReference
 
 
+class WorkerCapacityTracker:
+    """Record only public active Job capacity while one invocation runs."""
+
+    def __init__(self, reads: KubeReads, namespace: str, source_pvcs: Iterable[str], maximum: int) -> None:
+        self.reads = reads
+        self.namespace = namespace
+        self.source_pvcs = frozenset(source_pvcs)
+        self.maximum = maximum
+        self.high_water_mark = 0
+        self.samples = 0
+
+    def observe(self, _invocation: InvocationObservation) -> None:
+        jobs = self.reads.list(
+            "job",
+            namespace=self.namespace,
+            selector=f"{MANAGED_BY}={MANAGED_BY_VALUE},{INSTANCE}={CLUSTER_NAME}",
+        )
+        active = 0
+        for job in jobs:
+            job_labels = labels(job)
+            if job_labels.get(SOURCE_PVC) not in self.source_pvcs:
+                continue
+            status = job.get("status")
+            count = status.get("active", 0) if isinstance(status, dict) else 0
+            if not isinstance(count, int):
+                raise HarnessError("managed worker Job active count was not an integer")
+            if count > 0:
+                active += 1
+        if active > self.maximum:
+            raise HarnessError(f"orchestrator exceeded max-workers: observed {active}, configured {self.maximum}")
+        self.high_water_mark = max(self.high_water_mark, active)
+        self.samples += 1
+
+    def assert_refilled_capacity(self) -> None:
+        if self.samples == 0 or self.high_water_mark != self.maximum:
+            raise HarnessError(
+                "one orchestrator invocation did not fill the configured worker capacity across its work set"
+            )
+
+
+def assert_cronjob_invocation_contract(cronjob: dict[str, Any]) -> None:
+    """Keep the longer finite work-set Job under the documented retry contract."""
+
+    spec = cronjob.get("spec")
+    if not isinstance(spec, dict) or spec.get("concurrencyPolicy") != "Forbid":
+        raise HarnessError("rendered CronJob did not use concurrencyPolicy: Forbid")
+    template = spec.get("jobTemplate")
+    job_spec = template.get("spec") if isinstance(template, dict) else None
+    pod_template = job_spec.get("template") if isinstance(job_spec, dict) else None
+    pod_spec = pod_template.get("spec") if isinstance(pod_template, dict) else None
+    if not isinstance(job_spec, dict) or job_spec.get("backoffLimit") != 0:
+        raise HarnessError("rendered CronJob did not use backoffLimit: 0")
+    if not isinstance(pod_spec, dict) or pod_spec.get("restartPolicy") != "Never":
+        raise HarnessError("rendered CronJob did not use restartPolicy: Never")
+
+
+def assert_cronjob_max_workers(cronjob: dict[str, Any], expected: int) -> None:
+    spec = cronjob.get("spec")
+    template = spec.get("jobTemplate") if isinstance(spec, dict) else None
+    job_spec = template.get("spec") if isinstance(template, dict) else None
+    pod_template = job_spec.get("template") if isinstance(job_spec, dict) else None
+    pod_spec = pod_template.get("spec") if isinstance(pod_template, dict) else None
+    containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
+    if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
+        raise HarnessError("rendered CronJob did not have exactly one orchestrator container")
+    args = containers[0].get("args")
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        raise HarnessError("rendered CronJob did not have string orchestrator arguments")
+    matches = [arg for arg in args if arg.startswith("--max-workers=")]
+    if matches != [f"--max-workers={expected}"]:
+        raise HarnessError(f"rendered CronJob did not configure max-workers={expected}")
+
+
 def managed_selector(
-    identity: ScenarioIdentity, run_id: str | None = None, *, operation: str = "backup"
+    identity: ScenarioIdentity,
+    run_id: str | None = None,
+    *,
+    operation: str = "backup",
+    source_pvc: str | None = None,
 ) -> str:
     pairs = [
         f"{MANAGED_BY}={MANAGED_BY_VALUE}",
         f"{INSTANCE}={CLUSTER_NAME}",
-        f"{SOURCE_PVC}={identity.source_pvc}",
+        f"{SOURCE_PVC}={identity.source_pvc if source_pvc is None else source_pvc}",
         f"{OPERATION}={operation}",
     ]
     if run_id is not None:
@@ -364,18 +443,6 @@ def assert_same_active_run(
     return selected
 
 
-def assert_worker_active_or_just_completed(worker: dict[str, Any], pod: dict[str, Any]) -> None:
-    """Allow the worker to finish during the prompt finite poll, but not fail."""
-
-    phase = pod.get("status", {}).get("phase") if isinstance(pod.get("status"), dict) else None
-    if phase in {"Pending", "Running"}:
-        return
-    status = worker.get("status")
-    if phase == "Succeeded" and isinstance(status, dict) and status.get("succeeded", 0) >= 1:
-        return
-    raise HarnessError("ordinary poll did not retain an active or successfully completed backup worker")
-
-
 def assert_restore_worker_relationship(worker: dict[str, Any], identity: ScenarioIdentity) -> None:
     """Check only the documented restore operation and its public PVC relationships."""
 
@@ -452,12 +519,14 @@ class BackupScenario:
         name: str,
         *,
         payload_mebibytes: int,
+        additional_source_pvcs: tuple[str, ...] = (),
         render_environment_name: str | None = None,
         infrastructure: InfrastructureSmoke | None = None,
     ) -> None:
         self.config = config
         self.identity = ScenarioIdentity.create(name)
         self.payload_mebibytes = payload_mebibytes
+        self.additional_source_pvcs = additional_source_pvcs
         self.runner = CommandRunner()
         self.tools = Tools(self.runner, config.profile)
         self.reads = KubeReads(self.tools)
@@ -484,6 +553,9 @@ class BackupScenario:
             self.infrastructure.prepare_for_scenario()
         self.manifest = self.tools.render(self.render_environment, self.config.image_tag)
         self.tools.apply_rendered(self.manifest)
+        assert_cronjob_invocation_contract(
+            self.reads.get("cronjob", CRONJOB_NAME, CONTROLLER_NAMESPACE)
+        )
         self._apply_source_fixture()
         scenario()
 
@@ -506,7 +578,8 @@ class BackupScenario:
             "-",
             input_text=json.dumps({"apiVersion": "v1", "kind": "List", "items": self._source_resources()}),
         )
-        self._wait_for_pvc(self.identity.source_pvc)
+        for source_pvc in self.source_pvc_names():
+            self._wait_for_pvc(source_pvc)
         self._wait_for_ready_pod(self._writer_pod_name())
         self.tools.kubectl(
             "exec",
@@ -524,25 +597,19 @@ class BackupScenario:
             "delete", "pod", self._writer_pod_name(), "--namespace", self.identity.namespace, "--wait=true"
         )
 
-    def initial_backup_run(self) -> str:
-        # First finite wake creates the documented read-only inspection.  The
-        # next wake consumes it and accepts the new current run.
-        self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
-        return self._poll_until_current_run()
+    def source_pvc_names(self) -> tuple[str, ...]:
+        return (self.identity.source_pvc, *self.additional_source_pvcs)
 
-    def _poll_until_current_run(self) -> str:
-        while True:
-            pvc = self.source_pvc()
-            annotations = self.annotations(pvc)
-            run_id = annotations.get(CURRENT_RUN)
-            if run_id is not None:
-                if not isinstance(run_id, str) or not run_id:
-                    raise HarnessError("source PVC current-run was not a non-empty string")
-                return run_id
-            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+    def assert_max_workers(self, expected: int) -> None:
+        assert_cronjob_max_workers(
+            self.reads.get("cronjob", CRONJOB_NAME, CONTROLLER_NAMESPACE), expected
+        )
 
     def source_pvc(self) -> dict[str, Any]:
         return self.reads.get("pvc", self.identity.source_pvc, self.identity.namespace)
+
+    def source_pvc_by_name(self, name: str) -> dict[str, Any]:
+        return self.reads.get("pvc", name, self.identity.namespace)
 
     @staticmethod
     def annotations(pvc: dict[str, Any]) -> dict[str, str]:
@@ -623,33 +690,83 @@ class BackupScenario:
             pod=pod_reference,
         )
 
-    def assert_prompt_poll_did_not_duplicate(self, run_id: str, observed: ObservedBackupRun) -> None:
-        self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
-        current = self.annotations(self.source_pvc()).get(CURRENT_RUN)
-        if current != run_id:
-            raise HarnessError("ordinary poll did not retain the same source PVC current-run")
-        jobs = self.reads.list("job", namespace=self.identity.namespace, selector=managed_selector(self.identity))
-        worker = assert_same_active_run(jobs, run_id, observed.worker.uid)
-        pod = exactly_one(
-            self.reads.list("pod", namespace=self.identity.namespace, selector=f"job-name={metadata_value(worker, 'name', 'active backup Job')}"),
-            "Pod for the exact active backup Job",
-        )
-        if resource_reference(pod, "Pod for the exact active backup Job") != observed.pod:
-            raise HarnessError("ordinary poll replaced the active backup Pod")
-        assert_worker_active_or_just_completed(worker, pod)
+    def wait_for_active_path(
+        self,
+        invocation: ExactInvocation,
+        *,
+        expect_verification: bool = False,
+        on_observation: Callable[[InvocationObservation], None] | None = None,
+    ) -> tuple[str, ObservedBackupRun]:
+        """Observe one public backup data path while this exact Job remains live."""
 
-    def poll_until_projected(self, run_id: str) -> dict[str, Any]:
-        """Drive recovery solely with serial CronJob-derived finite polls."""
+        def observed(_invocation: InvocationObservation) -> tuple[str, ObservedBackupRun] | None:
+            run_id = self.annotations(self.source_pvc()).get(CURRENT_RUN)
+            if not isinstance(run_id, str) or not run_id:
+                return None
+            selector = managed_selector(self.identity, run_id)
+            snapshots = self.reads.list("volumesnapshot", namespace=self.identity.namespace, selector=selector)
+            if len(snapshots) != 1:
+                return None
+            snapshot_status = snapshots[0].get("status")
+            if not isinstance(snapshot_status, dict) or snapshot_status.get("readyToUse") is not True:
+                return None
+            expected_temporary_pvcs = 2 if expect_verification else 1
+            if len(self.reads.list("pvc", namespace=self.identity.namespace, selector=selector)) != expected_temporary_pvcs:
+                return None
+            jobs = self.reads.list("job", namespace=self.identity.namespace, selector=selector)
+            if len(jobs) != 1:
+                return None
+            status = jobs[0].get("status")
+            if not isinstance(status, dict) or not isinstance(status.get("active"), int) or status["active"] < 1:
+                return None
+            worker_name = metadata_value(jobs[0], "name", "managed backup Job for the current run")
+            if len(self.reads.list("pod", namespace=self.identity.namespace, selector=f"job-name={worker_name}")) != 1:
+                return None
+            return run_id, self.observe_active_path(run_id, expect_verification=expect_verification)
 
-        while True:
-            pvc = self.source_pvc()
-            annotations = self.annotations(pvc)
-            if annotations.get(LAST_BACKUP_RUN) == run_id:
-                completed = annotations.get(LAST_BACKUP_COMPLETED_AT)
-                if not completed:
-                    raise HarnessError("backup milestone had a run without a completion time")
-                return pvc
-            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        return invocation.wait_for(observed, on_observation=on_observation)
+
+    def assert_exact_worker_reattached(
+        self, invocation: ExactInvocation, run_id: str, observed: ObservedBackupRun
+    ) -> None:
+        """Require the replacement invocation to see the original child identity."""
+
+        def reattached(_invocation: InvocationObservation) -> bool | None:
+            jobs = self.reads.list("job", namespace=self.identity.namespace, selector=managed_selector(self.identity, run_id))
+            if not jobs:
+                return None
+            worker = assert_same_active_run(jobs, run_id, observed.worker.uid)
+            pods = self.reads.list(
+                "pod",
+                namespace=self.identity.namespace,
+                selector=f"job-name={metadata_value(worker, 'name', 'active backup Job')}",
+            )
+            pod = exactly_one(pods, "Pod for the exact reattached backup Job")
+            if resource_reference(pod, "Pod for the exact reattached backup Job") != observed.pod:
+                raise HarnessError("replacement invocation did not reattach the exact backup Pod")
+            return True
+
+        invocation.wait_for(reattached)
+
+    def assert_all_backup_results_projected(self) -> dict[str, str]:
+        """Every captured source must be terminal after one successful invocation."""
+
+        runs: dict[str, str] = {}
+        for name in self.source_pvc_names():
+            annotations = self.annotations(self.source_pvc_by_name(name))
+            run_id = annotations.get(LAST_BACKUP_RUN)
+            completed = annotations.get(LAST_BACKUP_COMPLETED_AT)
+            if not isinstance(run_id, str) or not run_id or not isinstance(completed, str) or not completed:
+                raise HarnessError(f"source PVC {name} did not receive a backup milestone in the invocation")
+            if annotations.get(CURRENT_RUN):
+                raise HarnessError(f"source PVC {name} retained current-run after invocation completion")
+            canonical_snapshot_time(completed)
+            runs[name] = run_id
+        return runs
+
+    def assert_force_backup_consumed(self) -> None:
+        if FORCE_BACKUP in self.annotations(self.source_pvc()):
+            raise HarnessError("force-backup remained after the forced invocation completed")
 
     def snapshots(self) -> list[dict[str, Any]]:
         self._ensure_inspector()
@@ -718,6 +835,14 @@ class BackupScenario:
             "exact consumed backup Pod",
         )
 
+    def assert_all_safely_resolved_work_cleaned(self) -> None:
+        for source_pvc in self.source_pvc_names():
+            selector = managed_selector(self.identity, source_pvc=source_pvc)
+            for kind in ("job", "pod", "pvc", "volumesnapshot"):
+                resources = self.reads.list(kind, namespace=self.identity.namespace, selector=selector)
+                if resources:
+                    raise HarnessError(f"safely resolved {kind} resources remained for source PVC {source_pvc}")
+
     def assert_not_due_noop(self, prior_pvc: dict[str, Any], prior_snapshots: list[dict[str, Any]]) -> None:
         prior_annotations = self.annotations(prior_pvc)
         prior_run = prior_annotations.get(LAST_BACKUP_RUN)
@@ -744,7 +869,7 @@ class BackupScenario:
         if current_ids != prior_ids:
             raise HarnessError("ordinary not-due poll changed the repository snapshot set")
 
-    def force_backup(self) -> str:
+    def request_force_backup(self) -> None:
         self.tools.kubectl(
             "annotate",
             "pvc",
@@ -754,10 +879,8 @@ class BackupScenario:
             f"{FORCE_BACKUP}=true",
             "--overwrite",
         )
-        run_id = self._poll_until_current_run()
-        if FORCE_BACKUP in self.annotations(self.source_pvc()):
-            raise HarnessError("force-backup remained after the forced run was accepted")
-        return run_id
+        if self.annotations(self.source_pvc()).get(FORCE_BACKUP) != "true":
+            raise HarnessError("force-backup request was not recorded on the source PVC")
 
     def recreate_empty_source_for_restore(self, snapshot_id: str) -> None:
         if not _SNAPSHOT_ID.fullmatch(snapshot_id):
@@ -792,58 +915,21 @@ class BackupScenario:
         if not isinstance(args, list) or "--restore-only" not in args:
             raise HarnessError("rendered CronJob did not use the supported restore-only mode")
 
-    def poll_until_restore_worker(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        while True:
-            operation_jobs = self.reads.list(
-                "job", namespace=self.identity.namespace, selector=managed_selector(self.identity, operation="restore")
-            )
-            workers = restore_workers_mounting_target(operation_jobs, self.identity)
-            if workers:
-                worker = exactly_one(workers, "target-mounting managed Restore Job")
-                assert_restore_worker_relationship(worker, self.identity)
-                worker_name = metadata_value(worker, "name", "managed Restore Job")
-                pod = exactly_one(
-                    self.reads.list("pod", namespace=self.identity.namespace, selector=f"job-name={worker_name}"),
-                    "Pod for the exact Restore Job",
-                )
-                return worker, pod
-            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
-
-    def wait_for_restore_terminal_success(self, worker: dict[str, Any], pod: dict[str, Any]) -> None:
+    def maybe_restore_worker(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        operation_jobs = self.reads.list(
+            "job", namespace=self.identity.namespace, selector=managed_selector(self.identity, operation="restore")
+        )
+        workers = restore_workers_mounting_target(operation_jobs, self.identity)
+        if not workers:
+            return None
+        worker = exactly_one(workers, "target-mounting managed Restore Job")
+        assert_restore_worker_relationship(worker, self.identity)
         worker_name = metadata_value(worker, "name", "managed Restore Job")
-        worker_uid = metadata_value(worker, "uid", "managed Restore Job")
-        pod_name = metadata_value(pod, "name", "Pod for the exact Restore Job")
-        pod_uid = metadata_value(pod, "uid", "Pod for the exact Restore Job")
-        while True:
-            current_worker = self.reads.get("job", worker_name, self.identity.namespace)
-            current_pod = self.reads.get("pod", pod_name, self.identity.namespace)
-            if metadata_value(current_worker, "uid", "managed Restore Job") != worker_uid:
-                raise HarnessError("Restore Job was replaced before its result was consumed")
-            if metadata_value(current_pod, "uid", "Pod for the exact Restore Job") != pod_uid:
-                raise HarnessError("Restore Job Pod was replaced before its result was consumed")
-            worker_status = current_worker.get("status")
-            pod_status = current_pod.get("status")
-            succeeded = worker_status.get("succeeded", 0) if isinstance(worker_status, dict) else 0
-            phase = pod_status.get("phase") if isinstance(pod_status, dict) else None
-            if succeeded >= 1 and phase == "Succeeded":
-                return
-            if (isinstance(worker_status, dict) and worker_status.get("failed", 0) > 0) or phase == "Failed":
-                raise HarnessError("Restore Job failed before its result could be projected")
-            time.sleep(1)
-
-    def poll_until_restore_projected(self, snapshot_id: str) -> dict[str, Any]:
-        while True:
-            pvc = self.source_pvc()
-            annotations = self.annotations(pvc)
-            if annotations.get(LAST_RESTORE_SNAPSHOT) == snapshot_id:
-                completed = annotations.get(LAST_RESTORE_COMPLETED_AT)
-                if not completed:
-                    raise HarnessError("restore milestone had a snapshot without a completion time")
-                canonical_snapshot_time(completed)
-                if RESTORE_SNAPSHOT in annotations:
-                    raise HarnessError("matching successful restore did not clear the snapshot override")
-                return pvc
-            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        pods = self.reads.list("pod", namespace=self.identity.namespace, selector=f"job-name={worker_name}")
+        if not pods:
+            return None
+        pod = exactly_one(pods, "Pod for the exact Restore Job")
+        return worker, pod
 
     def assert_consumed_restore_worker(self, worker: dict[str, Any], pod: dict[str, Any]) -> None:
         # A later ordinary restore-only poll can create a new read-only
@@ -911,12 +997,18 @@ class BackupScenario:
             {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": self.identity.namespace}},
             {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": INSPECTOR_SECRET, "namespace": self.identity.namespace}, "type": "Opaque", "stringData": {"password": "minikube-local-test-secret"}},
             self._empty_source_pvc_resource(),
+            *(self._empty_source_pvc_resource_for(name) for name in self.additional_source_pvcs),
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": self._writer_pod_name(), "namespace": self.identity.namespace, "labels": {"e2e.restic.io/fixture": "source-writer"}}, "spec": {"restartPolicy": "Never", "containers": [{"name": "writer", "image": COMBINED_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["/bin/sh", "-ec", "sleep 3600"], "volumeMounts": [{"name": "source", "mountPath": "/data"}]}], "volumes": [{"name": "source", "persistentVolumeClaim": {"claimName": self.identity.source_pvc}}]}},
         ]
 
     def _empty_source_pvc_resource(self, annotations: dict[str, str] | None = None) -> dict[str, Any]:
+        return self._empty_source_pvc_resource_for(self.identity.source_pvc, annotations)
+
+    def _empty_source_pvc_resource_for(
+        self, name: str, annotations: dict[str, str] | None = None
+    ) -> dict[str, Any]:
         metadata: dict[str, Any] = {
-            "name": self.identity.source_pvc,
+            "name": name,
             "namespace": self.identity.namespace,
             "labels": {ENABLED: "true"},
         }
@@ -1014,23 +1106,6 @@ class CleanupIsolationScenario(BackupScenario):
     def _apply_source_fixture(self) -> None:
         super()._apply_source_fixture()
         self._wait_for_pvc(self.invalid_pvc_name)
-
-    def initial_backup_run_while_invalid_sibling_fails(self) -> str:
-        self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
-        while True:
-            run_id = self.annotations(self.source_pvc()).get(CURRENT_RUN)
-            if run_id is not None:
-                if not run_id:
-                    raise HarnessError("valid source PVC current-run was empty")
-                return run_id
-            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
-
-    def poll_until_projected_while_invalid_sibling_fails(self, run_id: str) -> dict[str, Any]:
-        while True:
-            pvc = self.source_pvc()
-            if self.annotations(pvc).get(LAST_BACKUP_RUN) == run_id:
-                return pvc
-            self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
 
     def observed_stable_nfs_pair(self) -> StableNFSPair:
         pv = self.reads.get("pv", self.identity.nfs_pv_name)
@@ -1234,24 +1309,41 @@ def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke
         config,
         "backup-scheduling",
         payload_mebibytes=192,
+        additional_source_pvcs=("backup-scheduling-extra-a", "backup-scheduling-extra-b"),
         infrastructure=infrastructure,
     )
 
     def exercise() -> None:
-        first_run = scenario.initial_backup_run()
-        first_resources = scenario.observe_active_path(first_run)
-        first_pvc = scenario.poll_until_projected(first_run)
+        scenario.assert_max_workers(MAX_WORKERS)
+        first_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        capacity = WorkerCapacityTracker(
+            scenario.reads, scenario.identity.namespace, scenario.source_pvc_names(), MAX_WORKERS
+        )
+        first_run, first_resources = scenario.wait_for_active_path(
+            first_invocation, on_observation=capacity.observe
+        )
+        first_invocation.wait_for_terminal(on_observation=capacity.observe)
+        capacity.assert_refilled_capacity()
+        projected_runs = scenario.assert_all_backup_results_projected()
+        if len(set(projected_runs.values())) != len(projected_runs):
+            raise HarnessError("one invocation did not give each due PVC its own exact backup run")
+        first_pvc = scenario.source_pvc()
         first_snapshot = scenario.assert_projected_snapshot(first_run, first_pvc)
         scenario.assert_consumed_worker_and_temporary_cleanup(first_run, first_resources)
+        scenario.assert_all_safely_resolved_work_cleaned()
         first_snapshots = scenario.snapshots()
         if complete_snapshots(first_snapshots, scenario.identity) != [first_snapshot]:
             raise HarnessError("fresh backup did not produce exactly one complete Restic snapshot")
         scenario.assert_not_due_noop(first_pvc, first_snapshots)
-        forced_run = scenario.force_backup()
-        forced_resources = scenario.observe_active_path(forced_run)
-        forced_pvc = scenario.poll_until_projected(forced_run)
+        scenario.request_force_backup()
+        scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        scenario.assert_force_backup_consumed()
+        forced_pvc = scenario.source_pvc()
+        forced_run = scenario.annotations(forced_pvc).get(LAST_BACKUP_RUN)
+        if not isinstance(forced_run, str) or not forced_run or forced_run == first_run:
+            raise HarnessError("forced invocation did not project one distinct backup run")
         forced_snapshot = scenario.assert_projected_snapshot(forced_run, forced_pvc)
-        scenario.assert_consumed_worker_and_temporary_cleanup(forced_run, forced_resources)
+        scenario.assert_all_safely_resolved_work_cleaned()
         completed = complete_snapshots(scenario.snapshots(), scenario.identity)
         completed_ids = {snapshot.get("id") for snapshot in completed}
         if len(completed) != 2 or {first_snapshot.get("id"), forced_snapshot.get("id")} != completed_ids:
@@ -1269,10 +1361,15 @@ def interrupted_recovery(config: HarnessConfig, infrastructure: InfrastructureSm
     )
 
     def exercise() -> None:
-        run_id = scenario.initial_backup_run()
-        resources = scenario.observe_active_path(run_id)
-        scenario.assert_prompt_poll_did_not_duplicate(run_id, resources)
-        projected = scenario.poll_until_projected(run_id)
+        interrupted = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        run_id, resources = scenario.wait_for_active_path(interrupted)
+        interrupted.interrupt()
+        replacement = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        scenario.assert_exact_worker_reattached(replacement, run_id, resources)
+        replacement.wait_for_terminal()
+        projected = scenario.source_pvc()
+        if scenario.annotations(projected).get(LAST_BACKUP_RUN) != run_id:
+            raise HarnessError("replacement invocation did not project the interrupted exact backup run")
         scenario.assert_projected_snapshot(run_id, projected)
         scenario.assert_consumed_worker_and_temporary_cleanup(run_id, resources)
         scenario.assert_not_due_noop(projected, scenario.snapshots())
@@ -1290,9 +1387,14 @@ def verification_restore(config: HarnessConfig, infrastructure: InfrastructureSm
     )
 
     def exercise() -> None:
-        backup_run = scenario.initial_backup_run()
-        backup_resources = scenario.observe_active_path(backup_run, expect_verification=True)
-        projected_backup = scenario.poll_until_projected(backup_run)
+        backup_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        backup_run, backup_resources = scenario.wait_for_active_path(
+            backup_invocation, expect_verification=True
+        )
+        backup_invocation.wait_for_terminal()
+        projected_backup = scenario.source_pvc()
+        if scenario.annotations(projected_backup).get(LAST_BACKUP_RUN) != backup_run:
+            raise HarnessError("one normal invocation did not project its verification backup result")
         backup_snapshot = scenario.assert_projected_snapshot(backup_run, projected_backup)
         scenario.assert_verification_projected(backup_run, projected_backup, backup_snapshot)
         scenario.assert_consumed_worker_and_temporary_cleanup(backup_run, backup_resources)
@@ -1302,11 +1404,16 @@ def verification_restore(config: HarnessConfig, infrastructure: InfrastructureSm
             raise HarnessError("verified backup did not provide a full snapshot ID for explicit restore")
         scenario.recreate_empty_source_for_restore(snapshot_id)
         scenario.deploy_restore_only_render()
-        restore_worker, restore_pod = scenario.poll_until_restore_worker()
-        scenario.wait_for_restore_terminal_success(restore_worker, restore_pod)
-        projected_restore = scenario.poll_until_restore_projected(snapshot_id)
+        restore_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        restore_worker, restore_pod = restore_invocation.wait_for(
+            lambda _invocation: scenario.maybe_restore_worker()
+        )
+        restore_invocation.wait_for_terminal()
+        projected_restore = scenario.source_pvc()
         if scenario.annotations(projected_restore).get(LAST_RESTORE_SNAPSHOT) != snapshot_id:
-            raise HarnessError("source PVC restore milestone did not record the exact verified snapshot ID")
+            raise HarnessError("one restore-only invocation did not project the exact verified snapshot ID")
+        if RESTORE_SNAPSHOT in scenario.annotations(projected_restore):
+            raise HarnessError("one restore-only invocation did not clear the exact restore override")
         scenario.assert_consumed_restore_worker(restore_worker, restore_pod)
         scenario.assert_restored_tree()
 
@@ -1320,10 +1427,13 @@ def cleanup_isolation(config: HarnessConfig, infrastructure: InfrastructureSmoke
         # The invalid sibling remains enabled throughout the first backup.  The
         # finite orchestrator invocation must report failure, while the valid
         # PVC independently reaches its durable public milestone.
-        run_id = scenario.initial_backup_run_while_invalid_sibling_fails()
+        failing_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        run_id, observed_path = scenario.wait_for_active_path(failing_invocation)
         observed_pair = scenario.observed_stable_nfs_pair()
-        observed_path = scenario.observe_active_path(run_id)
-        projected = scenario.poll_until_projected_while_invalid_sibling_fails(run_id)
+        failing_invocation.wait_for_terminal(expect_success=False)
+        projected = scenario.source_pvc()
+        if scenario.annotations(projected).get(LAST_BACKUP_RUN) != run_id:
+            raise HarnessError("expected-failing invocation did not drain the independent valid PVC")
         snapshot = scenario.assert_projected_snapshot(run_id, projected)
         scenario.assert_consumed_worker_and_temporary_cleanup(run_id, observed_path)
         snapshot_id = snapshot.get("id")

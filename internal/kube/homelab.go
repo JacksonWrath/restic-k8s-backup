@@ -212,6 +212,27 @@ type inventoriedManagedJob struct {
 }
 
 func (c *Client) ListManagedWork(ctx context.Context, namespace string, selector WorkerSelector) (ManagedWorkInventory, error) {
+	result, err := c.listManagedWorkOnce(ctx, namespace, selector)
+	if _, refresh := err.(*managedInventoryRefreshError); !refresh {
+		return result, err
+	}
+	result, err = c.listManagedWorkOnce(ctx, namespace, selector)
+	if refresh, ok := err.(*managedInventoryRefreshError); ok {
+		return ManagedWorkInventory{}, refresh.err
+	}
+	return result, err
+}
+
+// managedInventoryRefreshError identifies the one cross-resource observation
+// window that can be resolved by immediately repeating the exact inventory:
+// a managed Pod can appear after the Job list but before the Pod list. A
+// second mismatch is durable uncertainty and is returned to the caller.
+type managedInventoryRefreshError struct{ err error }
+
+func (e *managedInventoryRefreshError) Error() string { return e.err.Error() }
+func (e *managedInventoryRefreshError) Unwrap() error { return e.err }
+
+func (c *Client) listManagedWorkOnce(ctx context.Context, namespace string, selector WorkerSelector) (ManagedWorkInventory, error) {
 	if _, err := StableMetadata(selector.Instance); err != nil {
 		return ManagedWorkInventory{}, err
 	}
@@ -312,7 +333,7 @@ func (c *Client) validateActiveManagedWorkPods(ctx context.Context, namespace st
 		}
 		job, found := byUID[owner.UID]
 		if !found || job.name != owner.Name {
-			return fmt.Errorf("active managed Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)
+			return &managedInventoryRefreshError{err: fmt.Errorf("active managed Pod %s/%s is not controlled by an inventoried exact Job UID", pod.Namespace, pod.Name)}
 		}
 		if job.identity != identity {
 			return fmt.Errorf("active managed %s Pod %s/%s identity does not match its controlling Job", job.kind, pod.Namespace, pod.Name)
@@ -383,26 +404,14 @@ func (c *Client) ObserveManagedWorker(ctx context.Context, namespace, name strin
 }
 
 func (c *Client) exactWorkerPod(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
-	if job.UID == "" {
-		return nil, fmt.Errorf("worker Job %s/%s has no UID", job.Namespace, job.Name)
-	}
-	pods, err := c.typed.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
+	pod, err := c.exactWorkerPodOrNone(ctx, job)
 	if err != nil {
-		return nil, fmt.Errorf("list Pods for worker Job %s/%s: %w", job.Namespace, job.Name, err)
+		return nil, err
 	}
-	matched := make([]*corev1.Pod, 0, 1)
-	for index := range pods.Items {
-		pod := &pods.Items[index]
-		controller := metav1.GetControllerOf(pod)
-		if controller == nil || controller.Kind != "Job" || controller.Name != job.Name || controller.UID != job.UID {
-			return nil, fmt.Errorf("Pod %s/%s selected for worker Job %s has an uncertain controller", pod.Namespace, pod.Name, job.Name)
-		}
-		matched = append(matched, pod)
+	if pod == nil {
+		return nil, fmt.Errorf("worker Job %s/%s UID %q has 0 controlled Pods; exactly one is required for observation", job.Namespace, job.Name, job.UID)
 	}
-	if len(matched) != 1 {
-		return nil, fmt.Errorf("worker Job %s/%s UID %q has %d controlled Pods; exactly one is required for observation", job.Namespace, job.Name, job.UID, len(matched))
-	}
-	return matched[0].DeepCopy(), nil
+	return pod, nil
 }
 
 // WorkerResult decodes the bounded structured termination message emitted by
@@ -487,7 +496,7 @@ func BuildWorkerJob(spec WorkerSpec) (*batchv1.Job, error) {
 		BackoffLimit: &backoff, ActiveDeadlineSeconds: &seconds,
 		Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: copyManagedLabels(metadata.Labels)}, Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever, Volumes: volumes,
-			Containers: []corev1.Container{{Name: WorkerContainerName, Image: spec.Image, Args: append([]string(nil), spec.Args...), Env: env, VolumeMounts: mounts, TerminationMessagePath: run.TerminationLogPath, TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}},
+			Containers: []corev1.Container{{Name: WorkerContainerName, Image: spec.Image, ImagePullPolicy: corev1.PullIfNotPresent, Args: append([]string(nil), spec.Args...), Env: env, VolumeMounts: mounts, TerminationMessagePath: run.TerminationLogPath, TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}},
 		}},
 	}}
 	return job, nil
@@ -546,8 +555,8 @@ func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Jo
 	if err := validateManagedObject(existing, spec.Identity.Instance, &spec.Identity); err != nil {
 		return nil, fmt.Errorf("worker Job collision %s/%s was left untouched: %w", spec.Namespace, spec.Name, err)
 	}
-	if !apiequality.Semantic.DeepEqual(existing.Spec, expected.Spec) {
-		return nil, fmt.Errorf("managed worker Job %s/%s has incompatible immutable configuration and was left untouched", spec.Namespace, spec.Name)
+	if err := validateWorkerJobCompatibility(existing, expected); err != nil {
+		return nil, fmt.Errorf("managed worker Job %s/%s has incompatible immutable configuration and was left untouched: %w", spec.Namespace, spec.Name, err)
 	}
 	return existing, nil
 }
