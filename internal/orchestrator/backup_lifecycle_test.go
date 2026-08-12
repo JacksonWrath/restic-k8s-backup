@@ -14,6 +14,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -108,6 +109,19 @@ func TestBackupPreparationPassesIndependentDueValues(t *testing.T) {
 			state := backupState{snapshotClass: "snap", policy: run.RetentionPolicy{KeepDaily: 3, KeepWeekly: 2}, verificationDue: tc.verification, pruneDue: tc.prune}
 			if err := o.createBackup(context.Background(), pvc, id, false, state); err != nil {
 				t.Fatal(err)
+			}
+			for _, name := range []string{resourceName("clone", "data", id), resourceName("verify", "data", id)} {
+				claim, err := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), name, metav1.GetOptions{})
+				if err != nil {
+					if !tc.verification && strings.HasPrefix(name, "verify-") {
+						continue
+					}
+					t.Fatal(err)
+				}
+				got := claim.Spec.Resources.Requests[corev1.ResourceStorage]
+				if want := apiresource.MustParse("10Gi"); got.Cmp(want) != 0 {
+					t.Fatalf("%s storage request = %s, want snapshot restoreSize %s", name, got.String(), want.String())
+				}
 			}
 			job, err := client.BatchV1().Jobs("apps").Get(context.Background(), resourceName("backup", "data", id), metav1.GetOptions{})
 			if err != nil {
@@ -662,6 +676,9 @@ func markSnapshotsReady(dynamic *dynamicfake.FakeDynamicClient) {
 		if err := unstructured.SetNestedField(snapshot.Object, true, "status", "readyToUse"); err != nil {
 			return true, nil, err
 		}
+		if err := unstructured.SetNestedField(snapshot.Object, "10Gi", "status", "restoreSize"); err != nil {
+			return true, nil, err
+		}
 		return false, nil, nil
 	})
 }
@@ -700,10 +717,17 @@ func seedBackupArtifacts(t *testing.T, client *fake.Clientset, dynamic *dynamicf
 	if err := unstructured.SetNestedField(snapshot.Object, true, "status", "readyToUse"); err != nil {
 		t.Fatal(err)
 	}
+	storageCapacity := source.Status.Capacity[corev1.ResourceStorage]
+	if storageCapacity.Sign() <= 0 {
+		storageCapacity = apiresource.MustParse("10Gi")
+	}
+	if err := unstructured.SetNestedField(snapshot.Object, storageCapacity.String(), "status", "restoreSize"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := dynamic.Resource(testSnapshotGVR).Namespace(source.Namespace).Create(context.Background(), snapshot, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	clone, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: resourceName("clone", source.Name, id), SourcePVC: source, Identity: identity, SnapshotName: snapshot.GetName()})
+	clone, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: resourceName("clone", source.Name, id), SourcePVC: source, Identity: identity, StorageCapacity: storageCapacity, SnapshotName: snapshot.GetName()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +736,7 @@ func seedBackupArtifacts(t *testing.T, client *fake.Clientset, dynamic *dynamicf
 		t.Fatal(err)
 	}
 	if verification {
-		verify, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: resourceName("verify", source.Name, id), SourcePVC: source, Identity: identity, Verification: true})
+		verify, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: resourceName("verify", source.Name, id), SourcePVC: source, Identity: identity, StorageCapacity: storageCapacity, Verification: true})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -691,11 +691,12 @@ func (c *Client) CreateManagedVolumeSnapshot(ctx context.Context, expected *unst
 }
 
 type ManagedPVCSpec struct {
-	Name         string
-	SourcePVC    *corev1.PersistentVolumeClaim
-	Identity     ManagedIdentity
-	SnapshotName string
-	Verification bool
+	Name            string
+	SourcePVC       *corev1.PersistentVolumeClaim
+	Identity        ManagedIdentity
+	StorageCapacity apiresource.Quantity
+	SnapshotName    string
+	Verification    bool
 }
 
 func BuildManagedPVC(spec ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error) {
@@ -711,6 +712,9 @@ func BuildManagedPVC(spec ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error)
 	if spec.Verification == (spec.SnapshotName != "") {
 		return nil, fmt.Errorf("clone requires a snapshot and verification PVC must not have one")
 	}
+	if spec.StorageCapacity.Sign() <= 0 {
+		return nil, fmt.Errorf("managed clone or verification PVC storage capacity must be positive")
+	}
 	metadata, err := spec.Identity.metadata()
 	if err != nil {
 		return nil, err
@@ -719,7 +723,8 @@ func BuildManagedPVC(spec ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error)
 	if spec.SourcePVC.Spec.VolumeMode != nil {
 		mode = *spec.SourcePVC.Spec.VolumeMode
 	}
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metadata.objectMeta(spec.Name, spec.SourcePVC.Namespace), Spec: corev1.PersistentVolumeClaimSpec{AccessModes: slices.Clone(spec.SourcePVC.Spec.AccessModes), Resources: *spec.SourcePVC.Spec.Resources.DeepCopy(), VolumeMode: &mode}}
+	capacity := spec.StorageCapacity.DeepCopy()
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metadata.objectMeta(spec.Name, spec.SourcePVC.Namespace), Spec: corev1.PersistentVolumeClaimSpec{AccessModes: slices.Clone(spec.SourcePVC.Spec.AccessModes), Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: capacity}}, VolumeMode: &mode}}
 	if spec.SourcePVC.Spec.StorageClassName != nil {
 		value := *spec.SourcePVC.Spec.StorageClassName
 		pvc.Spec.StorageClassName = &value

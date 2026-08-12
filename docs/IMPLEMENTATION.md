@@ -121,8 +121,13 @@ baseline is refused; use restore-only mode instead. The application never
 adopts a repository or automatically restores a PVC.
 
 For an accepted run, the orchestrator records `current-run`, creates a CSI
-snapshot and read-only clone, and creates an empty verification PVC only when
-verification is due. One serial worker then:
+snapshot, and waits for it to become ready. It sizes the read-only clone from
+the first positive value among the snapshot's `status.restoreSize`, the exact
+bound source PV's `spec.capacity.storage`, and the source PVC's
+`status.capacity.storage`. It does not use the source PVC request. If no source
+provides a positive capacity, preparation fails. An empty verification PVC is
+created with the same resolved capacity only when verification is due. One
+serial worker then:
 
 1. opens or initializes the exact per-PVC repository;
 2. removes stale Restic locks and exact abandoned candidates after the

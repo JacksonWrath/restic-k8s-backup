@@ -319,11 +319,20 @@ removes `backup.restic.io/force-backup` when a forced run is accepted, so a
 crash cannot lose the requested work or consume it twice.
 
 The orchestrator creates a CSI VolumeSnapshot of the source PVC and waits for
-it to become ready. It then creates a temporary PVC from that snapshot and
-mounts the clone read-only in the worker.
+it to become ready. It resolves the temporary PVC capacity from the first
+positive value in this order: the ready VolumeSnapshot's
+`status.restoreSize`, the exact bound source PV's `spec.capacity.storage`, and
+the source PVC's `status.capacity.storage`. Missing and non-positive values
+fall through to the next source. If none is positive, preparation fails. The
+source PVC's requested storage is never used because it is only a requested
+minimum and the provisioner may have rounded the actual volume above it.
+
+The orchestrator creates a temporary PVC from the snapshot with that resolved
+capacity and mounts the clone read-only in the worker.
 
 When verification is due, the orchestrator also creates an empty temporary
-verification PVC with sufficient capacity. The worker mounts it read-write.
+verification PVC with the same resolved capacity. The worker mounts it
+read-write.
 
 Failures before worker creation cause the run's temporary resources to be
 cleaned and the PVC to be retried from the beginning on the next opportunity.
@@ -702,6 +711,9 @@ Local tests must cover:
 - Repository paths and tag parsing.
 - Restic exit statuses 0, 1, and 3.
 - Snapshot ID changes after tag updates.
+- Temporary clone and verification PVC capacity precedence across snapshot
+  restore size, bound PV capacity, and PVC status capacity, including refusal
+  when no positive value exists.
 - Abandoned candidate cleanup and explicit complete-parent selection.
 - Backup success with verification or maintenance failure.
 - Verification due, not due, success, and failure, including suppression and

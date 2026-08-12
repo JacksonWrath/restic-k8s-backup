@@ -27,8 +27,9 @@ The local suite covers final configuration and flags; repository paths and
 tags; full snapshot-ID validation; bounded read-only inspection; worker results
 and exact snapshot completion times; normal backup, verification, retention,
 and prune outcomes; restore-only safety; one-shot annotations; active-work
-capacity and slot reuse; fixed-work-set terminal projection; Kubernetes
-ownership checks; NFS validation; and explicit managed-resource cleanup.
+capacity and slot reuse; snapshot, PV, and PVC-status precedence for temporary
+PVC sizing; fixed-work-set terminal projection; Kubernetes ownership checks;
+NFS validation; and explicit managed-resource cleanup.
 
 Focused orchestrator coverage for the invocation work-set change must prove:
 

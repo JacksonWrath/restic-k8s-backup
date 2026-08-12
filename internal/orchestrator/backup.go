@@ -252,7 +252,11 @@ func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.Pers
 		return kube.WorkerSpec{}, err
 	}
 	o.logger.Info("volume snapshot ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "volume_snapshot", snap)
-	cp, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: clone, SourcePVC: pvc, Identity: identity, SnapshotName: snap})
+	storageCapacity, err := o.kube.ResolveManagedSnapshotStorageCapacity(ctx, pvc, snap, identity)
+	if err != nil {
+		return kube.WorkerSpec{}, err
+	}
+	cp, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: clone, SourcePVC: pvc, Identity: identity, StorageCapacity: storageCapacity, SnapshotName: snap})
 	if err != nil {
 		return kube.WorkerSpec{}, err
 	}
@@ -266,7 +270,7 @@ func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.Pers
 	verification := ""
 	if state.verificationDue {
 		verification = resourceName("verify", pvc.Name, id)
-		verifyPVC, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: verification, SourcePVC: pvc, Identity: identity, Verification: true})
+		verifyPVC, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: verification, SourcePVC: pvc, Identity: identity, StorageCapacity: storageCapacity, Verification: true})
 		if err != nil {
 			return kube.WorkerSpec{}, err
 		}
