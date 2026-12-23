@@ -207,7 +207,7 @@ func TestValidateProjectOwnedSnapshotAndRetentionArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"--tag", BackupCompleteTag, "--keep-daily", "7", "--keep-weekly", "4"}; !reflect.DeepEqual(args, want) {
+	if want := []string{"--tag", BackupCompleteTag, "--group-by", "paths", "--keep-daily", "7", "--keep-weekly", "4"}; !reflect.DeepEqual(args, want) {
 		t.Fatalf("retention args = %#v, want %#v", args, want)
 	}
 	if _, err := RetentionArguments(run.RetentionPolicy{}); err == nil {

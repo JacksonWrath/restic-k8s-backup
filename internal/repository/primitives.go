@@ -317,6 +317,9 @@ func RetentionArguments(policy run.RetentionPolicy) ([]string, error) {
 	}
 	return []string{
 		"--tag", BackupCompleteTag,
+		// Each repository belongs to one PVC. Grouping by the ephemeral Pod
+		// hostname would put every backup in a separate retention group.
+		"--group-by", "paths",
 		"--keep-daily", strconv.Itoa(policy.KeepDaily),
 		"--keep-weekly", strconv.Itoa(policy.KeepWeekly),
 	}, nil

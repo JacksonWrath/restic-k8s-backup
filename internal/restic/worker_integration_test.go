@@ -95,6 +95,9 @@ func TestRealResticWorkers(t *testing.T) {
 	if _, err := restic.snapshotByRun(ctx, ref, secondRun); err != nil {
 		t.Fatalf("retention did not preserve the current completed run: %v", err)
 	}
+	if _, err := restic.snapshotByRun(ctx, ref, firstRun); !errors.Is(err, repository.ErrSnapshotNotFound) {
+		t.Fatalf("keep-daily 1 did not expire the previous worker's completed snapshot: %v", err)
+	}
 
 	restic.run(t, ctx, "-r", "/work/repository", "prune")
 	restic.shell(t, ctx, "mkdir -p /work/restored; printf stale > /work/restored/unrelated.txt")
@@ -308,7 +311,8 @@ func (volume dockerVolume) backup(t *testing.T, ctx context.Context, ref reposit
 	if err != nil {
 		t.Fatal(err)
 	}
-	arguments := []string{"-r", "/work/repository", "backup", "--json"}
+	// Each run starts in a different worker Pod with its own hostname.
+	arguments := []string{"-r", "/work/repository", "backup", "--json", "--host", string(id)}
 	for _, tag := range tags.Values() {
 		arguments = append(arguments, "--tag", tag)
 	}

@@ -136,7 +136,9 @@ serial worker then:
 4. validates and tags the exact snapshot as `backup-complete`;
 5. when due, restores that exact snapshot to the verification PVC and compares
    its contents and tree with the clone before adding `verified`;
-6. applies retention only to `backup-complete` snapshots; and
+6. applies retention only to `backup-complete` snapshots, grouped by source
+   path within the PVC repository so successive worker hostnames share one
+   policy; and
 7. runs prune only when due.
 
 Verification failure leaves the backup milestone intact but does not add the
