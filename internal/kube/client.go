@@ -3,7 +3,9 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +16,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 )
 
 var volumeSnapshotGVR = schema.GroupVersionResource{
@@ -28,9 +31,10 @@ var volumeSnapshotGVR = schema.GroupVersionResource{
 type Client struct {
 	typed   kubernetes.Interface
 	dynamic dynamic.Interface
+	logger  *slog.Logger
 }
 
-func NewForConfig(config *rest.Config) (*Client, error) {
+func NewForConfig(config *rest.Config, loggers ...*slog.Logger) (*Client, error) {
 	typed, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("build typed Kubernetes client: %w", err)
@@ -39,12 +43,16 @@ func NewForConfig(config *rest.Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build dynamic Kubernetes client: %w", err)
 	}
-	return NewClient(typed, dynamicClient), nil
+	return NewClient(typed, dynamicClient, loggers...), nil
 }
 
 // NewClient supports focused tests with client-go fake clients.
-func NewClient(typed kubernetes.Interface, dynamicClient dynamic.Interface) *Client {
-	return &Client{typed: typed, dynamic: dynamicClient}
+func NewClient(typed kubernetes.Interface, dynamicClient dynamic.Interface, loggers ...*slog.Logger) *Client {
+	logger := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		logger = loggers[0]
+	}
+	return &Client{typed: typed, dynamic: dynamicClient, logger: logger}
 }
 
 func (c *Client) ListNamespaces(ctx context.Context) ([]string, error) {
@@ -117,7 +125,14 @@ func (c *Client) SecretValue(ctx context.Context, namespace, name, key string) (
 }
 
 func (c *Client) PatchPVCAnnotations(ctx context.Context, namespace, name string, set map[string]string, remove ...string) error {
-	body, err := BuildAnnotationMergePatch(set, remove...)
+	annotations := make(map[string]any, len(set)+len(remove))
+	for key, value := range set {
+		annotations[key] = value
+	}
+	for _, key := range remove {
+		annotations[key] = nil
+	}
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
 	if err != nil {
 		return err
 	}
@@ -127,50 +142,64 @@ func (c *Client) PatchPVCAnnotations(ctx context.Context, namespace, name string
 	return nil
 }
 
-// CompareAndPatchPVCAnnotations performs an optimistic exact projection. The
-// selected old values must still match and Kubernetes must accept the same
-// resourceVersion that was inspected before the patch.
+// ErrPVCAnnotationPrecondition means a selected annotation no longer matches.
+// Callers must revalidate their decision rather than blindly retrying it.
+var ErrPVCAnnotationPrecondition = errors.New("PVC annotation precondition failed")
+
+// CompareAndPatchPVCAnnotations performs an optimistic exact projection. Each
+// conflict retry reads a fresh resourceVersion and rechecks every selected old
+// value. Preconditions, readback failures, and non-conflict errors are not retried.
 func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, namespace, name string, expected map[string]*string, set map[string]string, remove ...string) (*corev1.PersistentVolumeClaim, error) {
-	current, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("get PVC %s/%s before exact annotation patch: %w", namespace, name, err)
-	}
-	for key, want := range expected {
-		got, found := current.Annotations[key]
-		if want == nil {
-			if found {
-				return nil, fmt.Errorf("PVC %s/%s annotation %s appeared before exact patch", namespace, name, key)
+	var updated *corev1.PersistentVolumeClaim
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("get PVC %s/%s before exact annotation patch: %w", namespace, name, err)
+		}
+		for key, want := range expected {
+			got, found := current.Annotations[key]
+			if want == nil {
+				if found {
+					return fmt.Errorf("%w: PVC %s/%s annotation %s appeared before exact patch", ErrPVCAnnotationPrecondition, namespace, name, key)
+				}
+				continue
 			}
-			continue
+			if !found || got != *want {
+				return fmt.Errorf("%w: PVC %s/%s annotation %s changed before exact patch", ErrPVCAnnotationPrecondition, namespace, name, key)
+			}
 		}
-		if !found || got != *want {
-			return nil, fmt.Errorf("PVC %s/%s annotation %s changed before exact patch", namespace, name, key)
+		annotations := make(map[string]any, len(set)+len(remove))
+		for key, value := range set {
+			annotations[key] = value
 		}
-	}
-	annotations := make(map[string]any, len(set)+len(remove))
-	for key, value := range set {
-		annotations[key] = value
-	}
-	for _, key := range remove {
-		annotations[key] = nil
-	}
-	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": current.ResourceVersion, "annotations": annotations}})
+		for _, key := range remove {
+			annotations[key] = nil
+		}
+		body, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": current.ResourceVersion, "annotations": annotations}})
+		if err != nil {
+			return fmt.Errorf("marshal exact PVC annotation patch: %w", err)
+		}
+		updated, err = c.typed.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name, types.MergePatchType, body, metav1.PatchOptions{})
+		if err != nil {
+			return fmt.Errorf("exactly patch PVC %s/%s annotations: %w", namespace, name, err)
+		}
+		for key, want := range set {
+			if updated.Annotations[key] != want {
+				return fmt.Errorf("PVC %s/%s exact annotation readback for %s differs", namespace, name, key)
+			}
+		}
+		for _, key := range remove {
+			if _, found := updated.Annotations[key]; found {
+				return fmt.Errorf("PVC %s/%s exact annotation readback retained %s", namespace, name, key)
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("marshal exact PVC annotation patch: %w", err)
-	}
-	updated, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name, types.MergePatchType, body, metav1.PatchOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("exactly patch PVC %s/%s annotations: %w", namespace, name, err)
-	}
-	for key, want := range set {
-		if updated.Annotations[key] != want {
-			return nil, fmt.Errorf("PVC %s/%s exact annotation readback for %s differs", namespace, name, key)
-		}
-	}
-	for _, key := range remove {
-		if _, found := updated.Annotations[key]; found {
-			return nil, fmt.Errorf("PVC %s/%s exact annotation readback retained %s", namespace, name, key)
-		}
+		return nil, err
 	}
 	return updated, nil
 }

@@ -1,121 +1,84 @@
-# Repository guidance for AI agents
+# Working on restic-k8s-backup
 
-## Architecture and behavioral contract
+A Kubernetes CronJob runs a finite Go CLI. A backup or restore invocation
+discovers enabled PVCs once, processes that set, and exits. Backup workers
+read CSI snapshot clones and write one Restic repository per PVC on NFS.
+Restore and managed resource cleanup are separate, explicit modes.
 
-The approved architecture and behavioral contract are documented in
-`docs/DESIGN.md`; the current package boundaries and operational details are in
-`docs/IMPLEMENTATION.md`.
+## Public repository
 
-Before changing the Go orchestrator's structure, state handling, Kubernetes
-resource lifecycle, Restic jobs, scheduling, or cleanup behavior:
+This repository is public. Keep private and environment-specific information
+out of code, examples, fixtures, documentation, logs, and commit messages.
+Use synthetic names, `example.test` hosts, and placeholders. Never commit
+credentials, Secret data, kubeconfigs, real cluster names, internal addresses,
+NFS exports from a deployment, or personal filesystem paths.
 
-1. Read `docs/DESIGN.md` in full.
-2. Read the relevant sections of `docs/IMPLEMENTATION.md` and `docs/TESTING.md`.
-3. Preserve the documented behavioral contract and keep the public docs aligned
-   with approved behavior changes.
+Before committing, review `git status --short`, `git diff --cached`, and the
+proposed message. Check new files and generated output too. Stage only intended
+paths. If you find sensitive material, leave it out and flag its location
+without repeating the value.
 
-Do not treat the current implementation as the specification when it conflicts
-with the approved behavioral contract. Do not silently change an invariant;
-document the conflict and ask the user to approve the design change.
+## Where to start
 
-## Change workflow
+| Question | Start here |
+| --- | --- |
+| Which process runs? | `cmd/backup-orchestrator/main.go` dispatches the orchestrator and the `inspect`, `backup`, and `restore` workers in the same image. |
+| How is work scheduled? | In `internal/orchestrator`, follow `service.go` → `workset.go` → `pvc_lifecycle.go`. `inventory.go` accounts for existing Jobs. |
+| Why did a PVC run or stall? | In that package, check `backup.go`, `restore.go`, and `inspection.go` for decisions, then `terminal.go` for results and PVC milestones. |
+| Who owns Kubernetes operations? | `internal/kube` builds and validates resources. See `job_wait.go` for Job and Pod identity and `client.go` for conditional PVC patches. |
+| Where are worker contracts and commands? | `internal/run` defines IDs, metadata, and results. `internal/repository` handles paths, tags, and snapshot selection. `internal/restic` executes Restic and verifies restores. |
+| How do settings reach the CLI? | Compare `jsonnet/backup.libsonnet` and `jsonnet/backup_test.jsonnet` with `internal/config` and the flag table in [the operations guide](docs/IMPLEMENTATION.md). |
 
-- Prefer small, reviewable, behavior-preserving changes over a big-bang rewrite.
-- Keep the application a finite CronJob-driven CLI. Do not convert it into a
-  long-running controller, add a CRD, or introduce a generic workflow engine.
-- Keep Kubernetes resources and metadata as the durable source of pipeline
-  state.
-- Never adopt, mutate, or delete a Kubernetes resource solely because its name
-  matches. Validate ownership and relevant immutable configuration first.
-- Record a successful result durably before deleting the resources that prove
-  it succeeded.
-- Treat all active Restic backup, verification, and restore Jobs as consuming
-  concurrency capacity.
-- Pass dynamic values through validated environment variables or structured
-  data. Do not interpolate annotations or other user-controlled values into
+Read [the approved design](docs/DESIGN.md) in full before changing runtime
+structure, behavior, deployment, or tests. It governs when code and docs
+disagree. Read any applicable approved plan. Flag conflicts and get approval
+before changing an invariant. Keep the operator and testing guides in sync.
+
+## Invariants
+
+- Keep changes small and focused. Preserve the finite CLI. Avoid controllers,
+  CRDs, generic workflow engines, client-go mirror interfaces, reflection,
+  untyped resource frameworks, and one abstraction per Kubernetes kind.
+- Kubernetes resources and PVC annotations hold durable workflow state.
+  Restic tags prove repository outcomes. Tagging changes the snapshot ID.
+  Validate the full ID and source and run tags after each change. Never infer
+  identity from `latest`, creation time, or logs.
+- Validate ownership and relevant immutable configuration before reusing or
+  changing resources. Names alone never authorize deletion. Explicit cleanup
+  requires both stable management labels and must preserve repository data.
+- Count inspections and active backup and restore workers, including
+  verification, against `max-workers`. Keep the slot through the handoff from
+  inspection to worker, milestone recording, and cleanup.
+- Record each achieved milestone before deleting evidence. If recording a
+  valid worker result fails, preserve it for recovery. Do not fall back to
+  repository inspection and lose the worker's separate component outcomes.
+- Use validated environment variables or structured data for dynamic values
+  and Secret references for credentials. Never interpolate annotations into
   shell source.
-- Do not use `latest`, resource creation time, or log text as a substitute for
-  an exact resource/result identity when one is available.
-- Avoid interfaces that mirror client-go, untyped `any`-based resource
-  frameworks, reflection, and one abstraction per Kubernetes kind.
 
-## Verification scope
+## Verification
 
-Keep changes focused and add or update the narrow change detectors needed to
-show that moved or corrected behavior remains stable. At minimum, run:
+Add focused regression tests and run at least these checks from the root.
 
 ```sh
 go test ./...
 go vet ./...
 ```
 
-Run the relevant minikube smoke scenario when a change affects Kubernetes
-resource specifications or end-to-end workflow behavior and the environment is
-available.
+See [the testing guide](docs/TESTING.md) for race checks, Docker-backed
+`make restic-integration`, rendering, and the four Minikube workflows.
+`make test` includes Minikube and recreates a profile.
 
-## Minikube E2E safety and troubleshooting
-
-The `make e2e` entrypoint resolves `MINIKUBE_PROFILE`, starts that profile when
-needed, and selects the matching kube context itself. Run it directly without
-duplicating those profile or context checks. Set `MINIKUBE_PROFILE` only when
-overriding the default `restic-e2e-test` profile.
-
-For direct, agent-issued `kubectl` commands outside the E2E harness, treat the
-configured E2E minikube profile as an explicit command input. Before issuing
-the command:
-
-1. Resolve the intended profile from `MINIKUBE_PROFILE`, defaulting to
-   `restic-e2e-test`.
-2. Confirm that exact profile is running with `minikube status --profile=...`.
-3. Confirm the matching kube context exists and answers with
-   `kubectl --context=... cluster-info` or a similarly harmless read.
-
-For example:
-
-```sh
-e2e_profile="${MINIKUBE_PROFILE:-restic-e2e-test}"
-minikube status --profile="${e2e_profile}"
-kubectl --context="${e2e_profile}" cluster-info
-```
-
-For every agent-issued `kubectl` command, including reads, logs, execs, applies,
-and deletes, pass the explicit `--context=<e2e-profile>` flag. Do not rely on or
-change the caller's current kube context for ad hoc troubleshooting. Pass the
-same profile explicitly to ad hoc `minikube` commands. Stop before mutation if
-the profile, context, or cluster identity does not match the intended E2E
-cluster.
-
-Because a full E2E run is expensive, troubleshoot failures from narrowest to
-broadest:
-
-- Preserve the first failure's resources and output long enough to inspect
-  them. Do not immediately rerun the entire suite and erase the evidence.
-- First determine whether the product workflow failed or only a fixture,
-  assertion, locator, wait condition, or cleanup step failed. Inspect the
-  orchestrator log, exact failed stage, durable annotations/records, and
-  relevant Job/Pod status before changing production code.
-- If output goes quiet beyond one normal polling interval, inspect live
-  Jobs, Pods, PVCs, and VolumeSnapshots immediately. Check container waiting or
-  termination state, events, controlled-resource identity, and the exact child
-  process rather than waiting for the suite-wide timeout.
-- Do not treat an agent command timeout, a quiet harness, or a slow scenario as
-  an inconclusive E2E result and give up. A full run may legitimately take up
-  to 10 minutes. Continue observing the existing run, and use a stall as a
-  diagnostic point: determine whether the harness is still progressing,
-  capture and diagnose the first failure, or rerun with a sufficient timeout
-  only after preserving the original evidence.
-- Use bounded diagnostic commands. Interrupt a clearly stuck run after
-  capturing evidence instead of repeatedly consuming the global timeout.
-- After building and loading a local image, verify that a live test Pod's
-  `imageID` matches the newly built image before diagnosing runtime behavior.
-  Same-tag image caches can otherwise make a correct source fix appear broken.
-- Prefer a package test, single shell function/scenario, or narrowly reproduced
-  Kubernetes stage while iterating. Run `bash -n` for edited harness scripts.
-- Once the focused reproducer passes, run the relevant smoke subset. Run the
-  full default E2E suite once at the end to establish final evidence; avoid
-  using repeated full-suite runs as the primary debugging loop.
-- Record any staged feature gates used for the smoke run. Do not silently skip
-  a failing scenario that belongs to the current implementation phase.
+- Use only the dedicated `MINIKUBE_PROFILE` (default `restic-e2e-test`) and
+  its explicit matching Kubernetes context. Never rely on or change the
+  caller's current context.
+- Diagnose with `make e2e-infra-smoke` or
+  `make e2e-scenario E2E_SCENARIO=<scenario-name>`. Each recreates its
+  profile. Preserve the first failure and its resources for inspection.
+- Run `make e2e` once for final acceptance. It runs smoke and all four
+  scenarios serially in one profile and cleans up only on success. The only
+  automatic retry is one clean profile for an unambiguous startup or transport
+  failure before infrastructure assertions begin.
 
 ## Documentation editing restrictions
 

@@ -1,0 +1,391 @@
+package restic
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/daleajackson/restic-k8s-backup/internal/repository"
+	"github.com/daleajackson/restic-k8s-backup/internal/run"
+)
+
+func TestBackupUsesExactCompletedParentAndWritesStrongResult(t *testing.T) {
+	t.Parallel()
+	ref := workerRepository(t)
+	previousRun := workerRun(t, "20260804t010203.000000000z-1111111111111111")
+	currentRun := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	previous := workerSnapshot(t, strings.Repeat("a", 64), time.Date(2026, 8, 3, 1, 0, 0, 0, time.UTC), ref, previousRun, true, false)
+	candidate := workerSnapshot(t, strings.Repeat("b", 64), time.Date(2026, 8, 4, 1, 0, 0, 0, time.UTC), ref, currentRun, false, false)
+	completed := workerSnapshot(t, strings.Repeat("c", 64), candidate.Time, ref, currentRun, true, false)
+	fake := &scriptedCommand{snapshots: [][]repository.Snapshot{{previous}, {previous, candidate}, {previous, completed}}}
+	var termination bytes.Buffer
+	clone := t.TempDir()
+	if err := os.WriteFile(filepath.Join(clone, "data.txt"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	worker := Worker{Restic: fake, TerminationLog: &termination, Now: func() time.Time { return time.Date(2026, 8, 4, 3, 0, 0, 0, time.UTC) }}
+	result, err := worker.RunBackup(context.Background(), BackupInput{
+		Repository: ref, MountRoot: "/mnt/restic", ClonePath: clone, RunID: currentRun,
+		RetentionPolicy: mustPolicy(t, 7, 4),
+	})
+	if err != nil {
+		t.Fatalf("RunBackup() error = %v", err)
+	}
+	if !result.Backup.Succeeded || result.BackupSnapshotID != completed.ID || result.BackupCompletedAt != timestamp(completed.Time) {
+		t.Fatalf("backup result = %#v, want completed snapshot proof", result)
+	}
+	if !result.Retention.Succeeded || result.Prune.Attempted {
+		t.Fatalf("maintenance result = %#v", result)
+	}
+	backup := fake.callContaining("backup")
+	if !containsArguments(backup, "--parent", previous.ID) {
+		t.Fatalf("backup arguments %q did not carry exact complete parent %s", backup, previous.ID)
+	}
+	retention := fake.callContaining("forget")
+	if !containsArguments(retention, "--tag", repository.BackupCompleteTag) || !containsArguments(retention, "--keep-tag", "run:"+string(currentRun)) {
+		t.Fatalf("retention arguments %q do not filter completed snapshots and preserve current run", retention)
+	}
+	decoded, err := run.Decode(termination.Bytes())
+	if err != nil {
+		t.Fatalf("decode termination result: %v", err)
+	}
+	if decoded != result {
+		t.Fatalf("termination result = %#v, want %#v", decoded, result)
+	}
+}
+
+func TestBackupVerificationFailureKeepsCompletedResultAndSkipsMaintenance(t *testing.T) {
+	t.Parallel()
+	ref := workerRepository(t)
+	id := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	candidate := workerSnapshot(t, strings.Repeat("b", 64), time.Date(2026, 8, 4, 1, 0, 0, 0, time.UTC), ref, id, false, false)
+	completed := workerSnapshot(t, strings.Repeat("c", 64), candidate.Time, ref, id, true, false)
+	fake := &scriptedCommand{snapshots: [][]repository.Snapshot{{}, {candidate}, {completed}}, restoreError: errors.New("restore failed")}
+	var termination bytes.Buffer
+	worker := Worker{Restic: fake, TerminationLog: &termination}
+	result, err := worker.RunBackup(context.Background(), BackupInput{
+		Repository: ref, MountRoot: "/mnt/restic", ClonePath: t.TempDir(), VerificationPath: t.TempDir(), RunID: id,
+		VerificationDue: true, RetentionPolicy: mustPolicy(t, 7, 4),
+	})
+	if err == nil {
+		t.Fatal("RunBackup() error = nil, want verification failure")
+	}
+	if fake.hasCall("--parent") {
+		t.Fatalf("first backup supplied a nonexistent parent: %q", fake.callContaining("backup"))
+	}
+	if !result.Backup.Succeeded || result.BackupSnapshotID != completed.ID || !result.Verification.Attempted || result.Verification.Succeeded || result.Retention.Attempted || result.Prune.Attempted {
+		t.Fatalf("result = %#v, want strongest completed backup result with skipped maintenance", result)
+	}
+	if _, err := run.Decode(termination.Bytes()); err != nil {
+		t.Fatalf("termination result is not valid: %v", err)
+	}
+	if fake.hasCall("forget") {
+		t.Fatalf("verification failure ran retention: %q", fake.calls)
+	}
+}
+
+func TestBackupExitThreeIsIncompleteCandidate(t *testing.T) {
+	t.Parallel()
+	command := exec.Command("/bin/sh", "-c", "exit 3")
+	err := command.Run()
+	classified := backupCommandError(err)
+	if !strings.Contains(classified.Error(), "exited 3: incomplete candidate") {
+		t.Fatalf("backupCommandError(%v) = %v, want incomplete-candidate classification", err, classified)
+	}
+}
+
+func TestBackupExitOneIsFatalFailure(t *testing.T) {
+	t.Parallel()
+	command := exec.Command("/bin/sh", "-c", "exit 1")
+	err := command.Run()
+	classified := backupCommandError(err)
+	if !strings.Contains(classified.Error(), "exited 1: fatal failure") {
+		t.Fatalf("backupCommandError(%v) = %v, want fatal-failure classification", err, classified)
+	}
+}
+
+func TestRestoreRejectsNonExactSelector(t *testing.T) {
+	t.Parallel()
+	ref := workerRepository(t)
+	id := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	var termination bytes.Buffer
+	result, err := (Worker{TerminationLog: &termination}).RunRestore(context.Background(), RestoreInput{
+		Repository: ref, MountRoot: "/mnt/restic", TargetPath: t.TempDir(), RunID: id, SnapshotID: "latest",
+	})
+	if err == nil || result.Restore.Attempted {
+		t.Fatalf("RunRestore() = %#v, %v; want rejected exact selector", result, err)
+	}
+	if _, err := run.Decode(termination.Bytes()); err != nil {
+		t.Fatalf("termination result is not valid: %v", err)
+	}
+}
+
+func TestRestoreVerificationPreservesMountedRootAndClearsChildren(t *testing.T) {
+	t.Parallel()
+	verificationRoot := t.TempDir()
+	stale := filepath.Join(verificationRoot, "stale")
+	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &scriptedCommand{}
+	id := strings.Repeat("a", 64)
+	worker := Worker{Restic: fake}
+	if err := worker.restoreVerification(context.Background(), "/repository", id, BackupSourcePath, verificationRoot); err != nil {
+		t.Fatalf("restoreVerification() error = %v", err)
+	}
+	if info, err := os.Stat(verificationRoot); err != nil || !info.IsDir() {
+		t.Fatalf("verification root was not preserved: %v, %v", info, err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale verification child remains: %v", err)
+	}
+	restore := fake.callContaining("restore")
+	if !contains(restore, id+":"+BackupSourcePath) || !containsArguments(restore, "--target", verificationRoot) {
+		t.Fatalf("verification restore arguments = %q, want exact source subpath and mounted root target", restore)
+	}
+}
+
+func TestCompareRestoredTreeFileContents(t *testing.T) {
+	t.Parallel()
+	const blockSize = len(fileComparer{}.expected)
+	data := bytes.Repeat([]byte{0, 0xff, 0x42}, blockSize)
+	withTail := data[:2*blockSize+1]
+	corrupt := bytes.Clone(withTail)
+	corrupt[len(corrupt)-1] ^= 1
+	for _, test := range []struct {
+		name            string
+		clone, restored []byte
+		wantMismatch    bool
+	}{
+		{name: "empty"},
+		{name: "full blocks", clone: data, restored: data},
+		{name: "partial final block", clone: withTail, restored: withTail},
+		{name: "changed last byte", clone: withTail, restored: corrupt, wantMismatch: true},
+		{name: "truncated at block boundary", clone: withTail, restored: data[:2*blockSize], wantMismatch: true},
+		{name: "extra byte", clone: withTail, restored: data[:len(withTail)+1], wantMismatch: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clone, restored := t.TempDir(), t.TempDir()
+			if err := os.WriteFile(filepath.Join(clone, "data.bin"), test.clone, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(restored, "data.bin"), test.restored, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := compareRestoredTree(clone, restored)
+			if test.wantMismatch {
+				if err == nil || err.Error() != "file content mismatch at data.bin" {
+					t.Fatalf("compareRestoredTree() error = %v, want content mismatch at data.bin", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFileComparerStopsAtMismatchOrReadError(t *testing.T) {
+	t.Parallel()
+	var comparer fileComparer
+	block := make([]byte, len(comparer.expected))
+	good := bytes.NewReader(block)
+	bad := failAfterBlock{err: errors.New("read failed")}
+	if equal, err := comparer.equal(bad, good); equal || !errors.Is(err, bad.err) {
+		t.Fatalf("clone read failure returned (%t, %v)", equal, err)
+	}
+	if equal, err := comparer.equal(good, bad); equal || !errors.Is(err, bad.err) {
+		t.Fatalf("restored read failure returned (%t, %v)", equal, err)
+	}
+	block[0] = 1
+	if equal, err := comparer.equal(good, bad); equal || err != nil {
+		t.Fatalf("first block mismatch returned (%t, %v), want mismatch before second read", equal, err)
+	}
+}
+
+type failAfterBlock struct{ err error }
+
+func (r failAfterBlock) ReadAt(p []byte, offset int64) (int, error) {
+	if offset != 0 {
+		return 0, r.err
+	}
+	clear(p)
+	return len(p), nil
+}
+
+func TestRestoreTargetSafetyAndAuthorizedDelete(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		setup     func(string) error
+		allowed   bool
+		wantError bool
+	}{
+		{name: "empty"},
+		{name: "lost found directory only", setup: func(target string) error { return os.Mkdir(filepath.Join(target, "lost+found"), 0o755) }},
+		{name: "lost found file refused", setup: func(target string) error {
+			return os.WriteFile(filepath.Join(target, "lost+found"), []byte("not a directory"), 0o600)
+		}, wantError: true},
+		{name: "lost found symlink refused", setup: func(target string) error { return os.Symlink(".", filepath.Join(target, "lost+found")) }, wantError: true},
+		{name: "nonempty refused", setup: func(target string) error { return os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600) }, wantError: true},
+		{name: "nonempty authorized", setup: func(target string) error { return os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600) }, allowed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target := t.TempDir()
+			if test.setup != nil {
+				if err := test.setup(target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := validateRestoreTarget(target, test.allowed)
+			if (err != nil) != test.wantError {
+				t.Fatalf("validateRestoreTarget() error = %v, want error=%t", err, test.wantError)
+			}
+		})
+	}
+
+	ref := workerRepository(t)
+	runID := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	snapshotID := strings.Repeat("d", 64)
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &scriptedCommand{}
+	var termination bytes.Buffer
+	result, err := (Worker{Restic: fake, TerminationLog: &termination}).RunRestore(context.Background(), RestoreInput{
+		Repository: ref, MountRoot: "/mnt/restic", TargetPath: target, RunID: runID, SnapshotID: snapshotID, AllowNonEmpty: true,
+	})
+	if err != nil || !result.Restore.Succeeded {
+		t.Fatalf("authorized RunRestore() = %#v, %v", result, err)
+	}
+	restore := fake.callContaining("restore")
+	if !contains(restore, snapshotID+":"+BackupSourcePath) || !contains(restore, "--delete") || !containsArguments(restore, "--target", target) {
+		t.Fatalf("authorized restore arguments = %q, want exact source subpath, target, and --delete", restore)
+	}
+}
+
+func TestBoundedErrorPreservesUTF8AndTerminationWriteFailureJoinsWorkFailure(t *testing.T) {
+	t.Parallel()
+	detail := boundedError(errors.New(strings.Repeat("界", 300)))
+	if len(detail) > run.MaxOverallErrorBytes || !utf8.ValidString(detail) {
+		t.Fatalf("boundedError() returned invalid UTF-8 or too many bytes: %d", len(detail))
+	}
+	result := newResult(workerRun(t, "20260804t020304.000000000z-2222222222222222"), run.OperationRestore)
+	result.Error = detail
+	if err := result.Validate(); err != nil {
+		t.Fatalf("unicode-bounded result is invalid: %v", err)
+	}
+	result.Error = boundedError(errors.New("ok \xff"))
+	if err := result.Validate(); err != nil {
+		t.Fatalf("invalid-UTF result is invalid: %v", err)
+	}
+
+	writeFailure := errors.New("termination write failed")
+	_, err := (Worker{TerminationLog: failingWriter{err: writeFailure}}).RunRestore(context.Background(), RestoreInput{
+		Repository: workerRepository(t), MountRoot: "/mnt/restic", TargetPath: t.TempDir(), RunID: workerRun(t, "20260804t020304.000000000z-2222222222222222"), SnapshotID: "latest",
+	})
+	if !errors.Is(err, writeFailure) || !strings.Contains(err.Error(), "restore snapshot") {
+		t.Fatalf("RunRestore() error = %v, want joined work and termination failures", err)
+	}
+}
+
+type scriptedCommand struct {
+	snapshots    [][]repository.Snapshot
+	calls        [][]string
+	restoreError error
+}
+
+type failingWriter struct{ err error }
+
+func (writer failingWriter) Write([]byte) (int, error) { return 0, writer.err }
+
+func (command *scriptedCommand) Run(_ context.Context, arguments ...string) ([]byte, error) {
+	command.calls = append(command.calls, append([]string(nil), arguments...))
+	if contains(arguments, "snapshots") {
+		if len(command.snapshots) == 0 {
+			return nil, errors.New("unexpected snapshots request")
+		}
+		value := command.snapshots[0]
+		command.snapshots = command.snapshots[1:]
+		return json.Marshal(value)
+	}
+	if contains(arguments, "restore") && command.restoreError != nil {
+		return nil, command.restoreError
+	}
+	return nil, nil
+}
+
+func (command *scriptedCommand) callContaining(value string) []string {
+	for _, call := range command.calls {
+		if contains(call, value) {
+			return call
+		}
+	}
+	return nil
+}
+
+func (command *scriptedCommand) hasCall(value string) bool {
+	return command.callContaining(value) != nil
+}
+
+func contains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func containsArguments(values []string, flag, value string) bool {
+	for index := 0; index+1 < len(values); index++ {
+		if values[index] == flag && values[index+1] == value {
+			return true
+		}
+	}
+	return false
+}
+
+func workerRepository(t *testing.T) repository.RepositoryRef {
+	t.Helper()
+	ref, err := repository.NewRepositoryRef("homelab", "apps", "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+func workerRun(t *testing.T, value string) run.ID {
+	t.Helper()
+	id, err := run.ParseID(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func workerSnapshot(t *testing.T, id string, at time.Time, ref repository.RepositoryRef, runID run.ID, complete, verified bool) repository.Snapshot {
+	t.Helper()
+	tags, err := repository.BuildSnapshotTags(ref, runID, complete, verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repository.Snapshot{ID: id, Time: at, Tags: tags.Values()}
+}
+
+func mustPolicy(t *testing.T, daily, weekly int) run.RetentionPolicy {
+	t.Helper()
+	policy, err := run.NewRetentionPolicy(daily, weekly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return policy
+}

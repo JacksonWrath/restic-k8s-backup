@@ -1,6 +1,3 @@
-# Build on the runner's native platform and cross-compile the final binary. This
-# avoids emulating the Go compiler when building the arm64 image on an amd64 CI
-# runner.
 FROM restic/restic:0.18.1 AS restic
 
 FROM --platform=$BUILDPLATFORM golang:1.24 AS builder

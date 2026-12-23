@@ -1,0 +1,13 @@
+{
+  "apiVersion": "tanka.dev/v1alpha1",
+  "kind": "Environment",
+  "metadata": {
+    "name": "environments/minikube/e2e/fixtures/cleanup-isolation",
+    "namespace": "environments/minikube/e2e/fixtures/cleanup-isolation/main.jsonnet"
+  },
+  "spec": {
+    "namespace": "default",
+    "resourceDefaults": {},
+    "expectVersions": {}
+  }
+}

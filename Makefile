@@ -7,7 +7,7 @@ GOENV := GOCACHE=$(GOCACHE) GOMODCACHE=$(GOMODCACHE)
 BIN_DIR := $(CURDIR)/bin
 BIN := $(BIN_DIR)/backup-orchestrator
 
-.PHONY: all build unit-test e2e test clean
+.PHONY: all build unit-test restic-integration e2e e2e-infra-smoke e2e-scenario test clean
 
 all: test
 
@@ -19,8 +19,26 @@ unit-test:
 	mkdir -p "$(GOCACHE)" "$(GOMODCACHE)"
 	$(GOENV) $(GO) test ./...
 
+# This is intentionally a hard Docker gate: integration coverage must execute
+# against the project’s combined image and must never turn an unavailable
+# Docker daemon, image build, or Restic binary into a skipped test.
+restic-integration:
+	command -v docker >/dev/null
+	docker build --tag restic-k8s-backup:restic-integration .
+	docker image inspect restic-k8s-backup:restic-integration >/dev/null
+	docker run --rm --entrypoint /usr/local/bin/restic restic-k8s-backup:restic-integration version | grep -F 'restic 0.18.1'
+	mkdir -p "$(GOCACHE)" "$(GOMODCACHE)"
+	RESTIC_INTEGRATION_IMAGE=restic-k8s-backup:restic-integration $(GOENV) $(GO) test -count=1 -tags=resticintegration ./internal/restic -run '^TestRealRestic'
+
 e2e:
-	./jsonnet/environments/minikube/run-e2e.sh
+	python3 ./jsonnet/environments/minikube/run-e2e.py suite
+
+e2e-infra-smoke:
+	python3 ./jsonnet/environments/minikube/run-e2e.py infra-smoke
+
+e2e-scenario:
+	@test -n "$(E2E_SCENARIO)" || { echo 'E2E_SCENARIO is required' >&2; exit 2; }
+	python3 ./jsonnet/environments/minikube/run-e2e.py scenario "$(E2E_SCENARIO)"
 
 test: build unit-test e2e
 

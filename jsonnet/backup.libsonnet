@@ -29,213 +29,172 @@ local optionalFlag(name, value) =
   local trimmed = trimString(value);
   if trimmed == '' then [] else ['--' + name + '=' + trimmed];
 
-
-// Default configuration settings for the backup orchestrator deployment.
-// Callers can override these fields by passing a custom config object to backupOrchestrator().
+// Default configuration settings for the finite backup orchestrator. The Cron
+// schedule is only a polling cadence; the per-PVC backup interval determines
+// whether a worker is started.
 local defaults = {
-  // The Kubernetes namespace where the backup orchestrator controller resources
-  // (CronJob, ServiceAccount, ClusterRole, ClusterRoleBinding) will be deployed.
   namespace: 'backup-system',
-
-  // The Kubernetes namespace containing the PersistentVolumeClaims (PVCs) annotated
-  // with "backup.restic.io/enabled=true" that the orchestrator will scan and back up.
-  // Leave empty to scan every namespace the ServiceAccount can access.
   targetNamespace: '',
-
-  // Hostname or IP address of the external NFS server storing restic repository directories.
   nfsServer: '',
-
-  // Export path on the external NFS server.
   nfsPath: '',
-
-  // Optional subpath within the NFS export path.
   nfsSubpath: '',
-
-  // CSI driver name for static NFS PersistentVolumes.
   nfsCsiDriver: 'nfs.csi.k8s.io',
-
-  // The default VolumeSnapshotClass used to provision VolumeSnapshots of the source
-  // PVCs. This can be overridden per PVC using the "backup.restic.io/snapshot-class" annotation.
   snapshotClass: 'rook-ceph-block',
-
-  // The name of the Kubernetes Secret (stored alongside the orchestrator controller)
-  // containing the encryption password for the restic repository.
   resticSecretName: 'restic-repository-password',
-
-  // The key inside the restic Secret containing the password bytes.
   resticSecretKey: 'password',
-
-  // The cron schedule expression (e.g. daily at 2:00 AM) that controls when the
-  // orchestrator CronJob runs.
   schedule: '0 2 * * *',
-
-  // The maximum number of PVC backup pipelines (snapshot, clone, backup, verification)
-  // that the orchestrator processes concurrently.
-  maxConcurrentJobs: 3,
-
-  // Optional Go duration string (e.g. "24h"). If set, the orchestrator periodically
-  // verifies recovery by restoring the backup and running a diff against the snapshot clone.
-  restoreVerificationInterval: '',
-
-  // The restart policy applied to the backup orchestrator controller container (typically "OnFailure" or "Never").
-  orchestratorRestartPolicy: 'OnFailure',
-
-  // The backoff limit (max retry count) for the backup orchestrator CronJob before it is considered failed.
-  orchestratorBackoffLimit: 6,
-
-  // Additional environment variables to inject into the backup orchestrator controller.
-  extraEnv: [],
-
-  // The container image used for the backup orchestrator controller.
-  image: 'homelab/backup-orchestrator:latest',
-
-  // Required immutable combined project runner image used by backup,
-  // verification, restore, and repository-state Jobs.
-  resticImage: '',
-
-  // The cluster/host identifier tagged on restic snapshots to distinguish backup origins.
+  backupInterval: '24h',
+  verificationInterval: '0s',
+  pruneInterval: '168h',
+  workerActiveDeadline: '2h',
+  maxWorkers: 1,
+  defaultKeepDaily: 7,
+  defaultKeepWeekly: 4,
+  // This is the sole image for the orchestrator and all combined workers.
+  // Runtime validation permits only a digest, semantic-version tag, or the
+  // explicit homelab/backup-orchestrator:local minikube exception.
+  image: '',
   clusterName: 'kubernetes',
-
-  // Stable repository backup-domain identity. Empty defaults to clusterName in
-  // the Go configuration loader when clusterName is a valid DNS-1123 label.
-  repositoryScope: '',
-
-  // Skip regular backups and only process restore triggers or auto-restores.
   restoreOnly: false,
+  cleanupManagedResources: false,
 };
 
 {
   defaults: defaults,
-  backupOrchestrator(config={}): {
-    local c = defaults + config,
-    local controllerNamespace = requiredString('namespace', c.namespace),
-    local nfsServer = requiredString('nfsServer', c.nfsServer),
-    local nfsPath = requiredString('nfsPath', c.nfsPath),
-    local nfsCsiDriver = requiredString('nfsCsiDriver', c.nfsCsiDriver),
-    local snapshotClass = requiredString('snapshotClass', c.snapshotClass),
-    local resticSecretName = requiredString('resticSecretName', c.resticSecretName),
-    local resticSecretKey = requiredString('resticSecretKey', c.resticSecretKey),
-    local orchestratorImage = requiredString('image', c.image),
-    local resticImage = requiredString('resticImage', c.resticImage),
-    local clusterName = requiredString('clusterName', c.clusterName),
-    local repositoryScope =
-      if trimString(c.repositoryScope) == '' then clusterName
-      else requiredString('repositoryScope', c.repositoryScope),
+  backupOrchestrator(config={}):
+    local c = defaults + config;
+    local controllerNamespace = requiredString('namespace', c.namespace);
+    local orchestratorImage = requiredString('image', c.image);
+    local clusterName = requiredString('clusterName', c.clusterName);
+    local schedule = requiredString('schedule', c.schedule);
+    local cleanup = c.cleanupManagedResources;
+    local restoreOnly = c.restoreOnly;
+    local stableLabels = {
+      'backup.restic.io/managed-by': 'restic-k8s-backup',
+      'backup.restic.io/instance': clusterName,
+    };
+    local nfsServer = if cleanup then '' else requiredString('nfsServer', c.nfsServer);
+    local nfsPath = if cleanup then '' else requiredString('nfsPath', c.nfsPath);
+    local nfsCsiDriver = if cleanup then '' else requiredString('nfsCsiDriver', c.nfsCsiDriver);
+    local snapshotClass = if cleanup || restoreOnly then '' else requiredString('snapshotClass', c.snapshotClass);
+    local resticSecretName = if cleanup then '' else requiredString('resticSecretName', c.resticSecretName);
+    local resticSecretKey = if cleanup then '' else requiredString('resticSecretKey', c.resticSecretKey);
+    local backupInterval = if cleanup then '' else requiredString('backupInterval', c.backupInterval);
+    local verificationInterval = if cleanup then '' else requiredString('verificationInterval', c.verificationInterval);
+    local pruneInterval = if cleanup then '' else requiredString('pruneInterval', c.pruneInterval);
+    local workerActiveDeadline = if cleanup then '' else requiredString('workerActiveDeadline', c.workerActiveDeadline);
+    local name = 'backup-orchestrator';
+    local modeArgs =
+      if cleanup then ['--cleanup-managed-resources']
+      else if restoreOnly then ['--restore-only']
+      else [];
+    local runtimeArgs =
+      if cleanup then [
+        '--cluster-name=' + clusterName,
+      ] + optionalFlag('namespace', c.targetNamespace) + modeArgs
+      else [
+        '--restic-secret-namespace=' + controllerNamespace,
+        '--nfs-server=' + nfsServer,
+        '--nfs-path=' + nfsPath,
+        '--nfs-csi-driver=' + nfsCsiDriver,
+        '--restic-secret-name=' + resticSecretName,
+        '--restic-secret-key=' + resticSecretKey,
+        '--restic-image=' + orchestratorImage,
+        '--cluster-name=' + clusterName,
+        '--backup-interval=' + backupInterval,
+        '--verification-interval=' + verificationInterval,
+        '--prune-interval=' + pruneInterval,
+        '--worker-active-deadline=' + workerActiveDeadline,
+        '--max-workers=' + std.toString(c.maxWorkers),
+        '--default-keep-daily=' + std.toString(c.defaultKeepDaily),
+        '--default-keep-weekly=' + std.toString(c.defaultKeepWeekly),
+      ] + optionalFlag('nfs-subpath', c.nfsSubpath) + optionalFlag('namespace', c.targetNamespace) + optionalFlag('default-snapshot-class', snapshotClass) + modeArgs;
 
-    local name = 'backup-orchestrator',
+    if std.type(cleanup) != 'boolean' || std.type(restoreOnly) != 'boolean' then
+      error 'cleanupManagedResources and restoreOnly must be booleans'
+    else if cleanup && restoreOnly then
+      error 'cleanupManagedResources and restoreOnly cannot both be true'
+    else {
+      serviceAccount: kube.ServiceAccount(name, controllerNamespace),
 
-    serviceAccount: kube.ServiceAccount(name, controllerNamespace),
+      clusterRole: kube.ClusterRole(name + '-role', [
+        {
+          apiGroups: [''],
+          resources: ['persistentvolumeclaims'],
+          verbs: ['get', 'list', 'create', 'patch', 'delete'],
+        },
+        {
+          apiGroups: [''],
+          resources: ['persistentvolumes'],
+          verbs: ['get', 'list', 'create', 'delete'],
+        },
+        {
+          apiGroups: [''],
+          resources: ['namespaces'],
+          verbs: ['list'],
+        },
+        {
+          apiGroups: [''],
+          resources: ['secrets'],
+          verbs: ['get', 'list', 'create', 'update', 'delete'],
+        },
+        {
+          apiGroups: [''],
+          resources: ['pods'],
+          verbs: ['get', 'list', 'delete'],
+        },
+        {
+          apiGroups: ['batch'],
+          resources: ['jobs'],
+          verbs: ['get', 'list', 'create', 'delete'],
+        },
+        {
+          apiGroups: ['snapshot.storage.k8s.io'],
+          resources: ['volumesnapshots'],
+          verbs: ['get', 'list', 'create', 'delete'],
+        },
+      ]),
 
-    clusterRole: kube.ClusterRole(name + '-role', [
-      {
-        apiGroups: [''],
-        resources: ['persistentvolumeclaims'],
-        verbs: ['get', 'list', 'create', 'patch', 'update', 'delete'],
-      },
-      {
-        apiGroups: [''],
-        resources: ['persistentvolumes'],
-        verbs: ['get', 'list', 'create', 'update', 'delete'],
-      },
-      {
-        apiGroups: [''],
-        resources: ['namespaces'],
-        verbs: ['get', 'list'],
-      },
-      {
-        apiGroups: [''],
-        resources: ['secrets'],
-        verbs: ['get', 'create', 'update', 'delete'],
-      },
-      {
-        apiGroups: [''],
-        resources: ['pods', 'pods/log'],
-        verbs: ['get', 'list', 'delete'],
-      },
-      {
-        apiGroups: ['batch'],
-        resources: ['jobs'],
-        verbs: ['get', 'list', 'create', 'delete'],
-      },
-      {
-        apiGroups: ['snapshot.storage.k8s.io'],
-        resources: ['volumesnapshots'],
-        verbs: ['get', 'list', 'create', 'delete'],
-      },
-    ]),
+      clusterRoleBinding: kube.ClusterRoleBinding(
+        name + '-binding',
+        { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: name + '-role' },
+        [{ kind: 'ServiceAccount', name: name, namespace: controllerNamespace }]
+      ),
 
-    clusterRoleBinding: kube.ClusterRoleBinding(
-      name + '-binding',
-      { apiGroup: 'rbac.authorization.k8s.io', kind: 'ClusterRole', name: name + '-role' },
-      [{ kind: 'ServiceAccount', name: name, namespace: controllerNamespace }]
-    ),
-
-    cronJob: kube.CronJob(name, controllerNamespace, {
-      schedule: c.schedule,
-      concurrencyPolicy: 'Forbid',
-      successfulJobsHistoryLimit: 1,
-      failedJobsHistoryLimit: 1,
-      jobTemplate: {
-        spec: {
-          backoffLimit: c.orchestratorBackoffLimit,
-          template: {
-            metadata: {
-              labels: { app: name },
-            },
-            spec: {
-              serviceAccountName: name,
-              restartPolicy: c.orchestratorRestartPolicy,
-              containers: [
-                {
-                  name: name,
-                  image: orchestratorImage,
-                  env: [
-                    {
-                      name: 'JOB_NAME',
-                      valueFrom: {
-                        fieldRef: {
-                          fieldPath: "metadata.labels['job-name']",
-                        },
-                      },
-                    },
-                    {
-                      name: 'POD_NAMESPACE',
-                      valueFrom: {
-                        fieldRef: {
-                          fieldPath: 'metadata.namespace',
-                        },
-                      },
-                    },
-                  ] + (
-                    if c.restoreVerificationInterval != '' then [
+      cronJob: kube.CronJob(name, controllerNamespace, {
+        schedule: schedule,
+        concurrencyPolicy: 'Forbid',
+        successfulJobsHistoryLimit: 1,
+        failedJobsHistoryLimit: 1,
+        jobTemplate: {
+          spec: {
+            backoffLimit: 0,
+            template: {
+              metadata: { labels: stableLabels },
+              spec: {
+                serviceAccountName: name,
+                restartPolicy: 'Never',
+                containers: [
+                  {
+                    name: name,
+                    image: orchestratorImage,
+                    env: [
                       {
-                        name: 'RESTORE_VERIFICATION_INTERVAL',
-                        value: c.restoreVerificationInterval,
+                        name: 'POD_NAMESPACE',
+                        valueFrom: {
+                          fieldRef: {
+                            fieldPath: 'metadata.namespace',
+                          },
+                        },
                       },
-                    ] else []
-                  ) + c.extraEnv,
-                  args:
-                    [
-                      '--restic-secret-namespace=' + controllerNamespace,
-                      '--nfs-server=' + nfsServer,
-                      '--nfs-path=' + nfsPath,
-                      '--nfs-csi-driver=' + nfsCsiDriver,
-                      '--default-snapshot-class=' + snapshotClass,
-                      '--restic-secret-name=' + resticSecretName,
-                      '--restic-secret-key=' + resticSecretKey,
-                      '--restic-image=' + resticImage,
-                      '--cluster-name=' + clusterName,
-                      '--repository-scope=' + repositoryScope,
-                      '--max-concurrent-jobs=' + std.toString(c.maxConcurrentJobs),
-                    ] + optionalFlag('nfs-subpath', c.nfsSubpath) + optionalFlag('namespace', c.targetNamespace) + (
-                      if c.restoreOnly then ['--restore-only'] else []
-                    ),
-                },
-              ],
+                    ],
+                    args: runtimeArgs,
+                  },
+                ],
+              },
             },
           },
         },
-      },
-    }),
-  },
-}
+      }) + { metadata+: { labels: stableLabels } },
+    },
+  }

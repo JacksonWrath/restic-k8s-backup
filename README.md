@@ -13,10 +13,10 @@ Kubernetes PVCs. It snapshots selected volumes, mounts read-only clones in
 temporary Restic Jobs, writes isolated repositories to an NFS share, and can
 periodically restore and compare the exact snapshot it just created.
 
-The approved behavioral contract is [docs/DESIGN.md](docs/DESIGN.md).
-[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) describes the current code and
-operational mechanics, and [docs/TESTING.md](docs/TESTING.md) is the
-authoritative verification guide.
+The approved behavior is in [docs/DESIGN.md](docs/DESIGN.md). Deployment,
+configuration, and recovery details are in
+[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md); local verification is in
+[docs/TESTING.md](docs/TESTING.md).
 
 ## Scope
 
@@ -28,12 +28,12 @@ The orchestrator:
   storage;
 - optionally restores the exact new snapshot into a temporary PVC and compares
   it with the clone;
-- records durable results on the source PVC before cleaning up owned ephemeral
-  resources;
-- resumes interrupted backup, verification, restore, and cleanup work from
-  Kubernetes resources and PVC metadata; and
-- supports declarative restores, explicit retention-only maintenance, and
-  explicit managed-resource cleanup.
+- records only achieved backup, verification, prune, and restore milestones on
+  the source PVC;
+- resumes or replaces interrupted work using managed Kubernetes resources and
+  exact Restic snapshot facts; and
+- supports normal backup, explicit restore-only, and explicit managed-resource
+  cleanup modes.
 
 It does not back up Kubernetes objects or coordinate application-specific
 freeze/thaw hooks. Snapshots are crash-consistent unless the application and
@@ -82,15 +82,24 @@ spec: ...
 ```
 
 Import [jsonnet/backup.libsonnet](jsonnet/backup.libsonnet), call
-`backupOrchestrator(config)`, and configure it for your environment. The NFS
-server, export path, and `resticImage` are required; the image must be the
-project's combined orchestrator/Restic image pinned by semantic-version tag or
-digest. Review the default controller namespace and snapshot class. Render and
-review the result with Tanka before applying it.
+`backupOrchestrator(config)`, and configure it for your environment. Normal
+and restore-only modes require the NFS server/export, credential Secret, and
+an immutable combined orchestrator/Restic image (semantic-version tag or
+digest; the documented local minikube exception is only for development).
+Review the rendered manifest before applying it.
 
 See [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) for every CLI option and
 the [minikube environment](jsonnet/environments/minikube) for a complete local
 example.
+
+## Repository storage layout
+
+Each backed-up PVC gets one Restic repository. They are organized by the provided cluster name,
+then namespace, then PVC name.
+
+```text
+<nfsExport>/<nfsSubpath>/<cluster-name>/<namespace>/<pvc>/
+```
 
 ## Configuration
 
@@ -100,16 +109,21 @@ Common Jsonnet settings are:
 | --- | --- | --- |
 | `namespace` | `backup-system` | Namespace containing the CronJob and source password Secret |
 | `targetNamespace` | all permitted | Restrict PVC discovery to one namespace |
-| `schedule` | `0 2 * * *` | CronJob schedule |
+| `schedule` | `0 2 * * *` | Cron wake-up cadence, not the per-PVC backup schedule |
 | `snapshotClass` | `rook-ceph-block` | Default CSI snapshot class |
 | `nfsServer` | required | NFS hostname or IP |
 | `nfsPath` | required | NFS export path |
 | `nfsSubpath` | empty | Optional subdirectory below the export |
 | `nfsCsiDriver` | `nfs.csi.k8s.io` | Static NFS PV CSI driver |
-| `maxConcurrentJobs` | `3` | Maximum active Restic runners |
-| `restoreVerificationInterval` | disabled | Go duration such as `168h` |
-| `restoreOnly` | `false` | Process restores and bootstrap probes without regular backups |
-| `resticImage` | required | Immutable combined project runner image used by every runner stage |
+| `backupInterval` | `24h` | Per-PVC backup interval |
+| `verificationInterval` | disabled | Go duration such as `168h` |
+| `pruneInterval` | `168h` | Per-repository prune interval |
+| `workerActiveDeadline` | `2h` | Active worker deadline |
+| `maxWorkers` | `1` | Maximum active workers and read-only inspections |
+| `defaultKeepDaily`, `defaultKeepWeekly` | `7`, `4` | Default retention policy |
+| `restoreOnly` | `false` | Run only explicit restore processing |
+| `cleanupManagedResources` | `false` | Delete application-managed Kubernetes resources only |
+| `image` | required | Immutable combined project image used by the orchestrator and workers |
 
 The library contains the complete defaults and rendering contract. CLI flags,
 environment variables, validation, and resource mechanics are documented in
@@ -117,7 +131,9 @@ environment variables, validation, and resource mechanics are documented in
 
 ## Common operations
 
-Trigger the deployed CronJob immediately:
+For an immediate manual run, suspend the CronJob first and wait for every
+scheduled or manual orchestrator invocation for this installation to exit.
+Suspension does not stop existing Jobs. Then trigger the deployed template:
 
 ```sh
 kubectl create job \
@@ -126,35 +142,44 @@ kubectl create job \
   -n backup-system
 ```
 
+Wait for the manual Job to finish and inspect its outcome before resuming the
+CronJob. `concurrencyPolicy: Forbid` covers CronJob-controller scheduling; it
+does not serialize `kubectl create job --from=cronjob/...` with scheduled or
+other manual invocations. Overlapping orchestrators are not a supported way to
+increase throughput; use `maxWorkers`. See the
+[operations guide](docs/IMPLEMENTATION.md#manual-invocations-and-overlap) for
+conflict handling and recovery from a suspended schedule.
+
 For a declarative restore, first stop workloads that write to the PVC, then set
-a validated selector:
+a full 64-character Restic snapshot ID only when you do not want the newest
+complete backup:
 
 ```sh
 kubectl annotate pvc app-data \
   -n apps \
-  backup.restic.io/restore-trigger=latest
+  backup.restic.io/restore-snapshot=<full-64-character-restic-snapshot-id>
 ```
 
-Run the orchestrator with `--restore-only` when you want to process restores
-without scheduling regular backups. After a successful restore, restart the
-application workloads.
+Run the orchestrator with `--restore-only`. Without the override annotation it
+selects the newest `backup-complete` snapshot. The target must be empty (apart
+from an allowed filesystem root directory such as `lost+found`) unless the PVC
+also carries `backup.restic.io/restore-allow-non-empty=true`. That authorization
+is consumed before the Restore Job starts, even if the target is empty, and
+must be added again after any failed or interrupted restore. After a successful
+restore, return the deployment to normal mode before resuming scheduled backup.
 
 Explicit cleanup is a separate maintenance operation. Run the orchestrator
-image as a one-off Job with `--cleanup-managed-resources`, optionally
-`--namespace=<target>`, and the same NFS server, path, subpath, and CSI-driver
-settings used for deployment. Review its logs before resuming scheduled work.
-The detailed safety and ordering rules are in
-[docs/DESIGN.md](docs/DESIGN.md), while exact flags are in
-[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
+image as a one-off Job with `--cleanup-managed-resources` and, optionally,
+`--namespace=<target>`. It deletes only Kubernetes resources carrying both
+stable management labels; it never deletes Restic repository data. Review its
+logs before resuming scheduled work.
 
-To run retention without creating a backup, start the same image as a finite
-one-off workload with
-`--run-retention-maintenance=<namespace>/<pvc>`. This mode may target a
-disabled PVC, resumes one exact actionable ledger before allocating a fresh
-maintenance ID, and preserves the accepted `last-backup-*` fields.
-
-For a manual Restic restore outside the orchestrator, follow the fallback
-walkthrough in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#5-restore-walkthrough).
+The relevant PVC status annotations are `current-run`, `last-backup-run`,
+`last-backup-completed-at`, `last-verification-completed-at`,
+`last-prune-completed-at`, `last-restore-snapshot`, and
+`last-restore-completed-at`. Backup due-ness uses the exact Restic snapshot
+time recorded in `last-backup-completed-at`, not CronJob creation or
+finalization time.
 
 ## Development
 
@@ -164,14 +189,19 @@ Run the local checks from the repository root:
 go test ./...
 go vet ./...
 go test -race ./...
+make restic-integration
 ```
 
-Use `make e2e` for the integrated minikube suite. Setup, rendering, fixtures,
-scenario coverage, and debugging instructions live in
-[docs/TESTING.md](docs/TESTING.md).
+The Docker-backed `make restic-integration` target builds the combined image
+and runs real-Restic tests with Restic 0.18.1. It fails rather than skipping
+when Docker, the image, or Restic is unavailable.
+
+For end-to-end testing, follow the [Minikube guide](docs/TESTING.md#minikube-e2e-validation).
+The focused checks and the full `make e2e` suite each recreate a dedicated
+Minikube profile. Use a disposable profile and preserve failures for diagnosis.
 
 Additional references:
 
 - [Approved architecture and behavior](docs/DESIGN.md)
-- [Implementation and operations](docs/IMPLEMENTATION.md)
-- [Testing guide](docs/TESTING.md)
+- [Implementation and recovery guide](docs/IMPLEMENTATION.md)
+- [Local verification and Minikube E2E](docs/TESTING.md)
