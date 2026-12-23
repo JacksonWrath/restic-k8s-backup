@@ -207,6 +207,79 @@ no durable private queue: its work set is fixed in memory for that invocation,
 while Kubernetes resources, Restic tags, and PVC milestones remain the durable
 recovery state if the process is interrupted.
 
+### Manual invocations and overlap
+
+Run one orchestrator invocation per installation at a time, including normal,
+restore-only, and explicit cleanup invocations. For a manual run, suspend the
+CronJob, wait for existing scheduled and manual orchestrators to exit, and then
+create one Job from the deployed template. Wait for that Job to finish and
+inspect its outcome before resuming the schedule. Suspension affects future
+scheduling only; it neither stops active Jobs nor prevents another operator
+from starting a manual Job. An interrupted orchestrator may leave exact child
+work for the replacement invocation to reattach normally.
+
+Kubernetes [`concurrencyPolicy: Forbid`](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#concurrency-policy)
+is a CronJob-controller scheduling policy, not an installation lock. A manual
+`kubectl create job --from=cronjob/backup-orchestrator` copies the template and
+can overlap a scheduled or another manual invocation. The installation has no
+cross-process dispatch reservation or cleanup lock; `max-workers` and the
+inspection-to-worker reservation are not a distributed semaphore. Concurrent
+invocations can race on inventory, dispatch, result consumption, and cleanup.
+They can exceed the intended worker limit or report missing evidence after
+another consumer deletes it. Use `max-workers` within one invocation for
+parallel PVC processing. Full overlapping-invocation support would need a
+separate approved coordination design.
+
+Exact PVC annotation patches retry Kubernetes resourceVersion conflicts up to
+five attempts, reading the PVC and revalidating every selected precondition on
+each attempt. Authorization failures, other API errors, and failed readback
+remain errors. One-shot backup and restore requests never become successful
+merely because another invocation consumed them. Backup authorization checks
+that the inspected run and force request still match, including when either
+was absent.
+
+Successful backup projection uses a fresh PVC and atomically records backup
+and any achieved verification/prune milestones while clearing `current-run`.
+If another consumer has already recorded the same backup run and exact snapshot
+completion time, with no current run, projection is idempotent. An interrupted
+partial projection can be completed under those same run/time preconditions;
+component timestamps cannot move backwards. A changed projection precondition
+permits at most five fresh decision attempts. A different current run, a
+nonmatching finalized result, or incompatible component state fails closed.
+These bounded retries tolerate result-recording races; they do not make the
+whole invocation concurrently safe. Successful milestones still precede
+ownership-validated worker and artifact deletion, and unresolved projection
+preserves its evidence.
+
+Only a missing or malformed termination message from the exact worker allows
+backup recovery by repository inspection. If Kubernetes cannot confirm the
+worker's identity, or its result names another run or operation, the
+orchestrator leaves the worker and its temporary resources in place.
+
+### Recovering a suspended or stale schedule
+
+1. Keep scheduling suspended while inspecting the installation. Use an explicit
+   Kubernetes context for every command; check the CronJob's `spec.suspend`,
+   schedule, arguments, image digest, and active Jobs/Pods, including manual
+   orchestrators. Wait for active orchestrators to exit before starting a
+   replacement. Preserve unresolved worker evidence.
+2. Build and publish the corrected combined image, pin its immutable digest in
+   the deployment source, render and review the configuration, and deploy while
+   keeping the CronJob suspended. The orchestrator container image and its
+   `--restic-image` worker argument must use the corrected image. Updating the
+   template does not update existing Jobs.
+3. Resume the CronJob in normal mode in the deployment source and cluster.
+   Unsuspending can start a Job immediately, subject to the CronJob's deadline
+   and missed-schedule rules. The next normal Job reconciles compatible
+   interrupted work and backs up overdue PVCs using their
+   `last-backup-completed-at` milestones. If you need an immediate run while
+   scheduling stays paused, start one normal manual Job from the corrected
+   template and let it finish before resuming the CronJob.
+4. Check the Job outcome and per-PVC backup, verification (when due), and
+   prune milestones. Inspect CronJob events if no Job starts. Alert on
+   suspension, failed Jobs, and stale per-PVC milestones. A successful no-op
+   Job alone does not demonstrate a recent backup.
+
 Render the desired configuration before applying it. The normal, verification,
 restore-only, and cleanup render shapes are covered by Jsonnet tests. For local
 runtime verification, see [TESTING.md](TESTING.md).

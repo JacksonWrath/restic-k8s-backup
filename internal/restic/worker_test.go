@@ -78,6 +78,9 @@ func TestBackupVerificationFailureKeepsCompletedResultAndSkipsMaintenance(t *tes
 	if err == nil {
 		t.Fatal("RunBackup() error = nil, want verification failure")
 	}
+	if fake.hasCall("--parent") {
+		t.Fatalf("first backup supplied a nonexistent parent: %q", fake.callContaining("backup"))
+	}
 	if !result.Backup.Succeeded || result.BackupSnapshotID != completed.ID || !result.Verification.Attempted || result.Verification.Succeeded || result.Retention.Attempted || result.Prune.Attempted {
 		t.Fatalf("result = %#v, want strongest completed backup result with skipped maintenance", result)
 	}

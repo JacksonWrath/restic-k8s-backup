@@ -161,7 +161,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 	for _, tag := range tags.Values() {
 		arguments = append(arguments, "--tag", tag)
 	}
-	if err == nil {
+	if parent.ID != "" {
 		arguments = append(arguments, "--parent", parent.ID)
 	}
 	arguments = append(arguments, input.ClonePath)

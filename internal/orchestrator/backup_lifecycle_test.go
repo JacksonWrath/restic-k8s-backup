@@ -14,6 +14,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -208,6 +209,48 @@ func TestBackupForcePatchIsExactAndOneShot(t *testing.T) {
 	}
 }
 
+func TestBackupAuthorizationPreservesRequestsThatArriveAfterInspection(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+		onConflict       bool
+	}{
+		{"other run", run.AnnotationCurrentRun, string(testRunID(t, "fedcba9876543210")), false},
+		{"force before refresh", run.AnnotationForceBackup, "true", false},
+		{"force during patch", run.AnnotationForceBackup, "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := enabledPVC("apps", "data")
+			changed := pvc.DeepCopy()
+			changed.Annotations = map[string]string{tc.key: tc.value}
+			client := fake.NewSimpleClientset(changed)
+			if tc.onConflict {
+				client = fake.NewSimpleClientset(pvc)
+				resource := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+				client.PrependReactor("patch", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if changed.ResourceVersion != "" {
+						return false, nil, nil
+					}
+					changed.ResourceVersion = "2"
+					if err := client.Tracker().Update(resource, changed, "apps"); err != nil {
+						return true, nil, err
+					}
+					return true, nil, apierrors.NewConflict(resource.GroupResource(), pvc.Name, errors.New("new request"))
+				})
+			}
+			dynamic := newDynamicClient()
+			o := testOrchestratorWithDynamic(client, dynamic)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			absent := inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil)
+			_, err := o.authorizeBackupWorker(ctx, pvc, absent, true)
+			got := pvcForTest(t, client).Annotations
+			if !errors.Is(err, kube.ErrPVCAnnotationPrecondition) || len(got) != 1 || got[tc.key] != tc.value || len(dynamic.Actions()) != 0 {
+				t.Fatalf("stale authorization: annotations=%v, snapshot actions=%d, err=%v", got, len(dynamic.Actions()), err)
+			}
+		})
+	}
+}
+
 func TestBackupCurrentRunTransitions(t *testing.T) {
 	current := testRunID(t, "0123456789abcdef")
 	newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
@@ -394,6 +437,63 @@ func TestMissingOrInvalidTerminalBackupResultRecoversOnlyThroughInspection(t *te
 			}
 			assertWorkerDeletedBeforeTemporaryPVCs(t, client.Actions(), worker.Name, workerPod.Name)
 		})
+	}
+}
+
+func TestKnownBackupResultWithFailedProjectionBlocksRepositoryFallback(t *testing.T) {
+	current := testRunID(t, "0123456789abcdef")
+	result := backupWorkerResult(current, true, run.ComponentResult{}, run.ComponentResult{Attempted: true, Succeeded: true})
+	encoded, err := run.Encode(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, pod := workerFixture(t, resourceName("backup", "data", current), "data", run.OperationBackup, true, string(encoded))
+	worker.Status.Failed, worker.Status.Succeeded = 0, 1
+	pod.Status.Phase = corev1.PodSucceeded
+	for _, spec := range []*corev1.PodSpec{&worker.Spec.Template.Spec, &pod.Spec} {
+		for i, value := range spec.Containers[0].Env {
+			if value.Name == "RESTIC_WORKER_PRUNE" {
+				spec.Containers[0].Env[i].Value = "true"
+			}
+		}
+	}
+	pvc := enabledPVC("apps", "data")
+	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(current)}
+	snapshot := inspectionSnapshot(current, true, result.BackupCompletedAt)
+	snapshot.ID = result.BackupSnapshotID
+	lookup := repository.InspectionLookup{Found: true, Snapshot: snapshot}
+	inspection, inspectionPod := terminalInspection(t, "inspect-recovery", "data", current, inspectionResult(repository.InspectionRepositoryReadable, lookup, &lookup))
+	client := fake.NewSimpleClientset(worker, pod, pvc, inspection, inspectionPod)
+	dynamic := newDynamicClient()
+	seedBackupArtifacts(t, client, dynamic, pvc, current, false)
+
+	// Exhaust retries for the full result. A backup-only patch would succeed,
+	// so repository fallback would hide the unrecorded prune milestone.
+	resource := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+	conflict := apierrors.NewConflict(resource.GroupResource(), pvc.Name, errors.New("full result patch conflicted"))
+	client.PrependReactor("patch", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if strings.Contains(string(action.(k8stesting.PatchAction).GetPatch()), run.AnnotationLastPruneCompletedAt) {
+			return true, nil, conflict
+		}
+		return false, nil, nil
+	})
+	o := testOrchestratorWithDynamic(client, dynamic)
+	o.now = func() time.Time { return time.Date(2026, 8, 4, 13, 30, 0, 0, time.UTC) }
+	o.pollInterval = time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := runCapturedWorkSet(ctx, o, "apps"); !errors.Is(err, conflict) {
+		t.Fatalf("expected failed result projection, got %v", err)
+	}
+	for _, actions := range [][]k8stesting.Action{client.Actions(), dynamic.Actions()} {
+		for _, action := range actions {
+			if action.GetVerb() == "delete" {
+				t.Errorf("projection failure deleted evidence: %v", action)
+			}
+		}
+	}
+	if updated := pvcForTest(t, client); updated.Annotations[run.AnnotationCurrentRun] != string(current) || updated.Annotations[run.AnnotationLastBackupRun] != "" {
+		t.Fatalf("projection failure advanced the backup using weaker repository evidence: %v", updated.Annotations)
 	}
 }
 

@@ -131,7 +131,9 @@ environment variables, validation, and resource mechanics are documented in
 
 ## Common operations
 
-Trigger the deployed CronJob immediately:
+For an immediate manual run, suspend the CronJob first and wait for every
+scheduled or manual orchestrator invocation for this installation to exit.
+Suspension does not stop existing Jobs. Then trigger the deployed template:
 
 ```sh
 kubectl create job \
@@ -139,6 +141,14 @@ kubectl create job \
   manual-backup-run \
   -n backup-system
 ```
+
+Wait for the manual Job to finish and inspect its outcome before resuming the
+CronJob. `concurrencyPolicy: Forbid` covers CronJob-controller scheduling; it
+does not serialize `kubectl create job --from=cronjob/...` with scheduled or
+other manual invocations. Overlapping orchestrators are not a supported way to
+increase throughput; use `maxWorkers`. See the
+[operations guide](docs/IMPLEMENTATION.md#manual-invocations-and-overlap) for
+conflict handling and recovery from a suspended schedule.
 
 For a declarative restore, first stop workloads that write to the PVC, then set
 a full 64-character Restic snapshot ID only when you do not want the newest

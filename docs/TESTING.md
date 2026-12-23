@@ -46,6 +46,24 @@ Focused orchestrator coverage for the invocation work-set change must prove:
 - an unreadable result or failed milestone projection preserves evidence and
   prevents a successful orchestrator exit.
 
+Focused conflict regression checks:
+
+```sh
+go test ./internal/kube -run '^TestCompareAndPatchPVCAnnotations'
+go test ./internal/orchestrator -run '^(TestBackupAuthorizationPreservesRequestsThatArriveAfterInspection|TestWorkerObservationFailureBlocksRepositoryFallback)$'
+go test ./internal/orchestrator -run '^(TestTerminalBackupProjectionRaces|TestKnownBackupResultWithFailedProjectionBlocksRepositoryFallback)$'
+```
+
+These tests inject API conflicts with fake reactors because the ordinary fake
+tracker does not enforce resourceVersion concurrency. They check fresh versions,
+unchanged annotation preconditions, bounded retries, identical-result races
+before and during projection, conflicting run/time changes, and durable
+projection before cleanup. If recording a valid terminal result fails, the
+invocation must preserve the worker and temporary resources even when a
+repository inspection can confirm the backup. Manual and scheduled
+invocations must still be serialized as described in the
+[operations guide](IMPLEMENTATION.md#manual-invocations-and-overlap).
+
 ## Docker-backed Restic integration
 
 Run the real-Restic integration target separately:

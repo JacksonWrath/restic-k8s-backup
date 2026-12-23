@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -414,6 +415,10 @@ func (c *Client) exactWorkerPod(ctx context.Context, job *batchv1.Job) (*corev1.
 	return pod, nil
 }
 
+// ErrUnreadableWorkerResult distinguishes missing or malformed termination
+// messages on an observed worker from failures to establish its identity.
+var ErrUnreadableWorkerResult = errors.New("unreadable worker result")
+
 // WorkerResult decodes the bounded structured termination message emitted by
 // the sole worker container and verifies it belongs to the expected run.
 func (c *Client) WorkerResult(ctx context.Context, namespace, name string, identity ManagedIdentity) (run.Result, error) {
@@ -427,14 +432,14 @@ func (c *Client) WorkerResult(ctx context.Context, namespace, name string, ident
 		}
 		result, err := run.Decode([]byte(status.State.Terminated.Message))
 		if err != nil {
-			return run.Result{}, fmt.Errorf("decode worker result for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			return run.Result{}, fmt.Errorf("%w for Pod %s/%s: %w", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, err)
 		}
 		if result.RunID != identity.RunID || result.Operation != identity.Operation {
 			return run.Result{}, fmt.Errorf("worker result identity does not match Job %s/%s", namespace, name)
 		}
 		return result, nil
 	}
-	return run.Result{}, fmt.Errorf("worker Pod %s/%s has no terminated %s container", pod.Namespace, pod.Name, WorkerContainerName)
+	return run.Result{}, fmt.Errorf("%w: worker Pod %s/%s has no terminated %s container", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, WorkerContainerName)
 }
 
 type WorkerSpec struct {

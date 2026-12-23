@@ -107,23 +107,23 @@ func dueTime(value string, interval time.Duration, now func() time.Time) bool {
 // one-shot force consumption, and artifact construction in backup.go.  The
 // lifecycle runner owns only the reservation around the resulting exact Job.
 func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result repository.InspectionResult, canCreate bool) (pvcWorkerAuthorization, error) {
-	state, err := o.parseBackupState(pvc)
+	inspected, err := o.parseBackupState(pvc)
 	if err != nil {
 		return pvcWorkerAuthorization{}, err
 	}
 	// An unreadable inspection is never evidence that current work is
 	// incomplete. Preserve the worker and artifacts for exact later recovery.
 	if result.Status == repository.InspectionRepositoryError {
-		if state.current != "" {
+		if inspected.current != "" {
 			return pvcWorkerAuthorization{}, blockedAuthorizationError(fmt.Errorf("repository inspection: %s", result.Error))
 		}
 		return pvcWorkerAuthorization{}, fmt.Errorf("repository inspection: %s", result.Error)
 	}
-	current, replacingIncomplete := state.current, false
+	current, replacingIncomplete := inspected.current, false
 	if current != "" {
 		identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}
 		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
-			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationCurrentRun: ptr(string(current))}, map[string]string{run.AnnotationLastBackupRun: string(current), run.AnnotationLastBackupCompletedAt: result.CurrentRun.Snapshot.Time}, run.AnnotationCurrentRun); err != nil {
+			if err := o.recordBackupMilestones(ctx, pvc, current, result.CurrentRun.Snapshot.Time, nil); err != nil {
 				return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 			}
 			o.logger.Info("backup PVC milestone recovered", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", current, "snapshot_id", result.CurrentRun.Snapshot.ID, "completed_at", result.CurrentRun.Snapshot.Time)
@@ -138,7 +138,7 @@ func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.Pe
 	if err != nil {
 		return pvcWorkerAuthorization{}, err
 	}
-	state, err = o.parseBackupState(fresh)
+	state, err := o.parseBackupState(fresh)
 	if err != nil {
 		return pvcWorkerAuthorization{}, err
 	}
@@ -159,14 +159,14 @@ func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.Pe
 	if err != nil {
 		return pvcWorkerAuthorization{}, err
 	}
-	expected := map[string]*string{run.AnnotationCurrentRun: nil}
-	if state.current != "" {
-		old := string(state.current)
-		expected[run.AnnotationCurrentRun] = &old
+	// Only the inspected incomplete run may be replaced. A new run or force
+	// request that arrived during inspection belongs to the next invocation.
+	expected := map[string]*string{run.AnnotationCurrentRun: nil, run.AnnotationForceBackup: nil}
+	if replacingIncomplete {
+		expected[run.AnnotationCurrentRun] = ptr(string(current))
 	}
-	if _, ok := fresh.Annotations[run.AnnotationForceBackup]; ok {
-		v := fresh.Annotations[run.AnnotationForceBackup]
-		expected[run.AnnotationForceBackup] = &v
+	if inspected.force {
+		expected[run.AnnotationForceBackup] = ptr("true")
 	}
 	if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup); err != nil {
 		return pvcWorkerAuthorization{}, blockedAuthorizationError(err)

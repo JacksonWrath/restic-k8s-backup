@@ -172,12 +172,14 @@ class InfrastructureSmoke:
         loaded = self.tools.minikube(
             "ssh",
             "--",
-            "docker",
-            "image",
-            "inspect",
+            "sudo",
+            "crictl",
+            "inspecti",
+            "-o",
+            "go-template",
+            "--template",
+            "{{.status.id}}",
             COMBINED_IMAGE,
-            "--format",
-            "{{.Id}}",
         ).stdout.strip()
         loaded_digest = self._exact_digest(loaded, "loaded combined image")
         self._apply(self._smoke_pod_resource())
