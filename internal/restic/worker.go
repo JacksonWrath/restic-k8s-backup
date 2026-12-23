@@ -1,6 +1,7 @@
 package restic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -472,6 +473,7 @@ func compareRestoredTree(clonePath, verificationPath string) error {
 }
 
 func compareTree(expectedRoot, actualRoot string) error {
+	var comparer fileComparer
 	if err := filepath.WalkDir(expectedRoot, func(expectedPath string, expectedEntry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -493,15 +495,22 @@ func compareTree(expectedRoot, actualRoot string) error {
 			return fmt.Errorf("type mismatch at %s", relative)
 		}
 		if expectedInfo.Mode().IsRegular() {
-			expected, err := os.ReadFile(expectedPath)
+			expected, err := os.Open(expectedPath)
 			if err != nil {
 				return err
 			}
-			actual, err := os.ReadFile(actualPath)
+			defer expected.Close()
+			actual, err := os.Open(actualPath)
 			if err != nil {
 				return err
 			}
-			if string(expected) != string(actual) {
+			defer actual.Close()
+
+			equal, err := comparer.equal(expected, actual)
+			if err != nil {
+				return err
+			}
+			if !equal {
 				return fmt.Errorf("file content mismatch at %s", relative)
 			}
 		}
@@ -529,4 +538,28 @@ func compareTree(expectedRoot, actualRoot string) error {
 		}
 		return nil
 	})
+}
+
+// A tree walk compares one file pair at a time, so it can reuse both buffers.
+type fileComparer struct {
+	expected, actual [256 * 1024]byte
+}
+
+func (c *fileComparer) equal(expected, actual io.ReaderAt) (bool, error) {
+	for offset := int64(0); ; offset += int64(len(c.expected)) {
+		n, expectedErr := expected.ReadAt(c.expected[:], offset)
+		if expectedErr != nil && expectedErr != io.EOF {
+			return false, expectedErr
+		}
+		m, actualErr := actual.ReadAt(c.actual[:], offset)
+		if actualErr != nil && actualErr != io.EOF {
+			return false, actualErr
+		}
+		if !bytes.Equal(c.expected[:n], c.actual[:m]) {
+			return false, nil
+		}
+		if expectedErr == io.EOF && actualErr == io.EOF {
+			return true, nil
+		}
+	}
 }

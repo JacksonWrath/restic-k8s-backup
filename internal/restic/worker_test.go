@@ -153,6 +153,73 @@ func TestRestoreVerificationPreservesMountedRootAndClearsChildren(t *testing.T) 
 	}
 }
 
+func TestCompareRestoredTreeFileContents(t *testing.T) {
+	t.Parallel()
+	const blockSize = len(fileComparer{}.expected)
+	data := bytes.Repeat([]byte{0, 0xff, 0x42}, blockSize)
+	withTail := data[:2*blockSize+1]
+	corrupt := bytes.Clone(withTail)
+	corrupt[len(corrupt)-1] ^= 1
+	for _, test := range []struct {
+		name            string
+		clone, restored []byte
+		wantMismatch    bool
+	}{
+		{name: "empty"},
+		{name: "full blocks", clone: data, restored: data},
+		{name: "partial final block", clone: withTail, restored: withTail},
+		{name: "changed last byte", clone: withTail, restored: corrupt, wantMismatch: true},
+		{name: "truncated at block boundary", clone: withTail, restored: data[:2*blockSize], wantMismatch: true},
+		{name: "extra byte", clone: withTail, restored: data[:len(withTail)+1], wantMismatch: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clone, restored := t.TempDir(), t.TempDir()
+			if err := os.WriteFile(filepath.Join(clone, "data.bin"), test.clone, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(restored, "data.bin"), test.restored, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := compareRestoredTree(clone, restored)
+			if test.wantMismatch {
+				if err == nil || err.Error() != "file content mismatch at data.bin" {
+					t.Fatalf("compareRestoredTree() error = %v, want content mismatch at data.bin", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFileComparerStopsAtMismatchOrReadError(t *testing.T) {
+	t.Parallel()
+	var comparer fileComparer
+	block := make([]byte, len(comparer.expected))
+	good := bytes.NewReader(block)
+	bad := failAfterBlock{err: errors.New("read failed")}
+	if equal, err := comparer.equal(bad, good); equal || !errors.Is(err, bad.err) {
+		t.Fatalf("clone read failure returned (%t, %v)", equal, err)
+	}
+	if equal, err := comparer.equal(good, bad); equal || !errors.Is(err, bad.err) {
+		t.Fatalf("restored read failure returned (%t, %v)", equal, err)
+	}
+	block[0] = 1
+	if equal, err := comparer.equal(good, bad); equal || err != nil {
+		t.Fatalf("first block mismatch returned (%t, %v), want mismatch before second read", equal, err)
+	}
+}
+
+type failAfterBlock struct{ err error }
+
+func (r failAfterBlock) ReadAt(p []byte, offset int64) (int, error) {
+	if offset != 0 {
+		return 0, r.err
+	}
+	clear(p)
+	return len(p), nil
+}
+
 func TestRestoreTargetSafetyAndAuthorizedDelete(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
