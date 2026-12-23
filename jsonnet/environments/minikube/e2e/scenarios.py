@@ -850,6 +850,7 @@ class BackupScenario:
         if not prior_run or not prior_completion or prior_annotations.get(CURRENT_RUN):
             raise HarnessError("not-due baseline did not contain only a complete backup milestone")
         prior_ids = snapshot_ids(prior_snapshots)
+        self.remove_normal_inspector()
         self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         annotations = self.annotations(self.source_pvc())
         if annotations.get(CURRENT_RUN):
@@ -991,6 +992,19 @@ class BackupScenario:
             exactly_one(pods, "independent Restic inspector Pod")
         self._wait_for_ready_pod(self.identity.inspector_pod)
 
+    def remove_normal_inspector(self) -> None:
+        # A read-only NFS mount can retain stale directory entries across a
+        # separate writer's invocation. Remount before comparing snapshot sets.
+        self.tools.kubectl(
+            "delete",
+            "pod",
+            self.identity.inspector_pod,
+            "--namespace",
+            self.identity.namespace,
+            "--ignore-not-found",
+            "--wait=true",
+        )
+
     def _source_resources(self) -> list[dict[str, Any]]:
         return [
             {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": SOURCE_SECRET, "namespace": CONTROLLER_NAMESPACE}, "type": "Opaque", "stringData": {SOURCE_SECRET_KEY: "minikube-local-test-secret"}},
@@ -1126,17 +1140,6 @@ class CleanupIsolationScenario(BackupScenario):
         )
         if ENABLED in current_labels:
             raise HarnessError("invalid PVC remained enabled after its supported opt-out")
-
-    def remove_normal_inspector(self) -> None:
-        self.tools.kubectl(
-            "delete",
-            "pod",
-            self.identity.inspector_pod,
-            "--namespace",
-            self.identity.namespace,
-            "--ignore-not-found",
-            "--wait=true",
-        )
 
     def assert_no_active_mount_of_managed_nfs(self) -> None:
         for pod in self.reads.list("pod", namespace=self.identity.namespace):
@@ -1335,6 +1338,7 @@ def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke
         if complete_snapshots(first_snapshots, scenario.identity) != [first_snapshot]:
             raise HarnessError("fresh backup did not produce exactly one complete Restic snapshot")
         scenario.assert_not_due_noop(first_pvc, first_snapshots)
+        scenario.remove_normal_inspector()
         scenario.request_force_backup()
         scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         scenario.assert_force_backup_consumed()

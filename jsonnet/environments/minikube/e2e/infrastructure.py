@@ -12,7 +12,7 @@ from typing import Any
 from .commands import CommandRunner, Tools
 from .config import HarnessConfig
 from .diagnostics import Diagnostics
-from .errors import CommandFailure, HarnessError
+from .errors import HarnessError
 from .kubernetes import KubeReads
 from .lifecycle import CleanupPlan, CleanProfile, retry_startup_once, run_with_cleanup
 
@@ -220,35 +220,31 @@ class InfrastructureSmoke:
         self._progress("recreating the same static mount shape to prove retained repository data")
         self._apply(self._repository_resources())
         self._wait_for_pvc(REPOSITORY_PVC)
-        self._apply(self._repository_client(READER_POD, read_only=True))
-        self.cleanup.register("repository read-only client", self._cleanup_repository_reader)
-        self._wait_for_pod(READER_POD, INFRA_NAMESPACE)
-        self.tools.kubectl(
-            "exec",
-            READER_POD,
-            "--namespace",
-            INFRA_NAMESPACE,
-            "--",
+        # Keep the completed smoke Pod as evidence without pinning a shared
+        # read-only NFS directory cache across the scenarios' repository writes.
+        reader = self._repository_client(READER_POD, read_only=True)
+        reader[0]["spec"]["containers"][0]["command"] = [
             "/bin/sh",
             "-ec",
             "test -f /repository/sentinel/nested/file; "
             "test -d /repository/sentinel/empty-directory; "
-            "test \"$(cat /repository/sentinel/nested/file)\" = persistent-sentinel",
-        )
-        try:
-            self.tools.kubectl(
-                "exec",
-                READER_POD,
-                "--namespace",
-                INFRA_NAMESPACE,
-                "--",
-                "/bin/sh",
-                "-ec",
-                "printf refused > /repository/sentinel/write-must-fail",
-            )
-        except CommandFailure:
-            return
-        raise HarnessError("read-only remount unexpectedly allowed a repository write")
+            "test \"$(cat /repository/sentinel/nested/file)\" = persistent-sentinel; "
+            "if printf refused > /repository/sentinel/write-must-fail; then "
+            "echo 'read-only remount unexpectedly allowed a repository write' > /dev/termination-log; "
+            "exit 1; fi",
+        ]
+        self._apply(reader)
+        self.cleanup.register("repository read-only client", self._cleanup_repository_reader)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            pod = self.reads.get("pod", READER_POD, INFRA_NAMESPACE)
+            phase = pod.get("status", {}).get("phase")
+            if phase == "Succeeded":
+                return
+            if phase == "Failed":
+                raise HarnessError(f"repository persistence or read-only check failed in {INFRA_NAMESPACE}/{READER_POD}")
+            time.sleep(1)
+        raise HarnessError(f"timed out waiting for repository checks in {INFRA_NAMESPACE}/{READER_POD}")
 
     def _apply(self, resources: list[dict[str, Any]]) -> None:
         self.tools.kubectl(
