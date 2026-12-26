@@ -1,4 +1,5 @@
 /backup-orchestrator
+/backup-metrics-exporter
 /.cache/
 /bin/
 .tmp

@@ -19,6 +19,7 @@ const (
 	AnnotationRestoreSnapshot             = "backup.restic.io/restore-snapshot"
 	AnnotationRestoreAllowNonEmpty        = "backup.restic.io/restore-allow-non-empty"
 	AnnotationCurrentRun                  = "backup.restic.io/current-run"
+	AnnotationBackupProblems              = "backup.restic.io/backup-problems"
 	AnnotationLastBackupRun               = "backup.restic.io/last-backup-run"
 	AnnotationLastBackupCompletedAt       = "backup.restic.io/last-backup-completed-at"
 	AnnotationLastVerificationCompletedAt = "backup.restic.io/last-verification-completed-at"

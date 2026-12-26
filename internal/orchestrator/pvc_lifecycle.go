@@ -97,28 +97,40 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 		}
 		worker, _, err := o.kube.WaitForReattachedManagedWorker(ctx, *plan.ReattachedSpec, o.pollInterval)
 		if err != nil {
+			if plan.ReattachedWorker.Identity.Operation == run.OperationBackup {
+				err = o.backupFailure(ctx, pvc, plan.ReattachedWorker.Identity.RunID, err, run.ProblemWorkerFailed)
+			}
 			return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &plan.ReattachedWorker.Identity}, err
 		}
 		return o.finishPVCLifecycleWorker(ctx, pvc, worker)
 	}
 
+	inspectionFailure := func(err error, reasons ...run.ProblemReason) (pvcLifecycleOutcome, error) {
+		if plan.Inspection.Spec.Identity.Operation == run.OperationBackup {
+			err = o.backupFailure(ctx, pvc, "", err, reasons...)
+		}
+		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, err
+	}
 	if plan.Inspection.Source == pvcInspectionFresh {
 		if _, err := o.kube.CreateInspectionJob(ctx, plan.Inspection.Spec); err != nil {
-			return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, err
+			return inspectionFailure(err, run.ProblemRepositoryInspectionFailed)
 		}
 	}
 	_, _, err := o.kube.WaitForInspectionJob(ctx, plan.Inspection.Spec, o.pollInterval)
 	if err != nil {
-		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, err
+		return inspectionFailure(err, run.ProblemRepositoryInspectionFailed)
 	}
 	result, err := o.kube.InspectionResult(ctx, plan.Inspection.Spec)
 	if err != nil {
-		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, err
+		return inspectionFailure(err, run.ProblemRepositoryInspectionFailed)
 	}
 	// The inspection is read-only preflight history.  Delete it only after its
 	// bounded result is safely consumed, before entering the policy boundary.
 	if err := o.kube.DeleteInspectionJob(ctx, plan.Inspection.Spec); err != nil {
-		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, err
+		if result.Status == repository.InspectionRepositoryError {
+			return inspectionFailure(err, run.ProblemRepositoryInspectionFailed, run.ProblemCleanupFailed)
+		}
+		return inspectionFailure(err, run.ProblemCleanupFailed)
 	}
 	o.logger.Info("inspection result consumed", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", plan.Inspection.Spec.Identity.Operation, "run_id", plan.Inspection.Spec.Identity.RunID, "status", result.Status, "reattached", plan.Inspection.Source == pvcInspectionReattached)
 
@@ -137,13 +149,23 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 		return pvcLifecycleOutcome{State: pvcLifecycleNoop}, nil
 	}
 	if _, err := o.kube.CreateWorker(ctx, *authorization.Worker); err != nil {
+		reasons := []run.ProblemReason{run.ProblemWorkerFailed}
 		if authorization.OnCreateFailure != nil {
-			err = joinLifecycleError(err, authorization.OnCreateFailure(ctx))
+			if cleanupErr := authorization.OnCreateFailure(ctx); cleanupErr != nil {
+				err = joinLifecycleError(err, cleanupErr)
+				reasons = append(reasons, run.ProblemCleanupFailed)
+			}
+		}
+		if authorization.Worker.Identity.Operation == run.OperationBackup {
+			err = o.backupFailure(ctx, pvc, authorization.Worker.Identity.RunID, err, reasons...)
 		}
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &authorization.Worker.Identity}, err
 	}
 	worker, _, err := o.kube.WaitForManagedWorker(ctx, *authorization.Worker, o.pollInterval)
 	if err != nil {
+		if authorization.Worker.Identity.Operation == run.OperationBackup {
+			err = o.backupFailure(ctx, pvc, authorization.Worker.Identity.RunID, err, run.ProblemWorkerFailed)
+		}
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &authorization.Worker.Identity}, err
 	}
 	return o.finishPVCLifecycleWorker(ctx, pvc, worker)
@@ -175,7 +197,7 @@ func lifecycleAuthorizationBlocked(err error) bool {
 // cleanup to their existing owners.  In particular, terminal-result or
 // projection uncertainty is not converted into a cleanup attempt.
 func (o *Orchestrator) finishPVCLifecycleWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, worker kube.ManagedWorker) (pvcLifecycleOutcome, error) {
-	fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
+	fresh, err := o.kube.RefreshPVC(ctx, pvc)
 	if err != nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &worker.Identity}, err
 	}

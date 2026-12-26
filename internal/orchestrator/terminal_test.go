@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
@@ -94,6 +95,7 @@ func TestTerminalBackupProjectionRaces(t *testing.T) {
 		{name: "partial earlier projection", change: map[string]string{run.AnnotationLastBackupRun: string(id), run.AnnotationLastBackupCompletedAt: result.BackupCompletedAt}, clearCurrent: true, beforeRead: true, wantPatches: 1},
 		{name: "different current run during patch", change: map[string]string{run.AnnotationCurrentRun: other}, wantErr: true, wantPatches: 1},
 		{name: "different current run with identical milestone", change: map[string]string{run.AnnotationCurrentRun: other, run.AnnotationLastBackupRun: string(id), run.AnnotationLastBackupCompletedAt: result.BackupCompletedAt}, beforeRead: true, wantErr: true},
+		{name: "changed baseline with same current run", change: map[string]string{run.AnnotationLastBackupRun: other, run.AnnotationLastBackupCompletedAt: recentCompletion}, wantErr: true, wantPatches: 1},
 		{name: "different finalized run", change: map[string]string{run.AnnotationLastBackupRun: other, run.AnnotationLastBackupCompletedAt: recentCompletion}, clearCurrent: true, wantErr: true, wantPatches: 1},
 		{name: "different completion for same run", change: map[string]string{run.AnnotationLastBackupRun: string(id), run.AnnotationLastBackupCompletedAt: recentCompletion}, clearCurrent: true, wantErr: true, wantPatches: 1},
 		{name: "missing durable result", clearCurrent: true, beforeRead: true, wantErr: true},
@@ -106,8 +108,9 @@ func TestTerminalBackupProjectionRaces(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			worker, pod := workerFixture(t, "backup-terminal", "data", run.OperationBackup, true, string(encoded))
+			worker, pod := terminalBackupFixture(t, "backup-terminal", result.RunID, string(encoded), true, true)
 			worker.Status.Failed, worker.Status.Succeeded = 0, 1
+			pod.Status.Phase = corev1.PodSucceeded
 			pvc := enabledPVC("apps", "data")
 			pvc.ResourceVersion = "7"
 			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(id)}
@@ -207,6 +210,97 @@ func TestTerminalBackupProjectionRaces(t *testing.T) {
 			}
 			if got := pvcForTest(t, client).Annotations["unrelated"]; got != tc.change["unrelated"] {
 				t.Fatalf("unrelated annotation changed: %q", got)
+			}
+		})
+	}
+}
+
+func TestProblemConflictUnionsReasonsWithMilestones(t *testing.T) {
+	ctx := context.Background()
+	id := testRunID(t, "0123456789abcdef")
+	pvc := enabledPVC("apps", "data")
+	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(id)}
+	client := fake.NewSimpleClientset(pvc)
+	o := testOrchestrator(client)
+	o.config.RecordBackupProblems = true
+	patches := 0
+	client.PrependReactor("patch", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		patches++
+		if patches > 1 {
+			return false, nil, nil
+		}
+		concurrent := pvc.DeepCopy()
+		concurrent.Annotations[run.AnnotationBackupProblems] = `{"reasons":["cleanup_failed"]}`
+		resource := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+		if err := client.Tracker().Update(resource, concurrent, "apps"); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil, apierrors.NewConflict(resource.GroupResource(), "data", errors.New("changed marker"))
+	})
+	result := backupWorkerResult(id, true, run.ComponentResult{Attempted: true}, run.ComponentResult{})
+	for range 2 {
+		if err := o.projectWorkerMilestones(ctx, pvc, result, run.ProblemVerificationFailed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := pvcForTest(t, client)
+	if patches != 2 || fresh.Annotations[run.AnnotationLastBackupRun] != string(id) || fresh.Annotations[run.AnnotationCurrentRun] != "" {
+		t.Fatalf("patches=%d, state=%v", patches, fresh.Annotations)
+	}
+	assertProblems(t, fresh, id, run.ProblemVerificationFailed, run.ProblemCleanupFailed)
+}
+
+func TestIncompleteProofPreservesMarkerAndBackupMilestone(t *testing.T) {
+	ctx := context.Background()
+	id := testRunID(t, "0123456789abcdef")
+	for _, tc := range []struct {
+		name                               string
+		failedPod, missingPrune, interrupt bool
+	}{
+		{name: "contradictory Pod", failedPod: true},
+		{name: "due prune omitted", missingPrune: true},
+		{name: "interrupted after cleanup", interrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := backupWorkerResult(id, true, run.ComponentResult{}, run.ComponentResult{})
+			encoded, err := run.Encode(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, pod := terminalBackupFixture(t, resourceName("backup", "data", id), id, string(encoded), false, tc.missingPrune)
+			job.Status.Failed, job.Status.Succeeded = 0, 1
+			if !tc.failedPod {
+				pod.Status.Phase = corev1.PodSucceeded
+			}
+			pvc := enabledPVC("apps", "data")
+			pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(id), run.AnnotationBackupProblems: `{"reasons":["cleanup_failed"]}`}
+			client := fake.NewSimpleClientset(pvc, job, pod)
+			d := newDynamicClient()
+			seedBackupArtifacts(t, client, d, pvc, id, false)
+			o := testOrchestratorWithDynamic(client, d)
+			if tc.interrupt {
+				client.PrependReactor("patch", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					patch := string(action.(k8stesting.PatchAction).GetPatch())
+					if strings.Contains(patch, run.AnnotationBackupProblems) {
+						return true, nil, context.Canceled
+					}
+					return false, nil, nil
+				})
+			}
+			worker := kube.ManagedWorker{Job: job, Terminal: true, Succeeded: true, Identity: kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}}
+			outcome, err := o.finishPVCLifecycleWorker(ctx, pvc, worker)
+			if err == nil || (tc.interrupt && (!errors.Is(err, context.Canceled) || outcome.State != pvcLifecycleBlocked)) {
+				t.Fatalf("outcome=%v err=%v", outcome, err)
+			}
+			fresh := pvcForTest(t, client)
+			if fresh.Annotations[run.AnnotationLastBackupRun] != string(id) || jobCount(t, client, "apps") != 0 {
+				t.Fatal("lost backup milestone or skipped cleanup")
+			}
+			assertBackupArtifactsGone(t, client, d, id)
+			if tc.interrupt {
+				assertProblems(t, fresh, "", run.ProblemCleanupFailed)
+			} else {
+				assertProblems(t, fresh, id, run.ProblemCleanupFailed, run.ProblemWorkerResultFailed)
 			}
 		})
 	}

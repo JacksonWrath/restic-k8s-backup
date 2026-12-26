@@ -17,6 +17,7 @@ from .errors import HarnessError
 from .invocation import ExactInvocation, InvocationObservation
 from .infrastructure import (
     COMBINED_IMAGE,
+    EXPORTER_IMAGE,
     NFS_CSI_DRIVER,
     NFS_SERVER_DNS,
     NFS_SHARE,
@@ -30,6 +31,7 @@ from .polls import FinitePoller
 CLUSTER_NAME = "minikube"
 CONTROLLER_NAMESPACE = "default"
 CRONJOB_NAME = "backup-orchestrator"
+EXPORTER = "backup-metrics-exporter"
 MANAGED_BY = "backup.restic.io/managed-by"
 MANAGED_BY_VALUE = "restic-k8s-backup"
 INSTANCE = "backup.restic.io/instance"
@@ -38,6 +40,8 @@ SOURCE_PVC = "backup.restic.io/source-pvc"
 OPERATION = "backup.restic.io/operation"
 ENABLED = "backup.restic.io/enabled"
 FORCE_BACKUP = "backup.restic.io/force-backup"
+BACKUP_PROBLEMS = "backup.restic.io/backup-problems"
+RETENTION_DAILY = "backup.restic.io/retention-keep-daily"
 CURRENT_RUN = "backup.restic.io/current-run"
 LAST_BACKUP_RUN = "backup.restic.io/last-backup-run"
 LAST_BACKUP_COMPLETED_AT = "backup.restic.io/last-backup-completed-at"
@@ -1077,6 +1081,92 @@ class BackupScenario:
         self.tools.kubectl("delete", "pv", metadata_value(pv, "name", "scenario-managed NFS PersistentVolume"), "--wait=true")
 
 
+def exporter_scan(text: str) -> tuple[float, dict[str, float]]:
+    """Read only this fixture's simple, unescaped application samples."""
+    samples: dict[str, float] = {}
+    for line in text.splitlines():
+        if not line.startswith("restic_backup_"):
+            continue
+        try:
+            series, value = line.split("} ")
+            name, pairs = series.split("{")
+            key = name + "{" + ",".join(sorted(pairs.split(","))) + "}"
+            if key in samples:
+                raise HarnessError(f"duplicate exporter series {key}")
+            samples[key] = float(value)
+        except ValueError as error:
+            raise HarnessError(f"malformed exporter sample {line!r}") from error
+    timestamp = samples.pop(f'restic_backup_last_scan_timestamp_seconds{{backup_instance="{CLUSTER_NAME}"}}', None)
+    if timestamp is None:
+        raise HarnessError("exporter did not report its last complete scan timestamp")
+    return timestamp, samples
+
+
+class BackupSchedulingScenario(BackupScenario):
+    def ready_exporter(self) -> ResourceReference:
+        self.tools.kubectl(
+            "rollout", "status", f"deployment/{EXPORTER}", "--namespace", CONTROLLER_NAMESPACE, "--timeout=2m"
+        )
+        pods = self.reads.list(
+            "pod",
+            namespace=CONTROLLER_NAMESPACE,
+            selector=f"{MANAGED_BY}={MANAGED_BY_VALUE},{INSTANCE}={CLUSTER_NAME},app.kubernetes.io/component={EXPORTER}",
+        )
+        pod = exactly_one((p for p in pods if not p["metadata"].get("deletionTimestamp")), "exporter Pod")
+        if pod["spec"]["containers"][0]["image"] != EXPORTER_IMAGE:
+            raise HarnessError("exporter Pod did not use the dedicated metrics image")
+        if {SOURCE_PVC, RUN_ID, OPERATION}.intersection(labels(pod)):
+            raise HarnessError("exporter Pod carried ephemeral worker labels")
+        return resource_reference(pod, "exporter Pod")
+
+    def scrape(self) -> tuple[float, dict[str, float]]:
+        path = f"/api/v1/namespaces/{CONTROLLER_NAMESPACE}/services/{EXPORTER}:metrics/proxy/metrics"
+        response = self.tools.kubectl("get", "--raw", path, "--request-timeout=10s")
+        return exporter_scan(response.stdout)
+
+    def assert_next_scan(self, *, failed: bool) -> None:
+        instance = f'backup_instance="{CLUSTER_NAME}"'
+        expected = {
+            f"restic_backup_enabled_pvcs{{{instance}}}": len(self.source_pvc_names()),
+            f"restic_backup_unhealthy_pvcs{{{instance}}}": int(failed),
+        }
+        if failed:
+            source = f'pvc="{self.identity.source_pvc}",pvc_namespace="{self.identity.namespace}"'
+            expected[f'restic_backup_problem{{{instance},{source},reason="pvc_validation_failed"}}'] = 1
+        # A cached response from before the transition cannot prove persistence or recovery.
+        previous, _ = self.scrape()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            timestamp, samples = self.scrape()
+            if timestamp > previous:
+                if samples != expected:
+                    raise HarnessError(f"expected exporter samples {expected}, observed {samples}")
+                return
+        raise HarnessError(f"exporter did not publish a complete scan after {previous}")
+
+    def invalid_retention_poll(self, first_run: str, exporter: ResourceReference) -> None:
+        annotation = ("annotate", "pvc", self.identity.source_pvc, "--namespace", self.identity.namespace)
+        self.tools.kubectl(*annotation, f"{RETENTION_DAILY}=not-a-number")
+        self.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME, expect_success=False)
+        self.assert_validation_marker(first_run)
+        self.assert_next_scan(failed=True)
+        self.tools.kubectl("rollout", "restart", f"deployment/{EXPORTER}", "--namespace", CONTROLLER_NAMESPACE)
+        if self.ready_exporter().uid == exporter.uid:
+            raise HarnessError("exporter restart did not replace the original Pod")
+        self.assert_next_scan(failed=True)
+        self.tools.kubectl(*annotation, f"{RETENTION_DAILY}-")
+
+    def assert_validation_marker(self, run_id: str) -> None:
+        raw = self.annotations(self.source_pvc()).get(BACKUP_PROBLEMS, "null")
+        try:
+            marker = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise HarnessError("backup-problems annotation was not valid JSON") from error
+        if marker != {"reasons": ["pvc_validation_failed"], "blockedRun": run_id}:
+            raise HarnessError("invalid retention override did not leave the expected durable validation marker")
+
+
 class CleanupIsolationScenario(BackupScenario):
     """E4's two-PVC failure-isolation and label-authorized cleanup workflow."""
 
@@ -1308,9 +1398,10 @@ class CleanupIsolationScenario(BackupScenario):
 
 
 def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke | None = None) -> None:
-    scenario = BackupScenario(
+    scenario = BackupSchedulingScenario(
         config,
         "backup-scheduling",
+        render_environment_name="backup-scheduling",
         payload_mebibytes=192,
         additional_source_pvcs=("backup-scheduling-extra-a", "backup-scheduling-extra-b"),
         infrastructure=infrastructure,
@@ -1318,6 +1409,7 @@ def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke
 
     def exercise() -> None:
         scenario.assert_max_workers(MAX_WORKERS)
+        exporter = scenario.ready_exporter()
         first_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         capacity = WorkerCapacityTracker(
             scenario.reads, scenario.identity.namespace, scenario.source_pvc_names(), MAX_WORKERS
@@ -1327,6 +1419,8 @@ def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke
         )
         first_invocation.wait_for_terminal(on_observation=capacity.observe)
         capacity.assert_refilled_capacity()
+        if scenario.ready_exporter() != exporter:
+            raise HarnessError("exporter Pod did not survive the invocation that filled all worker slots")
         projected_runs = scenario.assert_all_backup_results_projected()
         if len(set(projected_runs.values())) != len(projected_runs):
             raise HarnessError("one invocation did not give each due PVC its own exact backup run")
@@ -1337,7 +1431,11 @@ def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke
         first_snapshots = scenario.snapshots()
         if complete_snapshots(first_snapshots, scenario.identity) != [first_snapshot]:
             raise HarnessError("fresh backup did not produce exactly one complete Restic snapshot")
+        scenario.assert_next_scan(failed=False)
+        scenario.invalid_retention_poll(first_run, exporter)
         scenario.assert_not_due_noop(first_pvc, first_snapshots)
+        scenario.assert_validation_marker(first_run)
+        scenario.assert_next_scan(failed=True)
         scenario.remove_normal_inspector()
         scenario.request_force_backup()
         scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
@@ -1348,6 +1446,9 @@ def backup_scheduling(config: HarnessConfig, infrastructure: InfrastructureSmoke
             raise HarnessError("forced invocation did not project one distinct backup run")
         forced_snapshot = scenario.assert_projected_snapshot(forced_run, forced_pvc)
         scenario.assert_all_safely_resolved_work_cleaned()
+        if BACKUP_PROBLEMS in scenario.annotations(forced_pvc):
+            raise HarnessError("a distinct successful backup retained the validation marker")
+        scenario.assert_next_scan(failed=False)
         completed = complete_snapshots(scenario.snapshots(), scenario.identity)
         completed_ids = {snapshot.get("id") for snapshot in completed}
         if len(completed) != 2 or {first_snapshot.get("id"), forced_snapshot.get("id")} != completed_ids:

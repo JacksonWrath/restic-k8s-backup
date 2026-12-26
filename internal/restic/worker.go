@@ -115,44 +115,10 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		return worker.fail(&result, err)
 	}
 
-	snapshots, err := worker.snapshots(ctx, repositoryPath)
+	parentID, err := worker.prepareBackupRepository(ctx, input, repositoryPath)
 	if err != nil {
-		if !input.InitializeIfMissing {
-			return worker.fail(&result, fmt.Errorf("open repository: %w", err))
-		}
-		if _, initErr := worker.command().Run(ctx, "-r", repositoryPath, "init", "--json"); initErr != nil {
-			return worker.fail(&result, fmt.Errorf("initialize absent repository: %w", initErr))
-		}
-		snapshots, err = worker.snapshots(ctx, repositoryPath)
-		if err != nil {
-			return worker.fail(&result, fmt.Errorf("list initialized repository snapshots: %w", err))
-		}
-		slog.Info("repository ready", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "state", "initialized")
-	} else {
-		slog.Info("repository ready", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "state", "opened")
-	}
-
-	lockContext, cancel := context.WithTimeout(ctx, worker.lockCleanupTimeout())
-	_, err = worker.command().Run(lockContext, "-r", repositoryPath, "unlock")
-	cancel()
-	if err != nil {
-		return worker.fail(&result, fmt.Errorf("remove stale Restic locks: %w", err))
-	}
-
-	abandoned, err := repository.AbandonedCandidates(snapshots, input.Repository, input.ActiveRuns)
-	if err != nil {
-		return worker.fail(&result, fmt.Errorf("identify abandoned candidates: %w", err))
-	}
-	for _, candidate := range abandoned {
-		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "forget", candidate.ID); err != nil {
-			return worker.fail(&result, fmt.Errorf("forget abandoned candidate %s: %w", candidate.ID, err))
-		}
-	}
-	slog.Info("repository cleanup completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "abandoned_candidates_removed", len(abandoned))
-
-	parent, err := repository.NewestCompleteSnapshot(snapshots, input.Repository)
-	if err != nil && !errors.Is(err, repository.ErrSnapshotNotFound) {
-		return worker.fail(&result, fmt.Errorf("resolve complete backup parent: %w", err))
+		result.RepositorySetupFailed = true
+		return worker.fail(&result, err)
 	}
 	tags, err := repository.BuildSnapshotTags(input.Repository, input.RunID, false, false)
 	if err != nil {
@@ -162,8 +128,8 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 	for _, tag := range tags.Values() {
 		arguments = append(arguments, "--tag", tag)
 	}
-	if parent.ID != "" {
-		arguments = append(arguments, "--parent", parent.ID)
+	if parentID != "" {
+		arguments = append(arguments, "--parent", parentID)
 	}
 	arguments = append(arguments, input.ClonePath)
 	result.Backup.Attempted = true
@@ -171,7 +137,7 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		return worker.fail(&result, backupCommandError(err))
 	}
 
-	snapshots, err = worker.snapshots(ctx, repositoryPath)
+	snapshots, err := worker.snapshots(ctx, repositoryPath)
 	if err != nil {
 		return worker.fail(&result, fmt.Errorf("read back backup snapshot: %w", err))
 	}
@@ -264,6 +230,49 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 		slog.Info("prune completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "completed_at", result.PruneCompletedAt)
 	}
 	return result, nil
+}
+
+func (worker Worker) prepareBackupRepository(ctx context.Context, input BackupInput, repositoryPath string) (string, error) {
+	snapshots, err := worker.snapshots(ctx, repositoryPath)
+	if err != nil {
+		if !input.InitializeIfMissing {
+			return "", fmt.Errorf("open repository: %w", err)
+		}
+		if _, initErr := worker.command().Run(ctx, "-r", repositoryPath, "init", "--json"); initErr != nil {
+			return "", fmt.Errorf("initialize absent repository: %w", initErr)
+		}
+		snapshots, err = worker.snapshots(ctx, repositoryPath)
+		if err != nil {
+			return "", fmt.Errorf("list initialized repository snapshots: %w", err)
+		}
+		slog.Info("repository ready", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "state", "initialized")
+	} else {
+		slog.Info("repository ready", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "state", "opened")
+	}
+
+	lockContext, cancel := context.WithTimeout(ctx, worker.lockCleanupTimeout())
+	_, err = worker.command().Run(lockContext, "-r", repositoryPath, "unlock")
+	cancel()
+	if err != nil {
+		return "", fmt.Errorf("remove stale Restic locks: %w", err)
+	}
+
+	abandoned, err := repository.AbandonedCandidates(snapshots, input.Repository, input.ActiveRuns)
+	if err != nil {
+		return "", fmt.Errorf("identify abandoned candidates: %w", err)
+	}
+	for _, candidate := range abandoned {
+		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "forget", candidate.ID); err != nil {
+			return "", fmt.Errorf("forget abandoned candidate %s: %w", candidate.ID, err)
+		}
+	}
+	slog.Info("repository cleanup completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "abandoned_candidates_removed", len(abandoned))
+
+	parent, err := repository.NewestCompleteSnapshot(snapshots, input.Repository)
+	if err != nil && !errors.Is(err, repository.ErrSnapshotNotFound) {
+		return "", fmt.Errorf("resolve complete backup parent: %w", err)
+	}
+	return parent.ID, nil
 }
 
 // RunRestore restores the caller-selected exact snapshot into TargetPath.

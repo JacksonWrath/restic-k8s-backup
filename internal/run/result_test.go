@@ -101,3 +101,42 @@ func min(left, right int) int {
 	}
 	return right
 }
+
+func TestRepositorySetupFailureResult(t *testing.T) {
+	t.Parallel()
+	result := Result{
+		Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup,
+		RepositorySetupFailed: true, Error: strings.Repeat("<", MaxOverallErrorBytes),
+	}
+	encoded, err := Encode(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil || decoded != result {
+		t.Fatalf("setup failure decoded to %#v, error %v", decoded, err)
+	}
+	result.Operation = OperationRestore
+	if err := result.Validate(); err == nil {
+		t.Fatal("setup failure accepted for restore")
+	}
+	result.Operation = OperationBackup
+	result.Backup.Attempted = true
+	if err := result.Validate(); err == nil {
+		t.Fatal("setup failure accepted after backup started")
+	}
+}
+
+func TestParseMilestoneTime(t *testing.T) {
+	t.Parallel()
+	for _, value := range []string{"2026-01-02T01:02:03Z", "2026-01-02T01:02:03.123456789Z"} {
+		if _, err := ParseMilestoneTime(value); err != nil {
+			t.Errorf("canonical time %q rejected: %v", value, err)
+		}
+	}
+	for _, value := range []string{"", "invalid", "2026-01-02T01:02:03+00:00", "2026-01-02T01:02:03.10Z"} {
+		if _, err := ParseMilestoneTime(value); err == nil {
+			t.Errorf("noncanonical milestone %q accepted", value)
+		}
+	}
+}

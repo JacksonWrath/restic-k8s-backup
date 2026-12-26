@@ -22,7 +22,7 @@ func TestCompareAndPatchPVCAnnotationsRequiresExactOldProjectionAndReadsBack(t *
 	}}
 	client := NewClient(fake.NewSimpleClientset(pvc), nil)
 	old := "value"
-	updated, err := client.CompareAndPatchPVCAnnotations(context.Background(), "apps", "data", map[string]*string{
+	updated, err := client.CompareAndPatchPVCAnnotations(context.Background(), pvc, map[string]*string{
 		"old": &old, "new": nil,
 	}, map[string]string{"old": "changed", "new": "added"}, "remove")
 	if err != nil {
@@ -34,7 +34,7 @@ func TestCompareAndPatchPVCAnnotationsRequiresExactOldProjectionAndReadsBack(t *
 	if _, found := updated.Annotations["remove"]; found {
 		t.Fatal("exact patch retained removed annotation")
 	}
-	if _, err := client.CompareAndPatchPVCAnnotations(context.Background(), "apps", "data", map[string]*string{"old": &old}, nil); err == nil {
+	if _, err := client.CompareAndPatchPVCAnnotations(context.Background(), pvc, map[string]*string{"old": &old}, nil); err == nil {
 		t.Fatal("exact patch accepted a changed old projection")
 	}
 }
@@ -45,6 +45,7 @@ func TestCompareAndPatchPVCAnnotationsConflictHandling(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		change      map[string]string
+		replace     bool
 		alwaysFail  bool
 		forbidden   bool
 		cancel      bool
@@ -54,6 +55,7 @@ func TestCompareAndPatchPVCAnnotationsConflictHandling(t *testing.T) {
 		{name: "unrelated update retries fresh version", change: map[string]string{"unrelated": "new"}, wantPatches: 2},
 		{name: "changed run fails revalidation", change: map[string]string{"current-run": "other"}, wantPatches: 1, wantErr: true},
 		{name: "appeared one-shot request fails revalidation", change: map[string]string{"force": "true"}, wantPatches: 1, wantErr: true},
+		{name: "recreated source with identical annotations", replace: true, wantPatches: 1, wantErr: true},
 		{name: "conflicts are bounded", alwaysFail: true, wantPatches: retry.DefaultRetry.Steps, wantErr: true},
 		{name: "forbidden is not retried", forbidden: true, wantPatches: 1, wantErr: true},
 		{name: "cancellation stops retry", cancel: true, wantPatches: 1, wantErr: true},
@@ -89,6 +91,9 @@ func TestCompareAndPatchPVCAnnotationsConflictHandling(t *testing.T) {
 				if patches == 1 || tc.alwaysFail {
 					changed := pvc.DeepCopy()
 					changed.ResourceVersion = "8"
+					if tc.replace {
+						changed.UID = "another-claim"
+					}
 					for key, value := range tc.change {
 						changed.Annotations[key] = value
 					}
@@ -103,7 +108,7 @@ func TestCompareAndPatchPVCAnnotationsConflictHandling(t *testing.T) {
 				return false, nil, nil
 			})
 			old := "run"
-			updated, err := NewClient(client, nil).CompareAndPatchPVCAnnotations(ctx, "apps", "data", map[string]*string{"current-run": &old, "force": nil}, map[string]string{"last-run": "run"}, "current-run")
+			updated, err := NewClient(client, nil).CompareAndPatchPVCAnnotations(ctx, pvc, map[string]*string{"current-run": &old, "force": nil}, map[string]string{"last-run": "run"}, "current-run")
 			if (err != nil) != tc.wantErr || patches != tc.wantPatches {
 				t.Fatalf("patches=%d, err=%v", patches, err)
 			}

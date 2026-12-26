@@ -1,0 +1,13 @@
+{
+  "apiVersion": "tanka.dev/v1alpha1",
+  "kind": "Environment",
+  "metadata": {
+    "name": "environments/minikube/e2e/fixtures/backup-scheduling",
+    "namespace": "environments/minikube/e2e/fixtures/backup-scheduling/main.jsonnet"
+  },
+  "spec": {
+    "namespace": "default",
+    "resourceDefaults": {},
+    "expectVersions": {}
+  }
+}

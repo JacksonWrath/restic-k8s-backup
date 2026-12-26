@@ -47,7 +47,16 @@ func ptrBool(v bool) *bool { return &v }
 
 func workerFixture(t *testing.T, name, source string, operation run.Operation, terminal bool, message string) (*batchv1.Job, *corev1.Pod) {
 	t.Helper()
-	id := testRunID(t, "0123456789abcdef")
+	return workerFixtureForRun(t, name, source, operation, terminal, message, testRunID(t, "0123456789abcdef"), false, false)
+}
+
+func terminalBackupFixture(t *testing.T, name string, id run.ID, message string, verify, prune bool) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
+	return workerFixtureForRun(t, name, "data", run.OperationBackup, true, message, id, verify, prune)
+}
+
+func workerFixtureForRun(t *testing.T, name, source string, operation run.Operation, terminal bool, message string, id run.ID, verify, prune bool) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
 	identity := kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: source, Operation: operation}
 	spec := kube.WorkerSpec{Name: name, Namespace: "apps", Identity: identity, Image: "example/repo:v1", Args: []string{string(operation)}, ActiveDeadline: time.Minute}
 	ref, err := repository.NewRepositoryRef("home", "apps", source)
@@ -56,7 +65,10 @@ func workerFixture(t *testing.T, name, source string, operation run.Operation, t
 	}
 	if operation == run.OperationBackup {
 		spec.ClonePVCName = resourceName("clone", source, id)
-		spec.Env = backupWorkerEnv(ref, id, false, false, run.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4}, false)
+		if verify {
+			spec.VerificationPVCName = resourceName("verify", source, id)
+		}
+		spec.Env = backupWorkerEnv(ref, id, false, verify, run.RetentionPolicy{KeepDaily: 7, KeepWeekly: 4}, prune)
 	} else {
 		spec.TargetPVCName = source
 		spec.Env = restoreWorkerEnv(ref, id, strings.Repeat("a", 64), false)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -10,6 +11,7 @@ from e2e.errors import HarnessError
 from e2e.kubernetes import exactly_one
 from e2e.scenarios import (
     BACKUP_COMPLETE,
+    BackupSchedulingScenario,
     RUN_ID,
     ResourceReference,
     ScenarioIdentity,
@@ -25,6 +27,7 @@ from e2e.scenarios import (
     assert_cronjob_max_workers,
     canonical_snapshot_time,
     exact_complete_snapshot,
+    exporter_scan,
     inspector_snapshot_arguments,
     managed_selector,
     optional_labels,
@@ -291,6 +294,31 @@ class ScenarioFactsTests(unittest.TestCase):
         assert_cronjob_max_workers(cronjob, 2)
         with self.assertRaisesRegex(HarnessError, "max-workers=3"):
             assert_cronjob_max_workers(cronjob, 3)
+
+    def test_exporter_requires_a_fresh_complete_scan_with_the_exact_series(self) -> None:
+        stamp = 'restic_backup_last_scan_timestamp_seconds{backup_instance="minikube"} '
+        failure = (
+            '# TYPE restic_backup_problem gauge\n'
+            'restic_backup_enabled_pvcs{backup_instance="minikube"} 3\n'
+            'restic_backup_unhealthy_pvcs{backup_instance="minikube"} 1\n'
+            'restic_backup_problem{reason="pvc_validation_failed",backup_instance="minikube",'
+            'pvc_namespace="e2e-backup-scheduling",pvc="backup-scheduling-source"} 1\n'
+        )
+        stale = exporter_scan(stamp + '1.8e9\n' + failure)
+        fresh = exporter_scan(stamp + '1800000002\n' + failure)
+        scenario = object.__new__(BackupSchedulingScenario)
+        scenario.identity = self.identity
+        scenario.additional_source_pvcs = ("extra-a", "extra-b")
+        scenario.scrape = Mock(side_effect=[stale, stale, fresh, stale, fresh])
+        with patch("e2e.scenarios.time.sleep"):
+            scenario.assert_next_scan(failed=True)
+            self.assertEqual(scenario.scrape.call_count, 3)
+            with self.assertRaisesRegex(HarnessError, "expected exporter samples"):
+                scenario.assert_next_scan(failed=False)
+        with self.assertRaisesRegex(HarnessError, "timestamp"):
+            exporter_scan(failure)
+        with self.assertRaisesRegex(HarnessError, "duplicate"):
+            exporter_scan(failure + failure)
 
     def test_capacity_tracker_rejects_oversubscription_and_requires_full_capacity(self) -> None:
         jobs = [

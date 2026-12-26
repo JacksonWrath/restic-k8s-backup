@@ -44,7 +44,7 @@ func (o *Orchestrator) authorizeRestoreWorker(ctx context.Context, pvc *corev1.P
 	}
 	if allow {
 		v := pvc.Annotations[run.AnnotationRestoreAllowNonEmpty]
-		if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreAllowNonEmpty: &v}, nil, run.AnnotationRestoreAllowNonEmpty); err != nil {
+		if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, map[string]*string{run.AnnotationRestoreAllowNonEmpty: &v}, nil, run.AnnotationRestoreAllowNonEmpty); err != nil {
 			return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 		}
 	}

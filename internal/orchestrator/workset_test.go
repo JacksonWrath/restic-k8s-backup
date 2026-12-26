@@ -276,6 +276,7 @@ func TestWorkSetSafelyResolvedAndBlockedFailuresDoNotStopIndependentPVC(t *testi
 			dynamic := newDynamicClient()
 			o := testOrchestratorWithDynamic(client, dynamic)
 			o.pollInterval, o.ids = time.Millisecond, fixedIDs()
+			o.config.RecordBackupProblems = true
 			markPVCsBound(client)
 			markSnapshotsReady(dynamic)
 			installControlledWorkSetJobs(t, client, func(job *batchv1.Job) (bool, bool, string, error) {
@@ -296,12 +297,22 @@ func TestWorkSetSafelyResolvedAndBlockedFailuresDoNotStopIndependentPVC(t *testi
 			if err != nil || updatedGood.Annotations[run.AnnotationLastBackupRun] == "" {
 				t.Fatal("independent good PVC did not finish")
 			}
+			if _, ok := updatedGood.Annotations[run.AnnotationBackupProblems]; ok {
+				t.Fatal("problem leaked to independent PVC")
+			}
+			updatedBad, err := client.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), "bad", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if tc.retainBad {
+				assertProblems(t, updatedBad, "", run.ProblemRepositoryInspectionFailed)
 				if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), resourceName("inspect", "bad", testRunID(t, "1111111111111111")), metav1.GetOptions{}); err != nil {
 					t.Fatalf("blocked inspection evidence was not retained: %v", err)
 				}
 			} else if jobs := jobCount(t, client, "apps"); jobs != 0 {
 				t.Fatalf("safely resolved failure retained %d Jobs", jobs)
+			} else {
+				assertProblems(t, updatedBad, run.ID(updatedBad.Annotations[run.AnnotationCurrentRun]), run.ProblemBackupFailed)
 			}
 		})
 	}
@@ -364,25 +375,9 @@ func installTerminalWorkSetJobs(t *testing.T, client *fake.Clientset, observed f
 		var message string
 		switch job.Spec.Template.Spec.Containers[0].Args[0] {
 		case "inspect":
-			request, err := inspectionRequestFromJob(job)
-			if err != nil {
-				return true, nil, err
-			}
-			encoded, err := repository.EncodeInspectionResult(repository.InspectionResult{Version: repository.InspectionVersion, RunID: request.RunID, Operation: request.Operation, Repository: request.Repository, Status: repository.InspectionRepositoryAbsent})
-			if err != nil {
-				return true, nil, err
-			}
-			message = string(encoded)
+			message = absentInspectionMessage(job)
 		case "backup":
-			id, err := run.ParseID(job.Labels[run.LabelRunID])
-			if err != nil {
-				return true, nil, err
-			}
-			encoded, err := run.Encode(backupWorkerResult(id, true, run.ComponentResult{}, run.ComponentResult{}))
-			if err != nil {
-				return true, nil, err
-			}
-			message = string(encoded)
+			message = backupMessage(job, true)
 		default:
 			return true, nil, nil
 		}
@@ -460,7 +455,11 @@ func absentInspectionMessage(job *batchv1.Job) string {
 	if err != nil {
 		panic(err)
 	}
-	encoded, err := repository.EncodeInspectionResult(repository.InspectionResult{Version: repository.InspectionVersion, RunID: request.RunID, Operation: request.Operation, Repository: request.Repository, Status: repository.InspectionRepositoryAbsent})
+	result := repository.InspectionResult{Version: repository.InspectionVersion, RunID: request.RunID, Operation: request.Operation, Repository: request.Repository, Status: repository.InspectionRepositoryAbsent}
+	if request.CurrentRunID != "" {
+		result.CurrentRun = &repository.InspectionLookup{}
+	}
+	encoded, err := repository.EncodeInspectionResult(result)
 	if err != nil {
 		panic(err)
 	}
@@ -472,7 +471,11 @@ func backupMessage(job *batchv1.Job, succeeded bool) string {
 	if err != nil {
 		panic(err)
 	}
-	encoded, err := run.Encode(backupWorkerResult(id, succeeded, run.ComponentResult{}, run.ComponentResult{}))
+	outcome := func(name string) run.ComponentResult {
+		due := succeeded && environmentValue(job.Spec.Template.Spec.Containers[0].Env, name) == "true"
+		return run.ComponentResult{Attempted: due, Succeeded: due}
+	}
+	encoded, err := run.Encode(backupWorkerResult(id, succeeded, outcome("RESTIC_WORKER_VERIFY"), outcome("RESTIC_WORKER_PRUNE")))
 	if err != nil {
 		panic(err)
 	}

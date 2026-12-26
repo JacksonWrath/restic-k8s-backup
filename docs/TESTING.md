@@ -13,10 +13,11 @@ go vet ./...
 go test -race ./...
 ```
 
-Use focused package checks while iterating on the corresponding boundary:
+Run `make build` to build both executables under `bin/`. Use focused package
+checks while iterating on the corresponding boundary.
 
 ```sh
-go test ./internal/config
+go test ./internal/config ./internal/metrics ./cmd/backup-metrics-exporter
 go test ./internal/run ./internal/repository
 go test ./internal/restic ./internal/kube
 go test ./internal/orchestrator ./cmd/backup-orchestrator
@@ -61,6 +62,16 @@ repository inspection can confirm the backup. Manual and scheduled
 invocations must still be serialized as described in the
 [operations guide](IMPLEMENTATION.md#manual-invocations-and-overlap).
 
+### Backup health
+
+The marker and orchestration tests cover typed failure classification, replay,
+component omissions, atomic projection, source replacement and conditional
+clearing after cleanup. The exporter tests use a fake clock and parse HTTP
+exposition, including initial and stale scans, restart, opt-out, re-enabling
+and removal. They check exact calendar boundaries, irregular schedules,
+daylight-saving transitions and invalid metadata. These tests run without
+a Prometheus server.
+
 ## Docker-backed Restic integration
 
 Run the real-Restic integration target separately:
@@ -69,10 +80,9 @@ Run the real-Restic integration target separately:
 make restic-integration
 ```
 
-The target builds the combined image, verifies its Restic 0.18.1 binary, and
-runs the Docker-backed `resticintegration` tests. It deliberately fails if
-Docker, the image build, or Restic is unavailable; it never converts that
-missing dependency into a skipped test.
+The target builds the default orchestrator and worker image, verifies its
+Restic 0.18.1 binary, and runs the Docker-backed `resticintegration` tests.
+It fails if Docker, the image build, or Restic is unavailable.
 
 This coverage exercises the boundaries that mocked argv tests cannot establish:
 Restic exit status `3`, tag-induced snapshot-ID changes, exact snapshot time,
@@ -82,9 +92,11 @@ inspection.
 
 ## Deployment rendering
 
-The Jsonnet tests cover normal, verification-enabled, restore-only, and
-cleanup modes. The Minikube environments omit the API server address because
-the harness renders locally and applies through the explicit profile context.
+The Jsonnet tests cover normal, verification-enabled, restore-only and
+cleanup modes, plus the optional exporter, both PVC scopes, least-privilege
+RBAC, shared policy revisions and ServiceMonitor discovery. The Minikube
+environments omit the API server address because the harness renders locally
+and applies through the explicit profile context.
 With the Jsonnet dependencies installed, run the assertions and render a local
 manifest from the repository root.
 
@@ -92,6 +104,9 @@ manifest from the repository root.
 jsonnet -J jsonnet/vendor -J jsonnet/lib jsonnet/backup_test.jsonnet
 TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show jsonnet/environments/minikube \
   --ext-str imageTag=local
+TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show \
+  jsonnet/environments/minikube/e2e/fixtures/backup-scheduling --ext-str imageTag=local
+python3 -m unittest discover -s jsonnet/environments/minikube -p 'test_*.py'
 ```
 
 Review the final CronJob arguments and stable installation labels, the
@@ -102,7 +117,7 @@ not an E2E acceptance run.
 ## Minikube E2E validation
 
 The Minikube suite is a disposable, black-box check of the rendered runtime,
-CSI snapshot and clone path, pinned in-profile NFS fixture, combined image,
+CSI snapshot and clone path, pinned in-profile NFS fixture, both images,
 and the documented PVC and Restic outcomes. It uses the explicit
 `MINIKUBE_PROFILE` value (default `restic-e2e-test`) for every Minikube command
 and its matching explicit Kubernetes context; it never relies on the caller's
@@ -129,9 +144,18 @@ preservation.
 The backup-scheduling workflow must include more due PVCs than `max-workers`
 and prove that one CronJob-derived orchestrator Job waits across worker waves,
 projects every final result, cleans every safely resolved temporary resource,
-and exits only after the invocation work set is drained. The verification/restore
-workflow must likewise prove that inspection, Restore worker completion, and
-restore milestone projection occur within one orchestrator Job invocation.
+and exits only after the invocation work set is drained. The exporter must
+remain outside those slots. This fixture enables two-second scans without a
+ServiceMonitor. It injects invalid daily retention, checks the failed parent
+and durable marker, restarts the exporter, repairs the override and verifies
+a not-due poll leaves the same problem visible. A distinct forced backup must
+finish cleanup and resolve the marker and series. The harness reads the
+Service through the Kubernetes API proxy and waits for new scan timestamps.
+Prometheus Operator discovery and alert delivery require separate verification.
+
+The verification/restore workflow must likewise prove that inspection, Restore
+worker completion and restore milestone projection occur within one
+orchestrator Job invocation.
 The interrupted-recovery workflow must stop one exact in-flight orchestrator
 after it has dispatched child work, then prove that one replacement invocation
 reattaches and finishes that work without a duplicate. Cleanup isolation must
@@ -145,7 +169,8 @@ Run the final clean-suite gate once only after focused verification is complete:
 make e2e
 ```
 
-This command recreates one profile, builds and loads the image once, completes
+This command recreates one profile, builds and loads both Dockerfile targets
+(`backup-orchestrator` and `metrics-exporter`) once, completes
 the infrastructure smoke assertions without tearing the successful smoke down,
 then runs all four scenarios serially in that same profile. It performs one
 successful-profile cleanup only after every scenario passes. A failed smoke,

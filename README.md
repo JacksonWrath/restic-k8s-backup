@@ -12,6 +12,8 @@ It explicitly does NOT back up any cluster state. I define that in another repo.
 Kubernetes PVCs. It snapshots selected volumes, mounts read-only clones in
 temporary Restic Jobs, writes isolated repositories to an NFS share, and can
 periodically restore and compare the exact snapshot it just created.
+An optional [Prometheus exporter](docs/IMPLEMENTATION.md#backup-health-exporter)
+reports unresolved failures and overdue backups between scheduled runs.
 
 The approved behavior is in [docs/DESIGN.md](docs/DESIGN.md). Deployment,
 configuration, and recovery details are in
@@ -28,8 +30,8 @@ The orchestrator:
   storage;
 - optionally restores the exact new snapshot into a temporary PVC and compares
   it with the clone;
-- records only achieved backup, verification, prune, and restore milestones on
-  the source PVC;
+- records achieved milestones and, when enabled, unresolved backup failures
+  on the source PVC;
 - resumes or replaces interrupted work using managed Kubernetes resources and
   exact Restic snapshot facts; and
 - supports normal backup, explicit restore-only, and explicit managed-resource
@@ -110,6 +112,9 @@ Common Jsonnet settings are:
 | `namespace` | `backup-system` | Namespace containing the CronJob and source password Secret |
 | `targetNamespace` | all permitted | Restrict PVC discovery to one namespace |
 | `schedule` | `0 2 * * *` | Cron wake-up cadence, not the per-PVC backup schedule |
+| `timeZone` | unset | Explicit CronJob time zone, otherwise the controller's zone |
+| `metrics.enabled` | `false` | Deploy the separate read-only exporter and record PVC failures |
+| `metrics.serviceMonitor.enabled` | `false` | Discover the exporter through Prometheus Operator |
 | `snapshotClass` | `rook-ceph-block` | Default CSI snapshot class |
 | `nfsServer` | required | NFS hostname or IP |
 | `nfsPath` | required | NFS export path |
@@ -124,10 +129,32 @@ Common Jsonnet settings are:
 | `restoreOnly` | `false` | Run only explicit restore processing |
 | `cleanupManagedResources` | `false` | Delete application-managed Kubernetes resources only |
 | `image` | required | Immutable combined project image used by the orchestrator and workers |
+| `metrics.enabled` | `false` | Run the read-only backup health exporter |
+| `metrics.image` | required when enabled | Separate image for the exporter Deployment |
 
 The library contains the complete defaults and rendering contract. CLI flags,
 environment variables, validation, and resource mechanics are documented in
 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
+
+## Backup health
+
+Set `metrics.enabled` to `true` and supply `metrics.image` in the normal
+Jsonnet configuration to serve `/metrics` on the `backup-metrics-exporter`
+Service at port 8080. Pin the two images from the same release using their
+respective digests or version tags.
+
+| Jsonnet field | Container repository |
+| --- | --- |
+| `image` | `ghcr.io/jacksonwrath/restic-k8s-backup` |
+| `metrics.image` | `ghcr.io/jacksonwrath/restic-k8s-backup-metrics-exporter` |
+
+The CronJob and exporter share a versioned policy ConfigMap. Confirm the
+controller's time zone and allow enough completion grace for every worker wave.
+
+A failed verification stays visible even after a fresh backup milestone and
+successful no-op polls. A later backup must finish all due work and cleanup
+before the failure clears. See the [operations guide](docs/IMPLEMENTATION.md#backup-health-exporter)
+for ServiceMonitor discovery, alert examples, and rollback.
 
 ## Common operations
 
@@ -204,4 +231,5 @@ Additional references:
 
 - [Approved architecture and behavior](docs/DESIGN.md)
 - [Implementation and recovery guide](docs/IMPLEMENTATION.md)
+- [Optional backup health exporter implementation plan](docs/METRICS_EXPORTER.md)
 - [Local verification and Minikube E2E](docs/TESTING.md)

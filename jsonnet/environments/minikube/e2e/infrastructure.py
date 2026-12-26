@@ -39,6 +39,8 @@ NFS_SERVER_IMAGE = (
 )
 NFS_SERVER_IMAGE_DIGEST = "sha256:299f82e2b7c0fd135d5deb5c09f111482400118c008cfd500d25a506b7455684"
 COMBINED_IMAGE = "homelab/backup-orchestrator:local"
+EXPORTER_IMAGE = "homelab/backup-metrics-exporter:local"
+BUILD_TARGETS = {"backup-orchestrator": COMBINED_IMAGE, "metrics-exporter": EXPORTER_IMAGE}
 SOURCE_PVC = "e2e-infra-source"
 SOURCE_POD = "e2e-infra-source-writer"
 SOURCE_SNAPSHOT = "e2e-infra-source-snapshot"
@@ -79,7 +81,7 @@ class InfrastructureSmoke:
         scenario has to reimplement.
         """
 
-        self._build_combined_image_once()
+        self._build_images_once()
         retry_startup_once(self._prepare_profile_before_assertions)
         self._assert_render_uses_test_nfs_fixture()
         self._assert_csi_snapshot_and_clone_support()
@@ -88,7 +90,7 @@ class InfrastructureSmoke:
     def prepare_for_complete_suite(self) -> None:
         """Prepare one profile and complete smoke assertions before all scenarios."""
 
-        self._build_combined_image_once()
+        self._build_images_once()
         retry_startup_once(self._prepare_profile_before_assertions)
         self._assert_render_uses_test_nfs_fixture()
         self._assert_csi_snapshot_and_clone_support()
@@ -99,19 +101,20 @@ class InfrastructureSmoke:
         self.cleanup.run()
 
     def _run(self) -> None:
-        self._build_combined_image_once()
+        self._build_images_once()
         retry_startup_once(self._prepare_profile_before_assertions)
         self._assert_render_uses_test_nfs_fixture()
         self._assert_csi_snapshot_and_clone_support()
         self._assert_loaded_image_digest()
         self._assert_repository_persistence()
 
-    def _build_combined_image_once(self) -> None:
-        self._progress(f"building combined image {COMBINED_IMAGE}")
-        self.runner.run(
-            ("docker", "build", "--provenance=false", "--tag", COMBINED_IMAGE, "."),
-            cwd=self.repository_root,
-        )
+    def _build_images_once(self) -> None:
+        for target, image in BUILD_TARGETS.items():
+            self._progress(f"building {image}")
+            self.runner.run(
+                ("docker", "build", "--provenance=false", "--target", target, "--tag", image, "."),
+                cwd=self.repository_root,
+            )
 
     def _prepare_profile_before_assertions(self) -> None:
         self._progress(f"recreating dedicated minikube profile {self.config.profile}")
@@ -128,8 +131,9 @@ class InfrastructureSmoke:
         )
         self._apply(self._nfs_server_resources())
         self.cleanup.register("NFS server fixture namespace", self._cleanup_nfs_fixture_namespace)
-        self._progress("loading combined image into the dedicated profile")
-        self.tools.minikube("image", "load", "--overwrite=true", COMBINED_IMAGE)
+        for image in BUILD_TARGETS.values():
+            self._progress(f"loading {image} into the dedicated profile")
+            self.tools.minikube("image", "load", "--overwrite=true", image)
 
     def _assert_render_uses_test_nfs_fixture(self) -> None:
         self._progress("checking the minikube render uses the stable NFS CSI endpoint")

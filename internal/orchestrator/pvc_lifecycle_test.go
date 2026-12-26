@@ -30,7 +30,7 @@ func TestPVCLifecycleRunsCreatedInspectionThroughBackupProjectionAndCleanup(t *t
 	o.ids = fixedIDs()
 	markSnapshotsReady(dynamic)
 	markPVCsBound(client)
-	installTerminalWorkerCreate(t, client, backupWorkerResult(id, true, run.ComponentResult{}, run.ComponentResult{}), true)
+	installTerminalWorkerCreate(t, client, backupWorkerResult(id, true, run.ComponentResult{}, run.ComponentResult{Attempted: true, Succeeded: true}), true)
 	installTerminalInspectionCreate(t, client, inspection, inspectionPod)
 
 	request, err := inspectionRequestFromJob(inspection)

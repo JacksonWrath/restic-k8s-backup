@@ -419,12 +419,26 @@ func (c *Client) exactWorkerPod(ctx context.Context, job *batchv1.Job) (*corev1.
 // messages on an observed worker from failures to establish its identity.
 var ErrUnreadableWorkerResult = errors.New("unreadable worker result")
 
+// TerminalResult keeps proven milestones even if the Job claims success
+// despite a failed Pod or container.
+type TerminalResult struct {
+	run.Result
+	ContradictoryStatus bool
+}
+
 // WorkerResult decodes the bounded structured termination message emitted by
 // the sole worker container and verifies it belongs to the expected run.
-func (c *Client) WorkerResult(ctx context.Context, namespace, name string, identity ManagedIdentity) (run.Result, error) {
-	_, pod, err := c.ObserveManagedWorker(ctx, namespace, name, identity)
+func (c *Client) WorkerResult(ctx context.Context, worker ManagedWorker) (TerminalResult, error) {
+	namespace, name, identity := worker.Job.Namespace, worker.Job.Name, worker.Identity
+	exact, pod, err := c.ObserveManagedWorker(ctx, namespace, name, identity)
 	if err != nil {
-		return run.Result{}, err
+		return TerminalResult{}, err
+	}
+	if exact.Job.UID != worker.Job.UID || !exact.Terminal || exact.Succeeded != worker.Succeeded {
+		return TerminalResult{}, fmt.Errorf("terminal worker Job %s/%s changed before result collection", namespace, name)
+	}
+	if err := validateManagedObject(pod, identity.Instance, &identity); err != nil {
+		return TerminalResult{}, err
 	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name != WorkerContainerName || status.State.Terminated == nil {
@@ -432,14 +446,15 @@ func (c *Client) WorkerResult(ctx context.Context, namespace, name string, ident
 		}
 		result, err := run.Decode([]byte(status.State.Terminated.Message))
 		if err != nil {
-			return run.Result{}, fmt.Errorf("%w for Pod %s/%s: %w", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, err)
+			return TerminalResult{}, fmt.Errorf("%w for Pod %s/%s: %w", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, err)
 		}
 		if result.RunID != identity.RunID || result.Operation != identity.Operation {
-			return run.Result{}, fmt.Errorf("worker result identity does not match Job %s/%s", namespace, name)
+			return TerminalResult{}, fmt.Errorf("worker result identity does not match Job %s/%s", namespace, name)
 		}
-		return result, nil
+		contradiction := exact.Succeeded && (pod.Status.Phase != corev1.PodSucceeded || status.State.Terminated.ExitCode != 0 || exact.Job.Status.Failed != 0)
+		return TerminalResult{Result: result, ContradictoryStatus: contradiction}, nil
 	}
-	return run.Result{}, fmt.Errorf("%w: worker Pod %s/%s has no terminated %s container", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, WorkerContainerName)
+	return TerminalResult{}, fmt.Errorf("%w: worker Pod %s/%s has no terminated %s container", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, WorkerContainerName)
 }
 
 type WorkerSpec struct {

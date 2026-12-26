@@ -47,6 +47,24 @@ func TestLoadSupportsFinalModes(t *testing.T) {
 	}
 }
 
+func TestRecordBackupProblemsOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		args := finalWorkerArgs()
+		if enabled {
+			args = append(args, "--record-backup-problems")
+		}
+		cfg, err := Load(args, nil)
+		if err != nil || cfg.RecordBackupProblems != enabled {
+			t.Errorf("record backup problems = %t, want %t, err = %v", cfg.RecordBackupProblems, enabled, err)
+		}
+	}
+	for _, mode := range []string{"--restore-only", "--cleanup-managed-resources"} {
+		if _, err := Load(append(finalWorkerArgs(), mode, "--record-backup-problems"), nil); err == nil {
+			t.Errorf("recording accepted with %s", mode)
+		}
+	}
+}
+
 func TestLoadRejectsInvalidFinalConfiguration(t *testing.T) {
 	tests := []struct {
 		name    string

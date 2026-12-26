@@ -13,6 +13,11 @@ backups can be restored with the expected file contents and directory tree.
 The application is a finite CLI run by a Kubernetes CronJob. It is not a
 long-running controller and does not define custom resources.
 
+An optional, independent Prometheus exporter serves read-only backup health
+between invocations. Its Deployment uses a separate, non-root image containing
+only the exporter. It shares the deployed policy with the CronJob and cannot
+dispatch work. The orchestrator and workers remain finite.
+
 A normal or restore-only invocation captures one fixed invocation work set of
 enabled PVCs, drains every safe action for that work set through terminal
 worker result projection and cleanup, and then exits. It does not continuously
@@ -65,7 +70,8 @@ discover new PVCs or new requests while it is running.
 - Workloads are scaled down before restore. The application also refuses to
   restore while another active Pod mounts the target PVC.
 - Pod logs may be retained outside Kubernetes. Kubernetes resources and PVC
-  annotations therefore carry only orchestration state.
+  annotations therefore carry only orchestration state and a bounded set of
+  unresolved backup failure codes. Detailed diagnostics stay in logs.
 
 ## 5. Configuration and PVC discovery
 
@@ -439,6 +445,31 @@ interrupted prune leaves it unchanged.
 - Other PVCs continue when one PVC fails. The orchestrator returns a nonzero
   final status after processing all work it can safely process.
 
+#### Unresolved backup failures
+
+With recording enabled, `backup.restic.io/backup-problems` on a source PVC
+holds a sorted set of known failure reasons and, when available, the affected
+backup run in `blockedRun`. Preflight failures use the current or last
+finalized backup run, never an inspection ID. Reasons accumulate across
+attempts. They have no effect on scheduling or repository selection. Once a
+marker exists, continue maintaining it even if monitoring is disabled.
+
+A failed backup worker can still prove individual milestones. Project those
+and any new failure codes in one conditional patch. A failed attempt without
+a backup milestone retains `current-run` for ordinary recovery. A missing
+or contradictory outcome cannot prove success. Use the original validated
+worker verification and prune decisions, including after reattachment.
+
+Only a distinct later successful backup can resolve the marker. The exact Job
+must succeed with a matching, error-free result proving backup, retention and
+all due verification and pruning. Project milestones first, then finish exact
+cleanup while holding the reservation. Finally remove the observed marker only
+if the PVC UID, finalized run and completion time still match and there is no
+current run. A cleanup failure adds a reason and blocks that run from clearing.
+A failed clear reports an error. A crash before clearing can leave the marker
+visible until another full success. A no-op poll, inspection, restore, explicit
+cleanup or repository-only recovery cannot clear it.
+
 ### 8.6 Retention and pruning
 
 Global daily and weekly retention defaults apply to every repository. A PVC
@@ -503,9 +534,10 @@ temporary verification PVC, clone PVC, and VolumeSnapshot. This applies to
 successful workers and workers with a safely resolved failed result;
 completed worker objects are not retained as Kubernetes history.
 
-If the terminal outcome cannot be safely resolved or a successful milestone
-cannot be recorded, the worker and its temporary resources are left intact as
-uncertain evidence for a later invocation or operator inspection. They are
+If the terminal outcome cannot be safely resolved, or an achieved milestone
+or required failure marker cannot be recorded, the worker and its temporary
+resources are left intact as uncertain evidence for a later invocation or
+operator inspection. They are
 not ordinary retained history and cannot be deleted merely to unblock
 temporary PVC cleanup.
 
@@ -620,6 +652,10 @@ management labels. An NFS PVC is preserved when any remaining active Pod
 mounts it. Cleanup does not force finalizers, delete unrelated Pods, or touch
 same-named unmanaged resources.
 
+The exporter Deployment, its Pods and supporting resources are outside worker
+inventory and explicit cleanup. Its Pods carry stable installation and distinct
+component labels without a run ID. The exporter uses no worker slot.
+
 Cleanup deletes Kubernetes objects only. It never removes Restic repository
 directories or other NFS data. Managed NFS PVs use a retain-style reclaim
 policy so deleting the PV/PVC cannot erase the backup repository.
@@ -680,6 +716,15 @@ The primary inspection surfaces are intentionally ordinary:
 - `restic snapshots` and its tags for complete and verified repository state.
 - CSI VolumeSnapshot, temporary PVC, and worker state while a run is active.
 
+The optional exporter lists only enabled PVCs at startup and periodically in
+the configured scope. Scrapes read the last complete scan. A failed list keeps
+the previous timestamp and values. Counts are absent until a scan succeeds.
+Installation gauges show coverage, distinct unhealthy PVCs and scan time.
+Only affected PVCs have series by namespace, claim and reason. In addition
+to stored failures, the exporter computes missing, invalid and overdue state
+from the CronJob schedule, effective time zone, intervals and completion grace.
+These derived conditions never become PVC state.
+
 The application logs one concise per-PVC summary containing the independent
 component outcomes and exact current snapshot ID. It does not copy failure
 messages, command output, or stack traces into Kubernetes annotations.
@@ -699,6 +744,9 @@ messages, command output, or stack traces into Kubernetes annotations.
 - RBAC grants only the Kubernetes operations required for PVC discovery and
   milestones, snapshots, temporary and NFS PV/PVC resources, namespace
   credentials, Jobs, Pods, and logs.
+- The exporter has a dedicated account with only PVC list access. It consumes
+  policy through required ConfigMap keys and needs no NFS access or Restic
+  credentials.
 - Resource names alone never authorize normal use or cleanup.
 
 ## 17. Required verification
@@ -733,7 +781,10 @@ Local tests must cover:
   observation transition.
 - Fixed-work-set processing through terminal worker results, milestone
   projection, and cleanup before orchestrator success.
-- Minimal PVC milestone patches.
+- Minimal PVC milestone patches, failure union, UID and conflict checks, and
+  conditional resolution only after full backup success and cleanup.
+- Schedule-aware freshness, bounded reason labels, complete-scan publication
+  and recovery after exporter restart.
 - Empty-only restore, default selection, exact-ID rollback, active-mount
   refusal, one-shot non-empty authorization, refusal after a partial restore
   failure until fresh authorization, and successful baseline creation.

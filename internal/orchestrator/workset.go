@@ -198,7 +198,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 			// The normal-mode no-op prefilter is intentionally after terminal
 			// evidence reconciliation and before allocating an inspection slot.
 			if len(inspections) == 0 && o.config.Mode == config.ModeNormal {
-				fresh, getErr := o.kube.GetPVC(ctx, item.pvc.Namespace, item.pvc.Name)
+				fresh, getErr := o.kube.RefreshPVC(ctx, &item.pvc)
 				if getErr != nil {
 					item.state = workSetTerminal
 					all = errors.Join(all, fmt.Errorf("%s: refresh PVC: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), getErr))
@@ -207,6 +207,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				}
 				state, stateErr := o.parseBackupState(fresh)
 				if stateErr != nil {
+					stateErr = o.backupFailure(ctx, fresh, "", stateErr, run.ProblemPVCValidationFailed)
 					item.state = workSetTerminal
 					all = errors.Join(all, fmt.Errorf("%s: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), stateErr))
 					progressed = true
@@ -389,12 +390,25 @@ func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetI
 	if running[key] {
 		return fmt.Errorf("PVC lifecycle is already running")
 	}
-	fresh, err := o.kube.GetPVC(ctx, item.pvc.Namespace, item.pvc.Name)
+	fresh, err := o.kube.RefreshPVC(ctx, &item.pvc)
 	if err != nil {
 		return fmt.Errorf("refresh PVC: %w", err)
 	}
 	plan, existingWorker, staleInspection, err := o.workSetLifecyclePlan(fresh, worker, inspection)
 	if err != nil {
+		if worker.Job != nil {
+			if worker.Identity.Operation == run.OperationBackup {
+				return o.backupFailure(ctx, fresh, worker.Identity.RunID, err, run.ProblemWorkerFailed)
+			}
+			return err
+		}
+		if o.config.Mode == config.ModeNormal && (inspection == nil || inspection.Identity.Operation == run.OperationBackup) {
+			reason := run.ProblemRepositoryInspectionFailed
+			if _, validationErr := o.parseBackupState(fresh); validationErr != nil {
+				reason = run.ProblemPVCValidationFailed
+			}
+			return o.backupFailure(ctx, fresh, "", err, reason)
+		}
 		return err
 	}
 	item.state = workSetRunning

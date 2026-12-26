@@ -32,6 +32,7 @@ type Result struct {
 	Version                 int             `json:"version"`
 	RunID                   ID              `json:"runId"`
 	Operation               Operation       `json:"operation"`
+	RepositorySetupFailed   bool            `json:"repositorySetupFailed,omitempty"`
 	Backup                  ComponentResult `json:"backup"`
 	BackupSnapshotID        string          `json:"backupSnapshotId,omitempty"`
 	BackupCompletedAt       string          `json:"backupCompletedAt,omitempty"`
@@ -58,6 +59,9 @@ func (result Result) Validate() error {
 	}
 	if err := validateOverallError(result.Error); err != nil {
 		return err
+	}
+	if result.RepositorySetupFailed && (result.Operation != OperationBackup || result.Backup.Attempted) {
+		return fmt.Errorf("repository setup failure is only valid before a backup attempt")
 	}
 
 	if err := validateComponent("backup", result.Backup); err != nil {
@@ -205,11 +209,19 @@ func validateCompletedAt(component, value string) error {
 	if value == "" {
 		return fmt.Errorf("successful %s result is missing completion time", component)
 	}
-	parsed, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil || !strings.HasSuffix(value, "Z") || parsed.UTC().Format(time.RFC3339Nano) != value {
-		return fmt.Errorf("%s completion time must be canonical UTC RFC3339Nano", component)
+	if _, err := ParseMilestoneTime(value); err != nil {
+		return fmt.Errorf("%s completion time %w", component, err)
 	}
 	return nil
+}
+
+// ParseMilestoneTime checks the shared worker and PVC timestamp format.
+func ParseMilestoneTime(value string) (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || parsed.UTC().Format(time.RFC3339Nano) != value {
+		return time.Time{}, fmt.Errorf("must be canonical UTC RFC3339Nano")
+	}
+	return parsed, nil
 }
 
 func validateOverallError(value string) error {

@@ -215,6 +215,7 @@ func TestWorkerResultChecksRunAndOperation(t *testing.T) {
 	identity := testIdentity(t, run.OperationRestore)
 	metadata, _ := identity.metadata()
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: "apps", UID: types.UID("job-uid"), Labels: metadata.Labels}}
+	job.Status.Succeeded = 1
 	result := run.Result{Version: run.ResultVersion, RunID: identity.RunID, Operation: run.OperationRestore, Restore: run.ComponentResult{Attempted: true, Succeeded: true}, RestoreSnapshotID: strings.Repeat("a", run.FullSnapshotIDLength), RestoreCompletedAt: "2026-08-04T12:00:00Z"}
 	encoded, err := run.Encode(result)
 	if err != nil {
@@ -223,7 +224,7 @@ func TestWorkerResultChecksRunAndOperation(t *testing.T) {
 	pod := controlledWorkerPod("pod", job)
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: WorkerContainerName, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: string(encoded)}}}}
 	client := fake.NewSimpleClientset(job, pod)
-	got, err := NewClient(client, nil).WorkerResult(context.Background(), "apps", "restore", identity)
+	got, err := NewClient(client, nil).WorkerResult(context.Background(), ManagedWorker{Job: job, Identity: identity, Terminal: true, Succeeded: true})
 	if err != nil || got.RestoreSnapshotID != result.RestoreSnapshotID {
 		t.Fatalf("WorkerResult = %#v, %v", got, err)
 	}
@@ -409,8 +410,10 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	workerPod := controlledWorkerPod("worker-pod", workerJob)
 	orchestratorJob := &batchv1.Job{ObjectMeta: stable.objectMeta("orchestrator", "apps")}
 	orchestratorPod := &corev1.Pod{ObjectMeta: stable.objectMeta("orchestrator-pod", "apps")}
+	exporter := &corev1.Pod{ObjectMeta: stable.objectMeta("metrics", "apps")}
+	exporter.Labels["app.kubernetes.io/component"] = "backup-metrics-exporter"
 	activePod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "active", Namespace: "apps"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "nfs", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: nfsPVC.Name}}}}}}
-	typed := fake.NewSimpleClientset(nfsPV, nfsPVC, clone, workerJob, workerPod, orchestratorJob, orchestratorPod, activePod, &corev1.Secret{ObjectMeta: stable.objectMeta("credential", "apps")})
+	typed := fake.NewSimpleClientset(nfsPV, nfsPVC, clone, workerJob, workerPod, orchestratorJob, orchestratorPod, exporter, activePod, &corev1.Secret{ObjectMeta: stable.objectMeta("credential", "apps")})
 	dynamic := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{volumeSnapshotGVR: "VolumeSnapshotList"})
 	if err := NewClient(typed, dynamic).CleanupManagedInstallation(context.Background(), "apps", testInstance); err != nil {
 		t.Fatal(err)
@@ -426,6 +429,9 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	}
 	if _, err := typed.CoreV1().Secrets("apps").Get(context.Background(), "credential", metav1.GetOptions{}); err == nil {
 		t.Fatal("managed Secret survived cleanup")
+	}
+	if _, err := typed.CoreV1().Pods("apps").Get(context.Background(), exporter.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("exporter was deleted: %v", err)
 	}
 	if _, err := typed.BatchV1().Jobs("apps").Get(context.Background(), orchestratorJob.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("stable-only orchestrator Job was deleted: %v", err)

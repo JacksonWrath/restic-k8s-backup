@@ -80,6 +80,19 @@ func (c *Client) GetPVC(ctx context.Context, namespace, name string) (*corev1.Pe
 	return c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 }
 
+// RefreshPVC keeps the discovery identity across retries and lifecycle phases.
+// The claim name may have been reused since the caller last observed it.
+func (c *Client) RefreshPVC(ctx context.Context, source *corev1.PersistentVolumeClaim) (*corev1.PersistentVolumeClaim, error) {
+	current, err := c.GetPVC(ctx, source.Namespace, source.Name)
+	if err != nil {
+		return nil, err
+	}
+	if current.UID != source.UID {
+		return nil, fmt.Errorf("PVC %s/%s was replaced", source.Namespace, source.Name)
+	}
+	return current, nil
+}
+
 // AssertPVCNotMountedByActivePod rejects every non-terminal Pod that mounts
 // the claim. A terminating Pod remains active: it can still write to the
 // volume until Kubernetes reports a terminal phase.
@@ -149,13 +162,14 @@ var ErrPVCAnnotationPrecondition = errors.New("PVC annotation precondition faile
 // CompareAndPatchPVCAnnotations performs an optimistic exact projection. Each
 // conflict retry reads a fresh resourceVersion and rechecks every selected old
 // value. Preconditions, readback failures, and non-conflict errors are not retried.
-func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, namespace, name string, expected map[string]*string, set map[string]string, remove ...string) (*corev1.PersistentVolumeClaim, error) {
+func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, source *corev1.PersistentVolumeClaim, expected map[string]*string, set map[string]string, remove ...string) (*corev1.PersistentVolumeClaim, error) {
+	namespace, name := source.Namespace, source.Name
 	var updated *corev1.PersistentVolumeClaim
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		current, err := c.typed.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+		current, err := c.RefreshPVC(ctx, source)
 		if err != nil {
 			return fmt.Errorf("get PVC %s/%s before exact annotation patch: %w", namespace, name, err)
 		}
@@ -185,6 +199,9 @@ func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, namespace, n
 		updated, err = c.typed.CoreV1().PersistentVolumeClaims(namespace).Patch(ctx, name, types.MergePatchType, body, metav1.PatchOptions{})
 		if err != nil {
 			return fmt.Errorf("exactly patch PVC %s/%s annotations: %w", namespace, name, err)
+		}
+		if updated.UID != source.UID {
+			return fmt.Errorf("PVC %s/%s was replaced during exact annotation patch", namespace, name)
 		}
 		for key, want := range set {
 			if updated.Annotations[key] != want {

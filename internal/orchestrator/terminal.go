@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/util/retry"
 )
 
 type terminalEvidence int
@@ -41,40 +41,62 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			continue
 		}
 		known = true
-		result, err := o.kube.WorkerResult(ctx, pvc.Namespace, worker.Job.Name, worker.Identity)
+		evidence, err := o.kube.WorkerResult(ctx, worker)
 		if err != nil {
 			if errors.Is(err, kube.ErrUnreadableWorkerResult) {
 				uncertain = append(uncertain, worker.Identity)
 			} else {
 				blocked = true
 			}
+			if worker.Identity.Operation == run.OperationBackup {
+				reasons := []run.ProblemReason{run.ProblemWorkerResultFailed}
+				if _, stateErr := o.parseBackupState(pvc); stateErr != nil {
+					reasons = append(reasons, run.ProblemPVCValidationFailed)
+				}
+				if writeErr := o.recordProblems(ctx, pvc, worker.Identity.RunID, reasons...); writeErr != nil {
+					blocked = true
+					all = errors.Join(all, writeErr)
+				}
+			}
 			all = errors.Join(all, fmt.Errorf("read terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
 			continue
 		}
+		result := evidence.Result
 		o.logger.Info("worker result consumed", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID, "backup_snapshot_id", result.BackupSnapshotID, "restore_snapshot_id", result.RestoreSnapshotID, "backup", result.Backup, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune, "restore", result.Restore)
-		if err := o.projectWorkerMilestones(ctx, pvc, result); err != nil {
+		var problems []run.ProblemReason
+		if result.Operation == run.OperationBackup {
+			problems = backupWorkerProblems(worker, result)
+			if evidence.ContradictoryStatus && !slices.Contains(problems, run.ProblemWorkerResultFailed) {
+				problems = append(problems, run.ProblemWorkerResultFailed)
+			}
+		}
+		if !worker.Succeeded || len(problems) > 0 {
+			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", worker.Identity.Operation, "job", worker.Job.Name, "problems", problems)
+			all = errors.Join(all, fmt.Errorf("terminal %s worker %s failed", worker.Identity.Operation, worker.Job.Name))
+		}
+		if err := o.projectWorkerMilestones(ctx, pvc, result, problems...); err != nil {
 			blocked = true
 			all = errors.Join(all, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
 			continue
 		}
-		if err := o.kube.DeleteManagedWorker(ctx, pvc.Namespace, worker.Job.Name, worker.Identity, o.pollInterval); err != nil {
+		err = o.kube.DeleteManagedWorker(ctx, pvc.Namespace, worker.Job.Name, worker.Identity, o.pollInterval)
+		if err == nil && result.Operation == run.OperationBackup {
+			err = o.cleanupBackupArtifacts(ctx, pvc.Namespace, worker.Identity)
+		}
+		if err != nil {
 			blocked = true
-			all = errors.Join(all, fmt.Errorf("delete terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
+			if result.Operation == run.OperationBackup {
+				err = o.backupFailure(ctx, pvc, result.RunID, err, run.ProblemCleanupFailed)
+			}
+			all = errors.Join(all, fmt.Errorf("cleanup terminal %s worker %s: %w", result.Operation, worker.Job.Name, err))
 			continue
 		}
-		if result.Operation == run.OperationBackup {
-			if err := o.cleanupBackupArtifacts(ctx, pvc.Namespace, worker.Identity); err != nil {
+		o.logger.Info("worker resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)
+		if result.Operation == run.OperationBackup && len(problems) == 0 {
+			if err := o.clearProblems(ctx, pvc, result); err != nil {
 				blocked = true
-				all = errors.Join(all, err)
-			} else {
-				o.logger.Info("temporary resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)
+				all = errors.Join(all, fmt.Errorf("clear resolved backup problems: %w", err))
 			}
-		} else {
-			o.logger.Info("worker resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)
-		}
-		if !worker.Succeeded {
-			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", worker.Identity.Operation, "job", worker.Job.Name)
-			all = errors.Join(all, fmt.Errorf("terminal %s worker %s failed", worker.Identity.Operation, worker.Job.Name))
 		}
 	}
 	if len(uncertain) != 0 {
@@ -95,8 +117,11 @@ func (o *Orchestrator) canRecoverUncertainBackup(pvc *corev1.PersistentVolumeCla
 	return id.SourcePVC == pvc.Name && id.Operation == run.OperationBackup && id.RunID == state.current
 }
 
-func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result run.Result) error {
-	if result.Operation == run.OperationBackup && result.Backup.Succeeded {
+func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result run.Result, problems ...run.ProblemReason) error {
+	if result.Operation == run.OperationBackup {
+		if !result.Backup.Succeeded {
+			return o.recordProblems(ctx, pvc, result.RunID, problems...)
+		}
 		components := map[string]string{}
 		if result.Verification.Succeeded {
 			components[run.AnnotationLastVerificationCompletedAt] = result.VerificationCompletedAt
@@ -104,7 +129,7 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 		if result.Prune.Succeeded {
 			components[run.AnnotationLastPruneCompletedAt] = result.PruneCompletedAt
 		}
-		if err := o.recordBackupMilestones(ctx, pvc, result.RunID, result.BackupCompletedAt, components); err != nil {
+		if err := o.recordBackupMilestones(ctx, pvc, result.RunID, result.BackupCompletedAt, components, problems...); err != nil {
 			return err
 		}
 		o.logger.Info("backup PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "snapshot_id", result.BackupSnapshotID, "completed_at", result.BackupCompletedAt)
@@ -120,12 +145,12 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 		// returned object is the readback that authorizes any later removal of a
 		// matching rollback request; never clear an override based solely on the
 		// stale PVC read that preceded worker reconciliation.
-		projected, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, nil, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt})
+		projected, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, nil, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt})
 		if err != nil {
 			return err
 		}
 		if value := projected.Annotations[run.AnnotationRestoreSnapshot]; value == result.RestoreSnapshotID {
-			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, map[string]*string{run.AnnotationRestoreSnapshot: &value}, nil, run.AnnotationRestoreSnapshot); err != nil {
+			if _, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, map[string]*string{run.AnnotationRestoreSnapshot: &value}, nil, run.AnnotationRestoreSnapshot); err != nil {
 				return err
 			}
 		}
@@ -137,18 +162,16 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 // recordBackupMilestones atomically projects all achieved milestones before
 // cleanup. Another consumer may have finalized this exact run already, but a
 // different current run or backup milestone never authorizes stale projection.
-func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, completedAt string, components map[string]string) error {
-	set := map[string]string{run.AnnotationLastBackupRun: string(id), run.AnnotationLastBackupCompletedAt: completedAt}
-	for key, value := range components {
-		set[key] = value
-	}
-	return retry.OnError(retry.DefaultRetry, func(err error) bool {
-		return errors.Is(err, kube.ErrPVCAnnotationPrecondition)
-	}, func() error {
+func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, completedAt string, components map[string]string, problems ...run.ProblemReason) error {
+	err := retryProjection(func() error {
+		set := map[string]string{run.AnnotationLastBackupRun: string(id), run.AnnotationLastBackupCompletedAt: completedAt}
+		for key, value := range components {
+			set[key] = value
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		fresh, err := o.kube.GetPVC(ctx, pvc.Namespace, pvc.Name)
+		fresh, err := o.kube.RefreshPVC(ctx, pvc)
 		if err != nil {
 			return err
 		}
@@ -159,26 +182,30 @@ func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.P
 		switch {
 		case hasCurrent && current != string(id):
 			return fmt.Errorf("PVC %s/%s current run no longer matches result run %s", pvc.Namespace, pvc.Name, id)
-		case !hasCurrent && !identicalBackup, sameRun && !identicalBackup:
+		case !identicalBackup && (!hasCurrent || sameRun || !sameBackupBaseline(a, pvc.Annotations)):
 			return fmt.Errorf("PVC %s/%s backup milestone no longer matches result run %s", pvc.Namespace, pvc.Name, id)
 		}
 		// Partial projection by an interrupted older invocation can still be
 		// completed, but never move component milestones backwards.
 		for key, value := range components {
 			if old, found := a[key]; found {
-				oldTime, err := canonicalTime(old)
+				oldTime, err := run.ParseMilestoneTime(old)
 				if err != nil {
 					return fmt.Errorf("PVC %s/%s has invalid %s", pvc.Namespace, pvc.Name, key)
 				}
-				newTime, err := canonicalTime(value)
+				newTime, err := run.ParseMilestoneTime(value)
 				if err != nil || oldTime.After(newTime) {
 					return fmt.Errorf("PVC %s/%s has incompatible %s", pvc.Namespace, pvc.Name, key)
 				}
 			}
 		}
-		expected := map[string]*string{run.AnnotationCurrentRun: nil}
-		if hasCurrent {
-			expected[run.AnnotationCurrentRun] = ptr(current)
+		expected := backupPreconditions(a)
+		if len(problems) > 0 && o.tracksProblems(fresh) {
+			marker, err := mergeProblems(a, id, problems)
+			if err != nil {
+				return err
+			}
+			set[run.AnnotationBackupProblems] = marker
 		}
 		alreadyRecorded := !hasCurrent
 		for key, want := range set {
@@ -192,7 +219,17 @@ func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.P
 		if alreadyRecorded {
 			return nil
 		}
-		_, err = o.kube.CompareAndPatchPVCAnnotations(ctx, pvc.Namespace, pvc.Name, expected, set, run.AnnotationCurrentRun)
+		_, err = o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, expected, set, run.AnnotationCurrentRun)
 		return err
 	})
+
+	if err != nil {
+		// A second, guarded marker patch cannot stand in for the failed
+		// projection. Preserve the worker even when this write succeeds.
+		if pvc.Annotations[run.AnnotationCurrentRun] == string(id) || (pvc.Annotations[run.AnnotationLastBackupRun] == string(id) && pvc.Annotations[run.AnnotationLastBackupCompletedAt] == completedAt) {
+			return o.backupFailure(ctx, pvc, "", err, append(problems, run.ProblemMilestoneRecordingFailed)...)
+		}
+		return err
+	}
+	return nil
 }

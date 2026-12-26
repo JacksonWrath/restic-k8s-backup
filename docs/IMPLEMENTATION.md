@@ -9,6 +9,9 @@ behavioral contract is [DESIGN.md](DESIGN.md).
 - [`cmd/backup-orchestrator`](../cmd/backup-orchestrator) starts the finite
   process, loads configuration, creates Kubernetes clients, and returns the
   aggregate outcome.
+- [`cmd/backup-metrics-exporter`](../cmd/backup-metrics-exporter) runs the
+  optional HTTP server. [`internal/metrics`](../internal/metrics) evaluates
+  PVC metadata and publishes the last complete scan.
 - [`internal/config`](../internal/config) owns flags, defaults, validation,
   mode selection, image validation, and PVC retention-policy overrides.
 - [`internal/run`](../internal/run) owns validated run IDs, full snapshot IDs,
@@ -45,6 +48,7 @@ equivalents):
 | `--backup-interval` | Positive per-PVC backup interval. |
 | `--verification-interval` | Non-negative verification interval; `0s` disables verification. |
 | `--prune-interval` | Positive global per-repository prune interval. |
+| `--record-backup-problems` | Opt into persistent PVC failures for normal backups. Disabled by default. |
 | `--max-workers` | Maximum active backup/restore workers and read-only inspections; defaults to `1`. |
 | `--worker-active-deadline` | Positive worker deadline. |
 | `--default-keep-daily`, `--default-keep-weekly` | Default non-negative retention policy; at least one must be positive. |
@@ -79,6 +83,9 @@ The supported PVC annotations are:
 | `backup.restic.io/retention-keep-weekly` | Per-PVC weekly retention override. |
 | `backup.restic.io/restore-snapshot` | Optional full lowercase 64-character snapshot ID for restore-only mode. |
 | `backup.restic.io/restore-allow-non-empty=true` | One-shot authorization to restore to a non-empty target in restore-only mode. |
+
+The orchestrator owns the optional [`backup.restic.io/backup-problems`](#backup-health-exporter)
+annotation. Keep it out of declarative PVC overrides.
 
 The orchestrator temporarily writes `backup.restic.io/current-run` before it
 creates mutable backup resources. On success it records
@@ -233,7 +240,7 @@ parallel PVC processing. Full overlapping-invocation support would need a
 separate approved coordination design.
 
 Exact PVC annotation patches retry Kubernetes resourceVersion conflicts up to
-five attempts, reading the PVC and revalidating every selected precondition on
+five attempts, checking the PVC UID and every selected precondition on
 each attempt. Authorization failures, other API errors, and failed readback
 remain errors. One-shot backup and restore requests never become successful
 merely because another invocation consumed them. Backup authorization checks
@@ -285,3 +292,203 @@ orchestrator leaves the worker and its temporary resources in place.
 Render the desired configuration before applying it. The normal, verification,
 restore-only, and cleanup render shapes are covered by Jsonnet tests. For local
 runtime verification, see [TESTING.md](TESTING.md).
+
+## Backup health exporter
+
+Both monitoring options default to off. Add the following to a normal
+`backupOrchestrator` configuration. The example assumes the controller uses
+UTC and allows four hours to finish all worker waves.
+
+```jsonnet
+metrics: {
+  enabled: true,
+  image: 'example.test/restic-k8s-backup-metrics-exporter:v1.2.3',
+  controllerTimeZone: 'UTC',
+  scanInterval: '1m',
+  completionGrace: '4h',
+  serviceMonitor: {
+    enabled: true,
+    labels: { monitoring: 'example' },
+    interval: '30s',
+  },
+},
+```
+
+Omit `serviceMonitor` to run without monitoring CRDs. When enabled, its
+labels must match the Prometheus installation's discovery selector. The
+monitor targets the named `metrics` port of the `backup-metrics-exporter`
+ClusterIP Service. The Service selects only exporter Pods for this installation.
+The single-replica Deployment requires its own `metrics.image`. Pin
+`ghcr.io/jacksonwrath/restic-k8s-backup-metrics-exporter` separately from the
+CronJob and worker `image` (`ghcr.io/jacksonwrath/restic-k8s-backup`). Each
+Actions build reports both multi-platform digests. Use matching releases
+and the digest for each image. The exporter runs as a non-root user with
+`/usr/local/bin/backup-metrics-exporter` as its entrypoint. The CronJob keeps
+its single finite container. Restore-only and cleanup renders stand alone.
+
+The exporter uses its own ServiceAccount. A Role in `targetNamespace` grants
+only `list` on PVCs there. With an empty scope a ClusterRole permits one
+all-namespace list per scan. The exporter has no access to Restic credentials,
+worker storage or write operations. The endpoint exposes namespace and claim
+names within the cluster. Limit access to intended scrapers.
+
+### Shared policy and rollout
+
+The immutable `backup-policy-<hash>` ConfigMap in the CronJob namespace
+contains the effective policy. Both templates expand required environment
+keys into direct flags for `--cluster-name`, `--namespace`, `--backup-interval`,
+`--verification-interval`, `--prune-interval` and `--worker-active-deadline`.
+The exporter also requires `--schedule`, `--time-zone`, `--scan-interval` and
+`--completion-grace`. Keys are flag names without leading dashes. Set the
+namespace explicitly to the empty string for all namespaces. Use positive
+Go durations except that zero disables verification.
+
+The schedule must be a calendar schedule, such as a five-field cron expression
+or `@daily`. Put an explicit IANA zone in top-level `timeZone` to set both
+the CronJob and exporter. Leaving it unset preserves the controller's schedule.
+Set `metrics.controllerTimeZone` to the controller's effective zone in that
+case. Its default is UTC. Enabling monitoring alone never sets the CronJob
+time zone. Embedded zones and relative `@every` intervals are unsupported.
+
+Apply the new map with both workloads. A policy change rolls the exporter
+and applies to future Jobs. Running Jobs retain their inputs. Keep each older
+map until no Pod, Job, CronJob template or retained Deployment revision
+references it and its rollback window has closed. Review these references
+before pruning old maps. To roll back, restore the prior map and matching
+templates together. To disable, set both switches to false, update the
+CronJob, then retire the exporter, Service, monitor, account and associated
+RBAC through the deployment tooling. Check for obsolete bindings when changing
+namespace scope. Managed-resource cleanup leaves these resources alone.
+
+### What a problem means
+
+The normal CronJob opts into `--record-backup-problems`. This cannot reconstruct
+past attempts. It stores only a bounded, sorted set of [failure codes](METRICS_EXPORTER.md#stored-failure-reasons)
+and an optional blocked backup run. For example, verification can fail after
+the backup milestone advances. If the next backup verifies but retention
+fails, both reasons remain. Only a later, distinct backup with a successful
+Job, an error-free matching result, all originally requested steps including
+retention, and successful cleanup clears the observed marker. A cleanup error
+adds its own reason. A no-op poll, accepted force request, inspection, restore
+or repository-only recovery cannot resolve a failure.
+
+Disabling monitoring stops creation of new markers. This version continues
+maintaining existing markers through recovery. Removing the opt-in label
+removes a PVC from scans without deleting its marker. Re-enabling the same
+claim reveals outstanding failures. If projection fails, inspect the parent
+Job and logs. A readable worker result must survive for retry. Even a
+separate `milestone_recording_failed` marker cannot replace the milestone
+patch. An API outage can prevent all marker writes.
+
+The exporter lists immediately, then every `metrics.scanInterval` (default
+`1m`), with a 30-second timeout and no overlapping calls. HTTP scrapes read
+only the latest complete scan. A failed list preserves the preceding values
+and timestamp. Before the first complete scan only the zero timestamp is
+present. A complete empty list reports zero counts.
+
+| Gauge | Meaning |
+| --- | --- |
+| `restic_backup_enabled_pvcs` | Enabled claims in scope |
+| `restic_backup_unhealthy_pvcs` | Distinct claims with at least one problem |
+| `restic_backup_last_scan_timestamp_seconds` | Unix seconds of the last complete evaluation |
+| `restic_backup_problem` | One sample of 1 per affected PVC and reason, removed on resolution |
+
+All gauges use `backup_instance` from `clusterName`. Only problem series add
+`pvc_namespace`, `pvc` and `reason`. Three series cover any number of healthy
+PVCs. Malformed markers, inconsistent milestone pairs, noncanonical UTC
+timestamps or timestamps more than five minutes in the future produce
+`invalid_state`. Valid stored reasons remain visible alongside it.
+
+Let `wake(t)` be the first scheduled poll at or after `t`. Completion grace
+`G` defaults to the worker deadline. Increase it for queueing, inspections
+and multiple waves because a single worker deadline does not limit the
+whole invocation. With backup interval `B`, `backup_overdue` starts strictly
+after `wake(lastBackup + B) + G`. A 02:05 snapshot with a 24-hour interval
+and daily 02:00 poll is first due two mornings later. Verification and prune
+run only with backups. Their overdue thresholds use
+`wake(lastComponent + componentInterval + B) + G`. Ignore verification
+freshness when disabled. Retention has no timestamp.
+
+Without a backup, only `backup_missing` applies among freshness conditions.
+After the first backup, missing component times produce `verification_missing`
+or `prune_missing` when required. Allow a full eligible backup window in
+the missing alert's `for` duration. PVC creation does not date opt-in.
+
+### Alert examples
+
+Use independent [Prometheus alert rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+for the expressions below. Include the monitoring system's cluster label
+in selectors, grouping and joins when querying multiple clusters. Adjust
+the target selector to match actual discovery labels. The first rule keeps
+a stable identity across exporter Pod replacements.
+
+```promql
+max by (backup_instance, pvc_namespace, pvc, reason) (
+  restic_backup_problem{reason=~".*_failed|invalid_state"}
+) == 1
+```
+
+Use separate alerts for overdue and missing milestones. Only the missing
+rule needs the onboarding delay.
+
+```promql
+max by (backup_instance, pvc_namespace, pvc, reason) (
+  restic_backup_problem{reason=~".*_overdue"}
+) == 1
+```
+
+```promql
+max by (backup_instance, pvc_namespace, pvc, reason) (
+  restic_backup_problem{reason=~".*_missing"}
+) == 1
+```
+
+Check for an absent target and a failing scrape independently.
+
+```promql
+absent(up{namespace="backup-system", service="backup-metrics-exporter"})
+```
+
+```promql
+up{namespace="backup-system", service="backup-metrics-exporter"} == 0
+```
+
+For one-minute scans, allow three minutes for a fresh list. Compare coverage
+to an independently maintained minimum, here twelve claims for `demo`.
+
+```promql
+time() - max by (backup_instance) (restic_backup_last_scan_timestamp_seconds) > 180
+```
+
+```promql
+max by (backup_instance) (restic_backup_enabled_pvcs{backup_instance="demo"}) < 12
+```
+
+Keep parent Job and log alerts. Discovery, namespace preparation, inventory
+and configuration failures can occur before any PVC is identified. A failure
+resolved between scans can escape sampling. For scheduled parents, use
+[kube-state-metrics Job ownership and failure conditions](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/job-metrics.md).
+Manual Jobs need separate coverage.
+
+```promql
+(kube_job_failed{namespace="backup-system", condition="true"} == 1)
+and on (namespace, job_name)
+kube_job_owner{namespace="backup-system", owner_kind="CronJob", owner_name="backup-orchestrator"}
+```
+
+Check [CronJob scheduling](https://github.com/kubernetes/kube-state-metrics/blob/main/docs/metrics/workload/cronjob-metrics.md)
+separately. For a daily poll, this example allows 26 hours between starts
+and uses creation time until the first scheduled run. Adjust for the longest
+expected gap and planned suspensions.
+
+```promql
+time() - (
+  kube_cronjob_status_last_schedule_time{namespace="backup-system", cronjob="backup-orchestrator"}
+  or on (namespace, cronjob)
+  kube_cronjob_created{namespace="backup-system", cronjob="backup-orchestrator"}
+) > 26 * 3600
+```
+
+```promql
+absent(kube_cronjob_info{namespace="backup-system", cronjob="backup-orchestrator"})
+```

@@ -4,6 +4,7 @@
 .tmp
 bin
 backup-orchestrator
+backup-metrics-exporter
 docs
 jsonnet
 Makefile

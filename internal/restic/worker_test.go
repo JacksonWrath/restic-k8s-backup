@@ -92,6 +92,52 @@ func TestBackupVerificationFailureKeepsCompletedResultAndSkipsMaintenance(t *tes
 	}
 }
 
+func TestBackupReportsOnlyRepositoryPreparationFailuresAsSetup(t *testing.T) {
+	t.Parallel()
+	ref := workerRepository(t)
+	id := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	previous := workerRun(t, "20260804t010203.000000000z-1111111111111111")
+	abandoned := workerSnapshot(t, strings.Repeat("a", 64), time.Date(2026, 8, 3, 1, 0, 0, 0, time.UTC), ref, previous, false, false)
+	for _, test := range []struct {
+		name                     string
+		invalidInput, initialize bool
+		snapshots                [][]repository.Snapshot
+		failCommand              string
+		setupFailed, attempted   bool
+	}{
+		{name: "invalid worker input", invalidInput: true},
+		{name: "open", setupFailed: true},
+		{name: "initialize", initialize: true, failCommand: "init", setupFailed: true},
+		{name: "reopen", initialize: true, setupFailed: true},
+		{name: "unlock", snapshots: [][]repository.Snapshot{{}}, failCommand: "unlock", setupFailed: true},
+		{name: "abandoned candidate", snapshots: [][]repository.Snapshot{{abandoned}}, failCommand: "forget", setupFailed: true},
+		{name: "backup", snapshots: [][]repository.Snapshot{{}}, failCommand: "backup", attempted: true},
+		{name: "backup readback", snapshots: [][]repository.Snapshot{{}}, attempted: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := BackupInput{
+				Repository: ref, MountRoot: "/mnt/restic", ClonePath: BackupSourcePath, RunID: id,
+				InitializeIfMissing: test.initialize, RetentionPolicy: mustPolicy(t, 7, 4),
+			}
+			if test.invalidInput {
+				input.ClonePath = ""
+			}
+			command := &scriptedCommand{snapshots: test.snapshots, failCommand: test.failCommand}
+			var termination bytes.Buffer
+			result, err := (Worker{Restic: command, TerminationLog: &termination}).RunBackup(context.Background(), input)
+			if err == nil || result.Error == "" || result.RepositorySetupFailed != test.setupFailed || result.Backup.Attempted != test.attempted {
+				t.Fatalf("RunBackup() = %#v, %v", result, err)
+			}
+			if test.failCommand != "" && !command.hasCall(test.failCommand) {
+				t.Fatalf("expected %q in calls %q", test.failCommand, command.calls)
+			}
+			if decoded, err := run.Decode(termination.Bytes()); err != nil || decoded != result {
+				t.Fatalf("termination result = %#v, %v; want %#v", decoded, err, result)
+			}
+		})
+	}
+}
+
 func TestBackupExitThreeIsIncompleteCandidate(t *testing.T) {
 	t.Parallel()
 	command := exec.Command("/bin/sh", "-c", "exit 3")
@@ -300,6 +346,7 @@ func TestBoundedErrorPreservesUTF8AndTerminationWriteFailureJoinsWorkFailure(t *
 type scriptedCommand struct {
 	snapshots    [][]repository.Snapshot
 	calls        [][]string
+	failCommand  string
 	restoreError error
 }
 
@@ -309,6 +356,9 @@ func (writer failingWriter) Write([]byte) (int, error) { return 0, writer.err }
 
 func (command *scriptedCommand) Run(_ context.Context, arguments ...string) ([]byte, error) {
 	command.calls = append(command.calls, append([]string(nil), arguments...))
+	if command.failCommand != "" && contains(arguments, command.failCommand) {
+		return nil, errors.New("injected failure")
+	}
 	if contains(arguments, "snapshots") {
 		if len(command.snapshots) == 0 {
 			return nil, errors.New("unexpected snapshots request")
