@@ -9,8 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 )
@@ -239,24 +237,7 @@ func repositoryAbsent(root string) (bool, error) {
 }
 
 func boundedInspectionError(err error) string {
-	message := boundedError(err)
-	var printable strings.Builder
-	for _, character := range message {
-		if !unicode.IsControl(character) {
-			printable.WriteRune(character)
-		}
-	}
-	message = strings.TrimSpace(printable.String())
-	if message == "" {
-		message = "inspection failed"
-	}
-	if len(message) > repository.MaxInspectionErrorBytes {
-		message = message[:repository.MaxInspectionErrorBytes]
-		for !utf8.ValidString(message) {
-			message = message[:len(message)-1]
-		}
-	}
-	message = strings.TrimSpace(message)
+	message := diagnosticText(err.Error(), repository.MaxInspectionErrorBytes)
 	if message == "" {
 		return "inspection failed"
 	}

@@ -40,6 +40,8 @@ capacity determine temporary PVC size.
   one slot until it records all results and completes cleanup.
 - Backup, verification, retention, prune, and restore failures preserve all
   achieved milestones and allow independent PVCs to continue.
+- A failed verification leaves the run ID and bounded worker error in the
+  parent Job log after worker cleanup. The PVC receives no diagnostic text.
 - Cancellation preserves active work for the next invocation.
 - An unresolved result or failed milestone update preserves the evidence
   and prevents a successful orchestrator exit.
@@ -89,6 +91,11 @@ Restic exit status `3`, tag-induced snapshot-ID changes, exact snapshot time,
 explicit parent selection, abandoned-candidate forgetting, retention filtering,
 exact restore selection, content/tree comparison, and read-only repository
 inspection.
+
+`TestRealResticVerificationFailureDiagnostics` runs the backup worker with
+an empty, read-only verification mount. It checks that Restic's filesystem
+error reaches both the worker log and the structured termination result,
+the backup still succeeds, and retention and prune stay skipped.
 
 ## Deployment rendering
 

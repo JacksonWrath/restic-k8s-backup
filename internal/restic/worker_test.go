@@ -17,6 +17,61 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 )
 
+func TestExecCommandDiagnostics(t *testing.T) {
+	t.Parallel()
+	binary := filepath.Join(t.TempDir(), "restic")
+	script := `#!/bin/sh
+case "$3" in
+  snapshots)
+    echo 'warning' >&2
+    echo '[]'
+    ;;
+  backup)
+    echo '{"message_type":"status"}'
+    printf 'first error\000%s\n%s\177\nlast error\n' "$RESTIC_PASSWORD" "$PADDING" >&2
+    exit 3
+    ;;
+  restore)
+    echo 'cannot open target'
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	command := ExecCommand{Binary: binary, Env: []string{"RESTIC_PASSWORD=test-value", "PADDING=" + strings.Repeat("界", 3000)}}
+	ctx := context.Background()
+	if output, err := command.Run(ctx, "-r", "/repo", "snapshots", "--json"); err != nil || string(output) != "[]\n" {
+		t.Fatalf("snapshot JSON = %q, %v", output, err)
+	}
+	_, err := command.Run(ctx, "-r", "/repo", "backup", "--json")
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 3 {
+		t.Fatalf("lost backup exit status: %v", err)
+	}
+	if len(exited.Stderr) != 0 || len(err.Error()) > len("restic backup: exit status 3: ")+maxCommandDiagnosticBytes {
+		t.Fatal("returned error retained raw or oversized command output")
+	}
+	message := boundedError(backupCommandError(err))
+	for _, want := range []string{"incomplete candidate", "restic backup: exit status 3", "first error", "last error"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("missing %q in %q", want, message)
+		}
+	}
+	for _, unwanted := range []string{"test-value", "message_type", "/repo", "\x00", "\x7f", "\n"} {
+		if strings.Contains(err.Error(), unwanted) || strings.Contains(message, unwanted) {
+			t.Errorf("unexpected %q in diagnostic", unwanted)
+		}
+	}
+	if len(message) > run.MaxOverallErrorBytes || !utf8.ValidString(message) || !utf8.ValidString(err.Error()) {
+		t.Errorf("invalid diagnostic: %q", message)
+	}
+	if _, err := command.Run(ctx, "-r", "/repo", "restore"); err == nil || !strings.Contains(err.Error(), "restic restore: exit status 1: cannot open target") {
+		t.Errorf("restore with stdout only: %v", err)
+	}
+}
+
 func TestBackupUsesExactCompletedParentAndWritesStrongResult(t *testing.T) {
 	t.Parallel()
 	ref := workerRepository(t)

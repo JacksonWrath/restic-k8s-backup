@@ -71,7 +71,7 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			}
 		}
 		if !worker.Succeeded || len(problems) > 0 {
-			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", worker.Identity.Operation, "job", worker.Job.Name, "problems", problems)
+			o.logger.Error("terminal worker failed", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", worker.Identity.Operation, "run_id", result.RunID, "job", worker.Job.Name, "problems", problems, "error", result.Error)
 			all = errors.Join(all, fmt.Errorf("terminal %s worker %s failed", worker.Identity.Operation, worker.Job.Name))
 		}
 		if err := o.projectWorkerMilestones(ctx, pvc, result, problems...); err != nil {

@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -33,6 +33,8 @@ type ExecCommand struct {
 	Env    []string
 }
 
+const maxCommandDiagnosticBytes = 4 * 1024
+
 func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, error) {
 	binary := command.Binary
 	if binary == "" {
@@ -42,11 +44,38 @@ func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, err
 	if command.Env != nil {
 		process.Env = append([]string(nil), command.Env...)
 	}
-	output, err := process.CombinedOutput()
-	if err != nil {
-		return output, fmt.Errorf("restic %s: %w", args[0], err)
+	// Output keeps warnings out of snapshot JSON and captures a bounded
+	// prefix and suffix of stderr on nonzero exit.
+	output, err := process.Output()
+	if err == nil {
+		return output, nil
 	}
-	return output, nil
+	// Worker commands put the repository option before the subcommand.
+	if len(args) >= 3 && args[0] == "-r" {
+		args = args[2:]
+	}
+	if len(args) == 0 {
+		return output, fmt.Errorf("restic: %w", err)
+	}
+	failure := fmt.Errorf("restic %s: %w", args[0], err)
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) {
+		return output, failure
+	}
+	detail := exited.Stderr
+	exited.Stderr = nil // Keep only the sanitized diagnostic on the returned error.
+	if args[0] == "restore" && len(bytes.TrimSpace(detail)) == 0 {
+		detail = output
+	}
+	for _, value := range process.Environ() {
+		if password, ok := strings.CutPrefix(value, "RESTIC_PASSWORD="); ok && password != "" {
+			detail = bytes.ReplaceAll(detail, []byte(password), []byte("[redacted]"))
+		}
+	}
+	if message := diagnosticText(string(detail), maxCommandDiagnosticBytes); message != "" {
+		failure = fmt.Errorf("%w: %s", failure, message)
+	}
+	return output, failure
 }
 
 const DefaultLockCleanupTimeout = time.Minute
@@ -409,15 +438,21 @@ func newResult(id run.ID, operation run.Operation) run.Result {
 func timestamp(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
 
 func boundedError(err error) string {
-	message := strings.Join(strings.Fields(strings.ToValidUTF8(err.Error(), "")), " ")
-	if len(message) <= run.MaxOverallErrorBytes {
+	return diagnosticText(err.Error(), run.MaxOverallErrorBytes)
+}
+
+func diagnosticText(text string, limit int) string {
+	fields := strings.FieldsFunc(strings.ToValidUTF8(text, ""), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
+	message := strings.Join(fields, " ")
+	if len(message) <= limit {
 		return message
 	}
-	message = message[:run.MaxOverallErrorBytes]
-	for !utf8.ValidString(message) {
-		message = message[:len(message)-1]
-	}
-	return message
+	// Preserve both the failing step and Restic's final reason.
+	const omitted = " ... "
+	half := (limit - len(omitted)) / 2
+	return strings.ToValidUTF8(message[:half]+omitted+message[len(message)-half:], "")
 }
 
 func snapshotSubpath(snapshotID, path string) string { return snapshotID + ":" + path }

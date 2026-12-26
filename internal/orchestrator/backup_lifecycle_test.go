@@ -1,9 +1,11 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -328,6 +330,8 @@ func TestUnreadableCurrentRunInspectionPreservesEvidence(t *testing.T) {
 
 func TestTerminalBackupResultTransitions(t *testing.T) {
 	current := testRunID(t, "0123456789abcdef")
+	verificationFailed := backupWorkerResult(current, true, run.ComponentResult{Attempted: true}, run.ComponentResult{})
+	verificationFailed.Error = "restore exact snapshot for verification: restic restore: exit status 1: read-only file system"
 	for _, tc := range []struct {
 		name                  string
 		result                run.Result
@@ -338,7 +342,7 @@ func TestTerminalBackupResultTransitions(t *testing.T) {
 		wantInvocationFailure bool
 	}{
 		{name: "terminal success", result: backupWorkerResult(current, true, run.ComponentResult{Attempted: true, Succeeded: true}, run.ComponentResult{Attempted: true, Succeeded: true}), wantBackupMilestone: true, wantVerification: true, wantPrune: true},
-		{name: "later component failure still projects backup", result: backupWorkerResult(current, true, run.ComponentResult{Attempted: true}, run.ComponentResult{}), jobFailed: true, wantBackupMilestone: true, wantInvocationFailure: true},
+		{name: "later component failure still projects backup", result: verificationFailed, jobFailed: true, wantBackupMilestone: true, wantInvocationFailure: true},
 		{name: "backup failure projects no milestone", result: backupWorkerResult(current, false, run.ComponentResult{}, run.ComponentResult{}), jobFailed: true, wantInvocationFailure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -357,6 +361,8 @@ func TestTerminalBackupResultTransitions(t *testing.T) {
 			dynamic := newDynamicClient()
 			seedBackupArtifacts(t, client, dynamic, pvc, current, true)
 			o := testOrchestratorWithDynamic(client, dynamic)
+			var logs bytes.Buffer
+			o.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
 			managed, err := o.kube.ListManagedWork(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
 			if err != nil {
 				t.Fatal(err)
@@ -366,6 +372,18 @@ func TestTerminalBackupResultTransitions(t *testing.T) {
 				t.Fatalf("err=%v", err)
 			}
 			updated := pvcForTest(t, client)
+			if tc.result.Error != "" {
+				for _, want := range []string{"terminal worker failed", "pvc=data", "run_id=" + string(current), tc.result.Error} {
+					if !strings.Contains(logs.String(), want) {
+						t.Errorf("missing %q in failure log %q", want, logs.String())
+					}
+				}
+				for key, value := range updated.Annotations {
+					if strings.Contains(value, tc.result.Error) {
+						t.Errorf("annotation %s contains the worker error", key)
+					}
+				}
+			}
 			_, gotBackup := updated.Annotations[run.AnnotationLastBackupCompletedAt]
 			if gotBackup != tc.wantBackupMilestone {
 				t.Fatalf("backup milestone=%t", gotBackup)

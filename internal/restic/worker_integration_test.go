@@ -105,6 +105,40 @@ func TestRealResticWorkers(t *testing.T) {
 	restic.shell(t, ctx, "test ! -e /work/restored/unrelated.txt; diff -r /work/clone /work/restored")
 }
 
+func TestRealResticVerificationFailureDiagnostics(t *testing.T) {
+	// An empty read-only mount passes target cleanup, then fails inside Restic.
+	cmd := exec.Command("docker", "run", "--rm", "--tmpfs", "/verify:ro", "--entrypoint", "/bin/sh",
+		"-e", "RESTIC_PASSWORD=integration-password",
+		"-e", "RESTIC_WORKER_REPOSITORY=home/apps/data",
+		"-e", "RESTIC_WORKER_RUN_ID=20260804t020304.000000000z-2222222222222222",
+		"-e", "RESTIC_WORKER_KEEP_DAILY=7", "-e", "RESTIC_WORKER_KEEP_WEEKLY=4",
+		"-e", "RESTIC_WORKER_INITIALIZE=true", "-e", "RESTIC_WORKER_VERIFY=true", "-e", "RESTIC_WORKER_PRUNE=true",
+		requiredIntegrationImage(t), "-ec", `
+			mkdir -p /source /repository
+			echo sample > /source/payload
+			touch /dev/termination-log
+			backup-orchestrator backup || { cat /dev/termination-log; exit 1; }
+		`)
+	var logs bytes.Buffer
+	cmd.Stderr = &logs
+	message, err := cmd.Output()
+	if err == nil {
+		t.Fatal("verification on a read-only mount succeeded")
+	}
+	result, err := run.Decode(message)
+	if err != nil {
+		t.Fatalf("decode worker result: %v; logs: %s", err, logs.String())
+	}
+	if !result.Backup.Succeeded || !result.Verification.Attempted || result.Verification.Succeeded || result.Retention.Attempted || result.Prune.Attempted {
+		t.Fatalf("unexpected verification failure result: %+v", result)
+	}
+	for _, want := range []string{"restore exact snapshot for verification", "restic restore: exit status 1", "read-only file system"} {
+		if !strings.Contains(logs.String(), want) || !strings.Contains(result.Error, want) {
+			t.Errorf("missing %q in worker logs %q or result error %q", want, logs.String(), result.Error)
+		}
+	}
+}
+
 func TestRealResticExitThree(t *testing.T) {
 	restic := newDockerVolume(t, requiredIntegrationImage(t))
 	ctx := context.Background()

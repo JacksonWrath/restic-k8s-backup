@@ -163,6 +163,22 @@ resolved terminal projection and cleanup. Workers with unresolved results or
 unrecorded successful milestones are left intact for a later invocation or
 operator inspection and make the invocation fail.
 
+### Diagnosing verification failures
+
+Search the parent orchestrator Job log for `terminal worker failed` and
+`verification_failed`. Before cleanup, the orchestrator logs the PVC,
+`run_id` and the validated worker result's `error` field (up to 512 bytes).
+`restore exact snapshot for verification` means the restore step failed
+before comparison. `compare restored snapshot` means the restore completed
+and the comparison failed.
+
+For more detail, use the worker Job name to find its Pod logs while it
+exists or in your log archive after cleanup. A failed Restic command reports
+the subcommand, exit status and up to 4 KiB of diagnostic text from stderr.
+A failed restore with empty stderr uses stdout. Long messages keep the
+beginning and end. File paths can appear in these logs. Diagnostic text
+stays out of PVC annotations and metric labels.
+
 ## Restore-only recovery workflow
 
 Use restore-only mode to establish a baseline after recreating a cluster or to
