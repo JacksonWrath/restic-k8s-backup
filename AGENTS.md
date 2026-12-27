@@ -22,7 +22,7 @@ without repeating the value.
 
 | Question | Start here |
 | --- | --- |
-| Which process runs? | `cmd/backup-orchestrator/main.go` dispatches the orchestrator and the `inspect`, `backup`, and `restore` workers in the same image. |
+| Which process runs? | `cmd/backup-orchestrator/main.go` dispatches the orchestrator and the `inspect`, `backup`, `verify-retry`, and `restore` workers in the same image. |
 | How is work scheduled? | In `internal/orchestrator`, follow `service.go` → `workset.go` → `pvc_lifecycle.go`. `inventory.go` accounts for existing Jobs. |
 | Why did a PVC run or stall? | In that package, check `backup.go`, `restore.go`, and `inspection.go` for decisions, then `terminal.go` for results and PVC milestones. |
 | Who owns Kubernetes operations? | `internal/kube` builds and validates resources. See `job_wait.go` for Job and Pod identity and `client.go` for conditional PVC patches. |

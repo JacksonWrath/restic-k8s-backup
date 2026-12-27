@@ -2,6 +2,7 @@ package restic
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -119,5 +120,63 @@ exit 1
 	if len(out) != 0 || !errors.As(err, &exit) || exit.ExitCode() != 1 || errors.Is(err, errTargetENOSPC) || len(exit.Stderr) > 0 || len(err.Error()) > maxCommandDiagnosticBytes || strings.Contains(err.Error(), "hidden-test-string") || !strings.Contains(err.Error(), "[redacted]") || !strings.Contains(err.Error(), "free_inodes=") ||
 		!strings.Contains(err.Error(), "matched_write_errors=0 complete_evidence=false") {
 		t.Fatalf("unexpected command output %d and error %v", len(out), err)
+	}
+}
+
+func TestRestoreRedactsPasswordFragments(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "restic")
+	const script = `#!/bin/sh
+[ "$RESTIC_PASSWORD" = "$EXPECTED" ] || exit 2
+case "$SAMPLE" in
+    raw) printf '%s\n' "$RESTIC_PASSWORD" >&2 ;;
+    stdout) printf '%s\n' "$LAST_LINE" ;;
+    json)
+        printf '%s\n' '{"message_type":"summary"}'
+        printf '%s\n' "$ITEM" '{"message_type":"exit_error","code":1,"message":"Fatal: There were 1 errors\n"}' >&2
+        ;;
+esac
+exit 1
+`
+	if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const first = "synthetic-diagnostic"
+	const last = first + "-suffix"
+	const filename = first + `&"suffix`
+	writeError, _ := json.Marshal("write " + filepath.Join(dir, filename) + ": no space left on device")
+	path, _ := json.Marshal("/" + filename)
+	item := fmt.Sprintf(`{"message_type":"error","error":{"message":%s},"during":"restore","item":%s}`, writeError, path)
+	for _, tc := range []struct {
+		name, password, sample string
+	}{
+		{"trailing LF", first + "\n", "raw"},
+		{"multiline CRLF", first + "\r\n" + last, "raw"},
+		{"overlapping lines on stdout", first + "\n" + last, "stdout"},
+		{"escaped JSON line", "prefix\n" + filename, "json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := ExecCommand{Binary: binary, Env: []string{
+				"RESTIC_PASSWORD=" + tc.password, "EXPECTED=" + tc.password,
+				"SAMPLE=" + tc.sample, "LAST_LINE=" + last, "ITEM=" + item,
+			}}
+			out, err := cmd.Run(t.Context(), restoreArguments("/repo", strings.Repeat("f", 64), BackupSourcePath, dir)...)
+			var exit *exec.ExitError
+			if len(out) != 0 || !errors.As(err, &exit) || exit.ExitCode() != 1 || len(exit.Stderr) != 0 {
+				t.Fatal("mock did not receive the exact password or returned raw output")
+			}
+			message := err.Error()
+			if strings.Contains(message, first) || strings.Contains(message, "suffix") || !strings.Contains(message, "[redacted]") {
+				t.Error("restore sample failed to redact the password fragment")
+			}
+			evidence := "matched_write_errors=0 complete_evidence=false"
+			if tc.sample == "json" {
+				evidence = "matched_write_errors=1 complete_evidence=true"
+			}
+			if !strings.Contains(message, evidence) {
+				t.Error("unexpected restore evidence")
+			}
+		})
 	}
 }

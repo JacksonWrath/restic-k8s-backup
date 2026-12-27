@@ -155,6 +155,8 @@ func (o *Orchestrator) cleanupTerminalWorker(ctx context.Context, p *corev1.Pers
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, pins.Deadline)
+	defer cancel()
 	if err = o.kube.DeletePinnedWorker(ctx, spec, worker.Job.UID, worker.PodUID, o.pollInterval); err != nil {
 		return err
 	}

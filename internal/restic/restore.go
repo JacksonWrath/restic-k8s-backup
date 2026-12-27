@@ -60,9 +60,7 @@ func runRestoreCommand(ctx context.Context, cmd *exec.Cmd, target string) error 
 	}
 	for _, value := range cmd.Environ() {
 		if password, ok := strings.CutPrefix(value, "RESTIC_PASSWORD="); ok && password != "" {
-			encoded, _ := json.Marshal(password)
-			sample = bytes.ReplaceAll(sample, encoded[1:len(encoded)-1], []byte("[redacted]"))
-			sample = bytes.ReplaceAll(sample, []byte(password), []byte("[redacted]"))
+			sample = redactRestoreSample(sample, password)
 		}
 	}
 	failure := fmt.Errorf("restic restore: %w: %s (matched_write_errors=%d complete_evidence=%t)",
@@ -75,6 +73,24 @@ func runRestoreCommand(ctx context.Context, cmd *exec.Cmd, target string) error 
 		return fmt.Errorf("%w: %w", failure, errTargetENOSPC)
 	}
 	return failure
+}
+
+func redactRestoreSample(sample []byte, password string) []byte {
+	encoded, _ := json.Marshal(password)
+	sample = bytes.ReplaceAll(sample, encoded[1:len(encoded)-1], []byte("[redacted]"))
+	if !strings.ContainsAny(password, "\r\n") {
+		return bytes.ReplaceAll(sample, []byte(password), []byte("[redacted]"))
+	}
+
+	// A single record can contain just one line of the password. Suppress
+	// the sample on a match because overlapping lines can leak a suffix.
+	for part := range strings.FieldsFuncSeq(password, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		encoded, _ := json.Marshal(part)
+		if bytes.Contains(sample, []byte(part)) || bytes.Contains(sample, encoded[1:len(encoded)-1]) {
+			return []byte("[redacted]")
+		}
+	}
+	return sample
 }
 
 func targetOutOfBlocks(stats unix.Statfs_t) bool {

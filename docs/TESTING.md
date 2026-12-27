@@ -87,11 +87,19 @@ go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|
   An unsuccessful early capacity test must remain due.
 - Check JSON framing, mixed errors, malformed records, oversized diagnostics,
   misleading filenames, filesystem statistics and bounded termination results.
+  Check redaction of multiline passwords in plain and JSON diagnostics
+  without altering the worker environment or classification.
   Exercise the pinned binary before changing the classifier.
 - Inject interruptions at projection, claim replacement, Job creation and
   cleanup. Check original identities, changed full IDs after tagging,
   lost evidence, duplicate starts, deadline and worker-slot enforcement.
   A continuation must never repeat backup or recreate a pinned target.
+- Replace the clone or larger claim while the retry waits for its first Pod.
+  Verify that the result stays unconsumed. Stall deletion during preparation
+  and cleanup, then check bounded failure and safe recovery.
+- Block retry projection or cleanup and check that exactly one slot stays
+  reserved. After recovery, check due, forced and not-due backups for a
+  previous retry or successful application restore.
 - Check preflight refusal before consent, incomplete resize, explicit
   recovery after partial writes and no automatic restore replacement.
   Keep confirmed target problems independent of verification warnings.

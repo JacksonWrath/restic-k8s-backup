@@ -127,6 +127,11 @@ not due does not spend capacity on repository inspection. A manually created Job
 from the CronJob follows the same per-PVC due check and drains its invocation
 work set.
 
+After recovering a successful application restore or finishing cleanup of a
+prior backup's verification retry, normal mode checks once whether a backup
+is due. A retry for a backup started in this invocation cannot trigger a
+second backup. A failed application restore requires explicit recovery.
+
 Before creating mutable work, a read-only inspection Job obtains exact
 repository facts. The orchestrator waits for the exact inspection, consumes
 and deletes it, and continues from its bounded result in the same invocation.
@@ -237,12 +242,21 @@ storage. The request can still be insufficient.
 If interrupted, check `verification-retry` before changing the deployment.
 Resume with one normal invocation using the original trusted worker image
 and active deadline. A mismatch blocks reconciliation. The preparation
-deadline runs from the handoff and does not restart on the next invocation.
-The retry Job has its own active deadline. Resolve pending work before
-switching to restore-only mode or upgrading the image. Never delete the
-record, scratch volume or clone to force a new attempt. A consumed record
-can finish cleanup only. Preserve ambiguous evidence and inspect the
-parent log before proceeding.
+deadline covers removal of the first Job, Pod and scratch claim as well as
+provisioning the larger claim. It runs from the handoff and does not restart
+on the next invocation. The retry Job has its own active deadline.
+
+Before accepting the retry result, the orchestrator rechecks the source,
+snapshot, clone, larger claim and handoff. A mismatch preserves the
+unresolved warning and worker evidence. The retry holds one worker slot
+through projection and cleanup. A blocked retry leaves other slots
+available. Each cleanup pass for pinned verification resources is bounded
+by the worker deadline. A timeout does not prove deletion.
+
+Resolve pending work before switching to restore-only mode or upgrading the
+image. Never delete the record, scratch volume or clone to force a new
+attempt. A consumed record can finish cleanup only. Preserve ambiguous
+evidence and inspect the parent log before proceeding.
 
 | Verification outcome | Backup and verification | Maintenance and status |
 | --- | --- | --- |
@@ -278,7 +292,9 @@ For more detail, use the worker Job name to find its Pod logs while it
 exists or in your log archive after cleanup. A failed Restic command reports
 the subcommand, exit status and up to 4 KiB of diagnostic text from stderr.
 A failed restore logs a bounded diagnostic sample and, when available,
-target block and inode counts. Review worker logs for the full context.
+target block and inode counts. A sample matching a line of a multiline
+password may be withheld. Classification uses the original records.
+Review worker logs for the full context.
 File paths can appear in these logs. Diagnostic text stays out of PVC
 annotations and metric labels.
 

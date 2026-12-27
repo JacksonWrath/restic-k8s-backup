@@ -25,6 +25,8 @@ const (
 	pvcLifecycleRecoveryRequired
 	pvcLifecycleNoop
 	pvcLifecycleRetryPending
+	pvcLifecycleRetryBlocked
+	pvcLifecycleRetryRetired
 )
 
 // pvcLifecycleOutcome describes the terminal ownership of one reservation.
@@ -84,9 +86,13 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC is required")
 	}
 	if plan.Retry != nil {
-		// An invocation that needed extra capacity must report it even if
-		// the continuation succeeds and earns the verified tag.
-		return pvcLifecycleOutcome{State: pvcLifecycleSafelyFailed}, o.continueVerification(ctx, pvc, *plan.Retry)
+		err := o.continueVerification(ctx, pvc, *plan.Retry)
+		var retired *retiredVerification
+		if errors.As(err, &retired) {
+			// The slot is free, but the initial shortfall still fails this invocation.
+			return pvcLifecycleOutcome{State: pvcLifecycleRetryRetired}, err
+		}
+		return pvcLifecycleOutcome{State: pvcLifecycleRetryBlocked}, err
 	}
 	if plan.Inspection != nil && plan.ReattachedWorker != nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC lifecycle cannot have both inspection and reattached worker")
@@ -212,6 +218,9 @@ func (o *Orchestrator) finishPVCLifecycleWorker(ctx context.Context, pvc *corev1
 	}
 	reconciliation, err := o.reconcileTerminalWorkers(ctx, fresh, []kube.ManagedWorker{worker})
 	if reconciliation.retry {
+		if reconciliation.blocked {
+			return pvcLifecycleOutcome{State: pvcLifecycleRetryBlocked, Worker: &worker.Identity}, err
+		}
 		return pvcLifecycleOutcome{State: pvcLifecycleRetryPending, Worker: &worker.Identity}, nil
 	}
 	outcome := pvcLifecycleOutcome{State: pvcLifecycleSucceeded, Worker: &worker.Identity}

@@ -148,6 +148,19 @@ func TestCapacityRetryInterruptedProjection(t *testing.T) {
 	for _, stage := range []string{"handoff", "pvc", "job", "result", "cleanup"} {
 		t.Run(stage, func(t *testing.T) {
 			o, c := retryFixture(t, true)
+			o.config.MaxWorkers = 1
+			if err := c.Tracker().Create(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"), enabledPVC("apps", "other"), "apps"); err != nil {
+				t.Fatal(err)
+			}
+			injected := errors.New("interrupted retry patch")
+			other := errors.New("independent inspection dispatched")
+			c.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+				if job.Labels[run.LabelSourcePVC] == "other" {
+					return true, nil, other
+				}
+				return false, nil, nil
+			})
 			stopped := false
 			c.PrependReactor("patch", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				var obj struct {
@@ -168,14 +181,27 @@ func TestCapacityRetryInterruptedProjection(t *testing.T) {
 				}
 				if (stage == "handoff" && r.FirstJob != "") || (stage == "pvc" && r.Target.UID != "") || (stage == "job" && r.Job != "") || (stage == "result" && r.Resolved) || (stage == "cleanup" && raw == "") {
 					stopped = true
-					return true, nil, errors.New("injected projection interruption")
+					return true, nil, injected
 				}
 				return false, nil, nil
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := runCapturedWorkSet(ctx, o, "apps"); err == nil || !stopped {
-				t.Fatalf("not interrupted at %s: %v", stage, err)
+			err := runCapturedWorkSet(ctx, o, "apps")
+			p := pvcForTest(t, c)
+			var r verificationRetry
+			if stage == "handoff" {
+				if p.Annotations[run.AnnotationVerificationRetry] != "" || p.Annotations[run.AnnotationCurrentRun] == "" {
+					t.Fatalf("unexpected handoff after failed patch: %v", p.Annotations)
+				}
+			} else if json.Unmarshal([]byte(p.Annotations[run.AnnotationVerificationRetry]), &r) != nil || r.Resolved != (stage == "cleanup") {
+				t.Fatalf("unexpected retry state: %v", p.Annotations)
+			}
+			if !errors.Is(err, injected) || ctx.Err() != nil {
+				t.Fatalf("expected interrupted patch at %s without stalling: %v", stage, err)
+			}
+			if errors.Is(err, other) {
+				t.Fatal("independent inspection took the slot of an unresolved retry")
 			}
 			if stage == "result" && jobCount(t, c, "apps") != 1 {
 				t.Fatal("lost valid retry worker after projection failure")
@@ -183,10 +209,8 @@ func TestCapacityRetryInterruptedProjection(t *testing.T) {
 			o.config.DefaultKeepWeekly = 9
 			o.config.PruneInterval = 100 * time.Hour
 			o.config.VerificationInterval = 0
-			if err := runCapturedWorkSet(ctx, o, "apps"); err == nil || errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("expected capacity warning after reattachment: %v", err)
-			} else {
-				t.Log(err)
+			if err = runCapturedWorkSet(ctx, o, "apps"); !errors.Is(err, other) || !strings.Contains(err.Error(), run.VerificationLargerTargetUsed) {
+				t.Fatalf("expected capacity warning and slot reuse after recovery: %v", err)
 			}
 			checkRetry(t, c, true)
 		})

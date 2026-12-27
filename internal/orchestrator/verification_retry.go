@@ -252,20 +252,11 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 	w := r.warning()
 	size, capacityErr := run.ParseCapacity(w.Retry)
 	extra := kube.ManagedPVCSpec{Name: spec.VerificationPVCName, SourcePVC: p, Identity: id, StorageCapacity: size, Verification: true}
-	cleanupError := func(err error) error { return o.backupFailure(ctx, p, r.RunID, err, run.ProblemCleanupFailed) }
 	if r.Resolved {
 		return o.finishVerification(ctx, p, r)
 	}
 	if err = o.validateReference(ctx, snapshot, clone, r.Inputs); err != nil {
 		return err
-	}
-	if r.Target.UID == "" {
-		if err = o.kube.DeletePinnedWorker(ctx, initial, r.FirstJob, r.FirstPod, o.pollInterval); err != nil {
-			return cleanupError(err)
-		}
-		if err = o.kube.DeletePinnedPVC(ctx, first, r.Inputs.First, o.pollInterval); err != nil {
-			return cleanupError(err)
-		}
 	}
 	stopRetry := func(cause error, reason run.ProblemReason) error {
 		r.Resolved = true
@@ -275,12 +266,32 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 		}
 		return errors.Join(cause, o.finishVerification(ctx, updated, r))
 	}
-	if capacityErr != nil {
-		return stopRetry(capacityErr, run.ProblemVerificationVolumeFailed)
-	}
 	if r.Target.Bytes == 0 {
-		prep, cancel := context.WithTimeout(ctx, r.PrepareUntil.Sub(o.now()))
+		remaining := r.PrepareUntil.Sub(o.now())
+		prep, cancel := context.WithTimeout(ctx, remaining)
 		defer cancel()
+		if r.Target.UID == "" {
+			deletion := prep
+			if remaining <= 0 {
+				// An expired handoff may still have a first Job, Pod or
+				// scratch claim. Only their cleanup gets a fresh timeout.
+				var stop context.CancelFunc
+				deletion, stop = context.WithTimeout(ctx, r.Deadline)
+				defer stop()
+			}
+			if err = o.kube.DeletePinnedWorker(deletion, initial, r.FirstJob, r.FirstPod, o.pollInterval); err != nil {
+				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemCleanupFailed)
+			}
+			if err = o.kube.DeletePinnedPVC(deletion, first, r.Inputs.First, o.pollInterval); err != nil {
+				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemCleanupFailed)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if capacityErr != nil {
+			return stopRetry(capacityErr, run.ProblemVerificationVolumeFailed)
+		}
 		if r.Target.UID == "" {
 			if prep.Err() != nil {
 				// The claim create may have succeeded before the UID patch
@@ -324,27 +335,10 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 			return err
 		}
 	}
-	// Preparation can span several invocations. Validate the exact inputs
-	// again after binding, immediately before dispatch or reattachment.
-	if err = o.validateReference(ctx, snapshot, clone, r.Inputs); err != nil {
-		return err
-	}
-	if _, err = o.kube.ManagedPVCBinding(ctx, extra, r.Target); err != nil {
-		return err
-	}
-	fresh, err := o.kube.RefreshPVC(ctx, p)
+	p, err = o.refreshRetryInputs(ctx, p, r, extra)
 	if err != nil {
 		return err
 	}
-	if fresh.DeletionTimestamp != nil || !sameBackupBaseline(fresh.Annotations, p.Annotations) ||
-		fresh.Annotations[run.AnnotationVerificationRetry] != p.Annotations[run.AnnotationVerificationRetry] ||
-		fresh.Annotations[run.AnnotationVerificationCapacityWarning] != p.Annotations[run.AnnotationVerificationCapacityWarning] {
-		return fmt.Errorf("verification handoff changed during preparation")
-	}
-	if _, current := fresh.Annotations[run.AnnotationCurrentRun]; current {
-		return fmt.Errorf("a backup appeared during verification handoff")
-	}
-	p = fresh
 	if r.Job == "" {
 		r.Job = r.observedJob
 		if r.Job == "" {
@@ -379,10 +373,36 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 		return o.backupFailure(ctx, p, r.RunID, err, run.ProblemWorkerFailed)
 	}
 	r.Pod = pod.UID
-	return o.recordRetryResult(ctx, p, r, worker)
+	return o.recordRetryResult(ctx, p, r, worker, extra)
 }
 
-func (o *Orchestrator) recordRetryResult(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, worker kube.ManagedWorker) error {
+func (o *Orchestrator) refreshRetryInputs(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, extra kube.ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error) {
+	snapshot, clone, _, err := r.Inputs.specs(p, extra.Identity)
+	if err != nil {
+		return nil, err
+	}
+	if err = o.validateReference(ctx, snapshot, clone, r.Inputs); err != nil {
+		return nil, err
+	}
+	if _, err = o.kube.ManagedPVCBinding(ctx, extra, r.Target); err != nil {
+		return nil, err
+	}
+	fresh, err := o.kube.RefreshPVC(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if fresh.DeletionTimestamp != nil || !sameBackupBaseline(fresh.Annotations, p.Annotations) ||
+		fresh.Annotations[run.AnnotationVerificationRetry] != p.Annotations[run.AnnotationVerificationRetry] ||
+		fresh.Annotations[run.AnnotationVerificationCapacityWarning] != p.Annotations[run.AnnotationVerificationCapacityWarning] {
+		return nil, fmt.Errorf("verification handoff changed")
+	}
+	if _, current := fresh.Annotations[run.AnnotationCurrentRun]; current {
+		return nil, fmt.Errorf("a backup appeared during verification handoff")
+	}
+	return fresh, nil
+}
+
+func (o *Orchestrator) recordRetryResult(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, worker kube.ManagedWorker, extra kube.ManagedPVCSpec) error {
 	evidence, err := o.kube.WorkerResult(ctx, worker)
 	var problems []run.ProblemReason
 	if err != nil {
@@ -407,6 +427,12 @@ func (o *Orchestrator) recordRetryResult(ctx context.Context, p *corev1.Persiste
 			problems = nil
 		}
 	}
+	// The Job names its claims, so even an exact terminal result cannot
+	// prove that the original clone and target survived the wait. Keep the
+	// pre-wait milestone preconditions for the conditional patch.
+	if _, checkErr := o.refreshRetryInputs(ctx, p, r, extra); checkErr != nil {
+		return checkErr
+	}
 	r.Resolved = true
 	updated, writeErr := o.saveRetry(ctx, p, r, evidence.Result, problems...)
 	if writeErr != nil {
@@ -420,8 +446,10 @@ func (o *Orchestrator) recordRetryResult(ctx context.Context, p *corev1.Persiste
 	return errors.Join(err, o.finishVerification(ctx, updated, r))
 }
 
-// The terminal handoff remains durable until every pin is released. A
-// successful retry still reports the original recovery shortfall to the Job.
+// A retiredVerification identifies a durable cleanup even when joined with
+// other errors. The initial shortfall still makes the invocation unsuccessful.
+type retiredVerification struct{ error }
+
 func (o *Orchestrator) finishVerification(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry) error {
 	if !r.Resolved {
 		return fmt.Errorf("refusing cleanup of unresolved verification retry")
@@ -434,10 +462,12 @@ func (o *Orchestrator) finishVerification(ctx context.Context, p *corev1.Persist
 	if err = o.cleanupRetry(ctx, p, r, w); err != nil {
 		return errors.Join(shortfall, o.backupFailure(ctx, p, r.RunID, err, run.ProblemCleanupFailed))
 	}
-	return shortfall
+	return &retiredVerification{shortfall}
 }
 
 func (o *Orchestrator) cleanupRetry(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, w run.CapacityWarning) error {
+	ctx, cancel := context.WithTimeout(ctx, r.Deadline)
+	defer cancel()
 	id := r.identity(p, o.config.ClusterName)
 	snapshot, clone, _, err := r.Inputs.specs(p, id)
 	if err != nil {

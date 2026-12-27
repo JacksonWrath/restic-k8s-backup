@@ -77,7 +77,7 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			}
 			if result.Operation == run.OperationBackup {
 				if err := o.beginVerificationRetry(ctx, pvc, worker, result); err != nil {
-					return terminalReconciliation{blocked: true}, err
+					return terminalReconciliation{retry: true, blocked: true}, err
 				}
 				return terminalReconciliation{evidence: terminalEvidenceKnown, retry: true}, nil
 			}
