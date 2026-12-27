@@ -140,3 +140,58 @@ func TestParseMilestoneTime(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreTargetErrorCode(t *testing.T) {
+	t.Parallel()
+	ok := ComponentResult{Attempted: true, Succeeded: true}
+	failed := ComponentResult{Attempted: true}
+	backup := Result{
+		Version: ResultVersion, RunID: ID(testRunID), Operation: OperationBackup,
+		Backup: ok, BackupSnapshotID: strings.Repeat("a", 64), BackupCompletedAt: "2026-08-04T12:34:56.123456789Z",
+		Verification: failed, ErrorCode: RestoreTargetENOSPC, Error: strings.Repeat("<", MaxOverallErrorBytes),
+	}
+	restore := Result{
+		Version: ResultVersion, RunID: ID(testRunID), Operation: OperationRestore,
+		Restore: failed, ErrorCode: RestoreTargetENOSPC, Error: backup.Error,
+	}
+	for _, r := range []Result{backup, restore} {
+		data, err := Encode(r)
+		if err != nil || len(data) > MaxTerminationMessageBytes {
+			t.Fatalf("encode capacity failure: %d bytes, %v", len(data), err)
+		}
+		got, err := Decode(data)
+		if err != nil || got != r {
+			t.Fatalf("decoded %#v, %v", got, err)
+		}
+		for _, ambiguous := range []string{
+			strings.Replace(string(data), `"errorCode":`, `"errorCode":"unknown","errorCode":`, 1),
+			strings.Replace(string(data), `"retention":{"attempted":false,"succeeded":false},`, "", 1),
+		} {
+			if _, err := Decode([]byte(ambiguous)); err == nil {
+				t.Error("accepted ambiguous evidence")
+			}
+		}
+	}
+	for _, mutate := range []func(*Result){
+		func(r *Result) { r.ErrorCode = "unknown" },
+		func(r *Result) { r.Error = "" },
+		func(r *Result) { r.Verification = ComponentResult{} },
+		func(r *Result) { r.Verification = ok; r.VerificationCompletedAt = r.BackupCompletedAt },
+		func(r *Result) { r.Retention = failed },
+		func(r *Result) { r.Prune = failed },
+		func(r *Result) { r.Backup = failed; r.BackupSnapshotID = ""; r.BackupCompletedAt = "" },
+		func(r *Result) { *r = restore; r.Restore = ComponentResult{} },
+		func(r *Result) {
+			*r = restore
+			r.Restore = ok
+			r.RestoreCompletedAt = backup.BackupCompletedAt
+			r.RestoreSnapshotID = backup.BackupSnapshotID
+		},
+	} {
+		r := backup
+		mutate(&r)
+		if err := r.Validate(); err == nil {
+			t.Errorf("accepted contradictory capacity result: %+v", r)
+		}
+	}
+}

@@ -15,10 +15,11 @@ import (
 const listTimeout = 30 * time.Second
 
 var (
-	enabled   = prometheus.NewDesc("restic_backup_enabled_pvcs", "Enabled PVCs in scope.", []string{"backup_instance"}, nil)
-	unhealthy = prometheus.NewDesc("restic_backup_unhealthy_pvcs", "Enabled PVCs with one or more problems.", []string{"backup_instance"}, nil)
-	lastScan  = prometheus.NewDesc("restic_backup_last_scan_timestamp_seconds", "Unix time of the last complete scan, or zero before the first success.", []string{"backup_instance"}, nil)
-	problem   = prometheus.NewDesc("restic_backup_problem", "Unresolved backup problem on an enabled PVC.", []string{"backup_instance", "pvc_namespace", "pvc", "reason"}, nil)
+	enabled          = prometheus.NewDesc("restic_backup_enabled_pvcs", "Enabled PVCs in scope.", []string{"backup_instance"}, nil)
+	unhealthy        = prometheus.NewDesc("restic_backup_unhealthy_pvcs", "Enabled PVCs with one or more problems.", []string{"backup_instance"}, nil)
+	lastScan         = prometheus.NewDesc("restic_backup_last_scan_timestamp_seconds", "Unix time of the last complete scan, or zero before the first success.", []string{"backup_instance"}, nil)
+	problem          = prometheus.NewDesc("restic_backup_problem", "Unresolved backup problem on an enabled PVC.", []string{"backup_instance", "pvc_namespace", "pvc", "reason"}, nil)
+	verifiedCapacity = prometheus.NewDesc("restic_backup_verified_capacity_bytes", "Bound capacity of the successful larger verification target while its warning remains.", []string{"backup_instance", "pvc_namespace", "pvc"}, nil)
 )
 
 type snapshot []prometheus.Metric
@@ -66,6 +67,9 @@ func (e *Exporter) scan(ctx context.Context) error {
 	for i := range claims {
 		claim := &claims[i]
 		reasons := e.policy.problems(claim.Annotations, now)
+		if verified := capacityProblems(claim.Annotations, reasons); verified > 0 {
+			next = append(next, prometheus.MustNewConstMetric(verifiedCapacity, prometheus.GaugeValue, float64(verified), instance, claim.Namespace, claim.Name))
+		}
 		if len(reasons) > 0 {
 			count++
 		}
@@ -94,6 +98,7 @@ func (*Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- unhealthy
 	ch <- lastScan
 	ch <- problem
+	ch <- verifiedCapacity
 }
 
 func (e *Exporter) Collect(ch chan<- prometheus.Metric) {

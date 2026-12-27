@@ -2,6 +2,7 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -10,7 +11,9 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // WaitForInspectionJob waits for the exact inspection Job reconstructed from
@@ -32,6 +35,10 @@ func (c *Client) WaitForInspectionJob(ctx context.Context, spec InspectionJobSpe
 	}
 	return result, pod, nil
 }
+
+// ErrPinnedWorkerGone requires a known Job UID and conclusive absence of
+// both the Job and its Pod. A missing result alone cannot establish this.
+var ErrPinnedWorkerGone = errors.New("pinned worker Job and Pod are gone")
 
 // WaitForManagedWorker waits for the exact worker Job reconstructed from
 // spec. The WorkerSpec supplies the operation-specific immutable contract;
@@ -59,6 +66,7 @@ func (c *Client) WaitForManagedWorker(ctx context.Context, spec WorkerSpec, inte
 // environment instead of deriving an expected spec from that Job.
 type ReattachedWorkerSpec struct {
 	Name                 string
+	JobUID               types.UID
 	Namespace            string
 	Identity             ManagedIdentity
 	Image                string
@@ -75,6 +83,7 @@ type ReattachedWorkerSpec struct {
 	// environment and mount shape must agree with the selected contract.
 	VerificationPVCOptional bool
 	TargetPVCName           string
+	TargetPVCUID            types.UID
 }
 
 // WaitForReattachedManagedWorker waits for an already-created worker using a
@@ -165,11 +174,25 @@ func (c *Client) observeWorkerForWait(ctx context.Context, spec WorkerSpec) (Man
 		return ManagedWorker{}, nil, time.Time{}, err
 	}
 	job, err := c.typed.BatchV1().Jobs(spec.Namespace).Get(ctx, spec.Name, metav1.GetOptions{})
+	if spec.JobUID != "" && apierrors.IsNotFound(err) {
+		expected.UID = spec.JobUID
+		pod, checkErr := c.pinnedWorkerPod(ctx, expected, "")
+		if checkErr != nil {
+			return ManagedWorker{}, nil, time.Time{}, checkErr
+		}
+		if pod == nil {
+			return ManagedWorker{}, nil, time.Time{}, ErrPinnedWorkerGone
+		}
+		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("missing pinned Job %s/%s still has Pod %s", spec.Namespace, spec.Name, pod.Name)
+	}
 	if err != nil {
 		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("get managed worker Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("validate managed worker Job %s/%s: %w", spec.Namespace, spec.Name, err)
+	}
+	if spec.JobUID != "" && job.UID != spec.JobUID {
+		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("managed worker Job %s/%s was replaced", spec.Namespace, spec.Name)
 	}
 	if err := validateWorkerJobCompatibility(job, expected); err != nil {
 		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("managed worker Job %s/%s has incompatible immutable configuration: %w", spec.Namespace, spec.Name, err)
@@ -188,7 +211,7 @@ func (c *Client) observeReattachedWorkerForWait(ctx context.Context, spec Reatta
 		ActiveDeadline: spec.ActiveDeadline, CredentialSecretName: spec.CredentialSecretName,
 		CredentialSecretKey: spec.CredentialSecretKey, NFSClaimName: spec.NFSClaimName,
 		ClonePVCName: spec.ClonePVCName, VerificationPVCName: verificationName,
-		TargetPVCName: spec.TargetPVCName,
+		TargetPVCName: spec.TargetPVCName, TargetPVCUID: spec.TargetPVCUID,
 	})
 	if err != nil {
 		return ManagedWorker{}, nil, time.Time{}, err
@@ -199,6 +222,9 @@ func (c *Client) observeReattachedWorkerForWait(ctx context.Context, spec Reatta
 	}
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("validate reattached managed worker Job %s/%s: %w", spec.Namespace, spec.Name, err)
+	}
+	if spec.JobUID != "" && job.UID != spec.JobUID {
+		return ManagedWorker{}, nil, time.Time{}, fmt.Errorf("reattached managed worker Job %s/%s was replaced", spec.Namespace, spec.Name)
 	}
 	var verificationExpected *batchv1.Job
 	if spec.VerificationPVCName != "" {
@@ -232,7 +258,11 @@ func (c *Client) observedWorkerJob(ctx context.Context, job *batchv1.Job, identi
 	if err != nil {
 		return ManagedWorker{}, nil, time.Time{}, err
 	}
-	return ManagedWorker{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded}, pod, deadline, nil
+	worker := ManagedWorker{Job: job.DeepCopy(), Identity: identity, Terminal: terminal, Succeeded: succeeded}
+	if pod != nil {
+		worker.PodUID = pod.UID
+	}
+	return worker, pod, deadline, nil
 }
 
 func (c *Client) observedJobPod(ctx context.Context, job *batchv1.Job, identity ManagedIdentity) (*corev1.Pod, bool, bool, time.Time, error) {
@@ -257,6 +287,9 @@ func (c *Client) observedJobPod(ctx context.Context, job *batchv1.Job, identity 
 	if terminal && !isTerminalPod(pod) {
 		return nil, false, false, time.Time{}, fmt.Errorf("terminal Job %s/%s has non-terminal controlled Pod %s/%s", job.Namespace, job.Name, pod.Namespace, pod.Name)
 	}
+	if terminal && !succeeded && awaitingFailureCondition(job, pod) {
+		terminal = false
+	}
 	if terminal {
 		return pod, true, succeeded, time.Time{}, nil
 	}
@@ -265,6 +298,22 @@ func (c *Client) observedJobPod(ctx context.Context, job *batchv1.Job, identity 
 		return nil, false, false, time.Time{}, err
 	}
 	return pod, terminal, succeeded, deadline, nil
+}
+
+// Kubernetes can increment the failed counter before setting JobFailed.
+// A retry-eligible result must wait for that final controller decision.
+func awaitingFailureCondition(job *batchv1.Job, pod *corev1.Pod) bool {
+	for _, condition := range job.Status.Conditions {
+		if condition.Type == batchv1.JobFailed && condition.Status == corev1.ConditionTrue {
+			return false
+		}
+	}
+	status, err := terminatedWorkerStatus(pod)
+	if err != nil {
+		return false
+	}
+	result, err := run.Decode([]byte(status.State.Terminated.Message))
+	return err == nil && result.ErrorCode == run.RestoreTargetENOSPC
 }
 
 func managedJobDeadline(job *batchv1.Job) (time.Time, error) {
@@ -285,10 +334,19 @@ func managedJobDeadline(job *batchv1.Job) (time.Time, error) {
 // safe zero-Pod state needed by the bounded waiters. Existing direct
 // observation remains strict through exactWorkerPod.
 func (c *Client) exactWorkerPodOrNone(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
+	return c.findWorkerPod(ctx, job, "", metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
+}
+
+func (c *Client) pinnedWorkerPod(ctx context.Context, job *batchv1.Job, podUID types.UID) (*corev1.Pod, error) {
+	// A missing or changed label must not hide a still-present pinned Pod.
+	return c.findWorkerPod(ctx, job, podUID, metav1.ListOptions{})
+}
+
+func (c *Client) findWorkerPod(ctx context.Context, job *batchv1.Job, podUID types.UID, opts metav1.ListOptions) (*corev1.Pod, error) {
 	if job.UID == "" {
 		return nil, fmt.Errorf("worker Job %s/%s has no UID", job.Namespace, job.Name)
 	}
-	pods, err := c.typed.CoreV1().Pods(job.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
+	pods, err := c.typed.CoreV1().Pods(job.Namespace).List(ctx, opts)
 	if err != nil {
 		return nil, fmt.Errorf("list Pods for worker Job %s/%s: %w", job.Namespace, job.Name, err)
 	}
@@ -296,6 +354,12 @@ func (c *Client) exactWorkerPodOrNone(ctx context.Context, job *batchv1.Job) (*c
 	for index := range pods.Items {
 		pod := &pods.Items[index]
 		controller := metav1.GetControllerOf(pod)
+		sameRun := job.Labels[run.LabelRunID] != "" && pod.Labels[run.LabelRunID] == job.Labels[run.LabelRunID] &&
+			pod.Labels[run.LabelInstance] == job.Labels[run.LabelInstance] && pod.Labels[run.LabelSourcePVC] == job.Labels[run.LabelSourcePVC]
+		if !sameRun && pod.Labels["job-name"] != job.Name && pod.Labels[batchv1.JobNameLabel] != job.Name &&
+			(podUID == "" || pod.UID != podUID) && (controller == nil || controller.UID != job.UID) {
+			continue
+		}
 		if controller == nil || controller.Kind != "Job" || controller.Name != job.Name || controller.UID != job.UID {
 			return nil, fmt.Errorf("Pod %s/%s selected for worker Job %s has an uncertain controller", pod.Namespace, pod.Name, job.Name)
 		}
@@ -317,6 +381,13 @@ func validateWorkerJobCompatibility(actual, expected *batchv1.Job) error {
 	if actual == nil || expected == nil {
 		return fmt.Errorf("worker Job is required")
 	}
+	if actual.DeletionTimestamp != nil {
+		return fmt.Errorf("worker Job is terminating")
+	}
+	return validateWorkerJobSpec(actual, expected)
+}
+
+func validateWorkerJobSpec(actual, expected *batchv1.Job) error {
 	actualCopy := actual.DeepCopy()
 	expectedCopy := expected.DeepCopy()
 	if err := normalizeGeneratedJobMetadata(actualCopy); err != nil {
@@ -333,6 +404,9 @@ func validateWorkerJobCompatibility(actual, expected *batchv1.Job) error {
 func validateReattachedWorkerJobCompatibility(actual, expected, verificationExpected *batchv1.Job, verificationOptional bool, identity ManagedIdentity) error {
 	if actual == nil || expected == nil {
 		return fmt.Errorf("worker Job is required")
+	}
+	if actual.DeletionTimestamp != nil {
+		return fmt.Errorf("worker Job is terminating")
 	}
 	candidates := []*batchv1.Job{expected}
 	if verificationOptional && verificationExpected != nil {
@@ -352,10 +426,16 @@ func validateReattachedWorkerJobCompatibility(actual, expected, verificationExpe
 		}
 		actualEnv := actualContainer.Env
 		actualContainer.Env = expectedContainer.Env
+		verification := verificationExpected != nil && (!verificationOptional || index == 1)
+		// The orchestrator validates the frozen inputs against the installation
+		// and live pins. Only the original verification worker can carry them.
+		if value, ok := actualCopy.Spec.Template.Annotations[VerificationContextAnnotation]; ok &&
+			verification && identity.Operation == run.OperationBackup && validVerificationContext(value) {
+			expectedCopy.Spec.Template.Annotations = map[string]string{VerificationContextAnnotation: value}
+		}
 		if !apiequality.Semantic.DeepEqual(actualCopy.Spec, expectedCopy.Spec) {
 			continue
 		}
-		verification := index == 1
 		return validateReattachedWorkerEnvironment(actualEnv, expectedContainer.Env, actual.Namespace, identity, &verification)
 	}
 	return fmt.Errorf("worker Job immutable contract differs")

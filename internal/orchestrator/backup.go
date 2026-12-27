@@ -19,12 +19,18 @@ type backupState struct {
 	hasBackup, hasRestore, force bool
 	policy                       run.RetentionPolicy
 	snapshotClass                string
+	capacity                     string
 	verificationDue, pruneDue    bool
 }
 
 func (o *Orchestrator) parseBackupState(p *corev1.PersistentVolumeClaim) (backupState, error) {
 	a := p.Annotations
 	s := backupState{}
+	capacity, err := run.ConfiguredCapacity(a)
+	if err != nil {
+		return s, err
+	}
+	s.capacity = capacity
 	if value := a[run.AnnotationCurrentRun]; value != "" {
 		id, err := run.ParseID(value)
 		if err != nil {
@@ -86,6 +92,17 @@ func (o *Orchestrator) parseBackupState(p *corev1.PersistentVolumeClaim) (backup
 		return s, fmt.Errorf("snapshot class must be a Kubernetes DNS subdomain")
 	}
 	s.verificationDue = o.config.VerificationInterval > 0 && (a[run.AnnotationLastVerificationCompletedAt] == "" || dueTime(a[run.AnnotationLastVerificationCompletedAt], o.config.VerificationInterval, o.now))
+	if raw, ok := a[run.AnnotationVerificationCapacityWarning]; ok {
+		warning, err := run.ParseCapacityWarning(raw)
+		if err != nil {
+			return s, err
+		}
+		// A failed early test can leave a recent verification timestamp.
+		// Keep testing on eligible backups until a restore succeeds.
+		if o.config.VerificationInterval > 0 && (warning.Verified == "" || !run.SameCapacity(warning.Configured, capacity)) {
+			s.verificationDue = true
+		}
+	}
 	s.pruneDue = a[run.AnnotationLastPruneCompletedAt] == "" || dueTime(a[run.AnnotationLastPruneCompletedAt], o.config.PruneInterval, o.now)
 	return s, nil
 }
@@ -123,6 +140,16 @@ func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.Pe
 		} else {
 			replacingIncomplete = true
 		}
+		// Even an inspection of an incomplete run may have gone stale while
+		// another consumer recorded a verification handoff.
+		check, err := o.kube.RefreshPVC(ctx, pvc)
+		if err != nil {
+			return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
+		}
+		if _, pending := check.Annotations[run.AnnotationVerificationRetry]; pending ||
+			(replacingIncomplete && check.Annotations[run.AnnotationCurrentRun] != string(current)) {
+			return pvcWorkerAuthorization{}, blockedAuthorizationError(fmt.Errorf("backup changed during inspection, preserving resources"))
+		}
 		if err := o.cleanupResolvedBackupRun(ctx, pvc.Namespace, identity); err != nil {
 			return pvcWorkerAuthorization{}, blockedAuthorizationError(o.backupFailure(ctx, pvc, current, err, run.ProblemCleanupFailed))
 		}
@@ -155,6 +182,9 @@ func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.Pe
 	// Only the inspected incomplete run may be replaced. A new run or force
 	// request that arrived during inspection belongs to the next invocation.
 	expected := map[string]*string{run.AnnotationCurrentRun: nil, run.AnnotationForceBackup: nil}
+	expected[run.AnnotationVerificationRetry] = nil
+	expected[run.AnnotationRestoreCapacity] = observed(fresh, run.AnnotationRestoreCapacity)
+	expected[run.AnnotationVerificationCapacityWarning] = observed(fresh, run.AnnotationVerificationCapacityWarning)
 	if replacingIncomplete {
 		expected[run.AnnotationCurrentRun] = ptr(string(current))
 	}
@@ -271,23 +301,18 @@ func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.Pers
 	}
 	o.logger.Info("clone PVC ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "clone_pvc", clone)
 	verification := ""
+	frozen := ""
 	if state.verificationDue {
 		reason = run.ProblemVerificationVolumeFailed
 		verification = resourceName("verify", pvc.Name, id)
-		verifyPVC, err := kube.BuildManagedPVC(kube.ManagedPVCSpec{Name: verification, SourcePVC: pvc, Identity: identity, StorageCapacity: storageCapacity, Verification: true})
+		frozen, err = o.prepareVerification(ctx, pvc, identity, state, storageCapacity, init)
 		if err != nil {
 			return kube.WorkerSpec{}, err
 		}
-		if err := o.kube.CreateManagedPVC(ctx, verifyPVC, identity); err != nil {
-			return kube.WorkerSpec{}, err
-		}
-		if err := o.kube.WaitForManagedPVCBound(ctx, pvc.Namespace, verification, identity, o.pollInterval); err != nil {
-			return kube.WorkerSpec{}, err
-		}
-		o.logger.Info("verification PVC ready", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "verification_pvc", verification)
 	}
 	ref, _ := repositoryRef(o.config.ClusterName, pvc.Namespace, pvc.Name)
 	spec = kube.WorkerSpec{Name: resourceName("backup", pvc.Name, id), Namespace: pvc.Namespace, Identity: identity, Image: o.config.ResticImage, Args: []string{"backup"}, Env: backupWorkerEnv(ref, id, init, verification != "", state.policy, state.pruneDue), ActiveDeadline: o.config.WorkerActiveDeadline, ClonePVCName: clone, VerificationPVCName: verification}
+	spec.CapacityContext = frozen
 	return spec, nil
 }
 

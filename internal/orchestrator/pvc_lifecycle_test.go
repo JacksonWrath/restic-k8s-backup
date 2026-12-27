@@ -147,7 +147,14 @@ func TestPVCLifecycleCancellationPreservesInspectionAndWorkerEvidence(t *testing
 		spec := mustInspectionSpec(t, inspection.Name, kube.ManagedIdentity{Instance: "home", RunID: request.RunID, SourcePVC: "data", Operation: run.OperationRestore}, request)
 		worker := kube.WorkerSpec{Name: resourceName("restore", "data", id), Namespace: "apps", Identity: kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: "data", Operation: run.OperationRestore}, Image: "example/repo:v1", Args: []string{"restore"}, ActiveDeadline: time.Minute, TargetPVCName: "data"}
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+		defer cancel()
+		// Exercise interruption after dispatch, before the first Pod exists.
+		client.PrependReactor("get", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.(k8stesting.GetAction).GetName() == worker.Name {
+				cancel()
+			}
+			return false, nil, nil
+		})
 		outcome, err := o.runPVCLifecycle(ctx, pvc, pvcLifecyclePlan{Inspection: &pvcInspectionReservation{Spec: spec}, AuthorizeWorker: func(context.Context, repository.InspectionResult) (pvcWorkerAuthorization, error) {
 			return pvcWorkerAuthorization{Worker: &worker}, nil
 		}})

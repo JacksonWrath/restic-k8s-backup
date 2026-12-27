@@ -10,7 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from e2e.errors import HarnessError
 from e2e.kubernetes import exactly_one
 from e2e.scenarios import (
+    ALLOW_NON_EMPTY,
     BACKUP_COMPLETE,
+    LAST_RESTORE_SNAPSHOT,
+    LAST_RESTORE_COMPLETED_AT,
+    RESTORE_CAPACITY_PROBLEM,
+    RESTORE_SNAPSHOT,
     BackupSchedulingScenario,
     RUN_ID,
     ResourceReference,
@@ -22,6 +27,8 @@ from e2e.scenarios import (
     assert_same_active_run,
     assert_snapshot_clone_relationship,
     assert_unmatched_cleanup_sentinel,
+    assert_undersized_refusal,
+    assert_verification_capacity,
     assert_verified_snapshot,
     assert_cronjob_invocation_contract,
     assert_cronjob_max_workers,
@@ -203,6 +210,32 @@ class ScenarioFactsTests(unittest.TestCase):
             snapshot_ids([snapshot, dict(snapshot)])
         with self.assertRaisesRegex(HarnessError, "full lowercase"):
             snapshot_ids([{"id": "short"}])
+
+    def test_capacity_override_applies_only_to_verification(self) -> None:
+        def pvc(size):
+            return {"spec": {"resources": {"requests": {"storage": size}}}}
+
+        assert_verification_capacity(pvc("2Gi"), pvc("3Gi"))
+        for clone, verification in (("2Gi", "2Gi"), ("3Gi", "3Gi"), ("3Gi", "2Gi")):
+            with self.subTest(clone=clone, verification=verification), self.assertRaises(HarnessError):
+                assert_verification_capacity(pvc(clone), pvc(verification))
+
+    def test_undersized_restore_keeps_consent_and_snapshot_without_milestones(self) -> None:
+        snapshot = "b" * 64
+        expected = {
+            RESTORE_CAPACITY_PROBLEM: "restore_target_undersized",
+            RESTORE_SNAPSHOT: snapshot,
+            ALLOW_NON_EMPTY: "true",
+        }
+        assert_undersized_refusal(expected, snapshot)
+        for key in expected:
+            partial = expected.copy()
+            del partial[key]
+            with self.subTest(missing=key), self.assertRaises(HarnessError):
+                assert_undersized_refusal(partial, snapshot)
+        for key in (LAST_RESTORE_SNAPSHOT, LAST_RESTORE_COMPLETED_AT):
+            with self.subTest(milestone=key), self.assertRaises(HarnessError):
+                assert_undersized_refusal({**expected, key: "unexpected"}, snapshot)
 
     def test_restore_worker_uses_public_operation_and_target_relationships(self) -> None:
         worker = {

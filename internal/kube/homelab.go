@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -38,6 +39,9 @@ const (
 	CloneMountPath         = "/source"
 	VerificationMountPath  = "/verify"
 	RestoreMountPath       = "/target"
+
+	VerificationContextAnnotation = "backup.restic.io/verification-context"
+	RestoreTargetUIDAnnotation    = "backup.restic.io/restore-target-uid"
 )
 
 // ManagedMetadata is the complete label contract of a final homelab resource.
@@ -123,6 +127,9 @@ func managedPoll(ctx context.Context, interval time.Duration, check func() (bool
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		done, err := check()
 		if err != nil {
 			return err
@@ -187,10 +194,10 @@ type WorkerSelector struct {
 }
 
 // ManagedWorker is a Job whose labels prove it belongs to this installation.
-// Pod is deliberately not populated by discovery: a caller that needs Pod
-// state must observe the exact Job UID with ObserveManagedWorker.
+// PodUID is populated only by exact observation, never by discovery.
 type ManagedWorker struct {
 	Job       *batchv1.Job
+	PodUID    types.UID
 	Identity  ManagedIdentity
 	Terminal  bool
 	Succeeded bool
@@ -401,7 +408,7 @@ func (c *Client) ObserveManagedWorker(ctx context.Context, namespace, name strin
 		return ManagedWorker{}, nil, err
 	}
 	terminal, succeeded := managedJobCompletion(job.Status)
-	return ManagedWorker{Job: job, Identity: identity, Terminal: terminal, Succeeded: succeeded}, pod, nil
+	return ManagedWorker{Job: job, PodUID: pod.UID, Identity: identity, Terminal: terminal, Succeeded: succeeded}, pod, nil
 }
 
 func (c *Client) exactWorkerPod(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
@@ -434,31 +441,81 @@ func (c *Client) WorkerResult(ctx context.Context, worker ManagedWorker) (Termin
 	if err != nil {
 		return TerminalResult{}, err
 	}
-	if exact.Job.UID != worker.Job.UID || !exact.Terminal || exact.Succeeded != worker.Succeeded {
+	if exact.Job.UID != worker.Job.UID || (worker.PodUID != "" && worker.PodUID != pod.UID) || !exact.Terminal || exact.Succeeded != worker.Succeeded {
 		return TerminalResult{}, fmt.Errorf("terminal worker Job %s/%s changed before result collection", namespace, name)
 	}
 	if err := validateManagedObject(pod, identity.Instance, &identity); err != nil {
 		return TerminalResult{}, err
 	}
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name != WorkerContainerName || status.State.Terminated == nil {
+	status, err := terminatedWorkerStatus(pod)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	result, err := run.Decode([]byte(status.State.Terminated.Message))
+	if err != nil {
+		return TerminalResult{}, fmt.Errorf("%w for Pod %s/%s: %w", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, err)
+	}
+	if result.RunID != identity.RunID || result.Operation != identity.Operation {
+		return TerminalResult{}, fmt.Errorf("worker result identity does not match Job %s/%s", namespace, name)
+	}
+	contradiction := exact.Succeeded && (pod.Status.Phase != corev1.PodSucceeded || status.State.Terminated.ExitCode != 0 || exact.Job.Status.Failed != 0)
+	if result.ErrorCode == run.RestoreTargetENOSPC {
+		contradiction = !confirmedWorkerFailure(exact.Job, pod, status)
+	}
+	return TerminalResult{Result: result, ContradictoryStatus: contradiction}, nil
+}
+
+func terminatedWorkerStatus(pod *corev1.Pod) (*corev1.ContainerStatus, error) {
+	var found *corev1.ContainerStatus
+	for i := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[i]
+		if status.Name != WorkerContainerName {
 			continue
 		}
-		result, err := run.Decode([]byte(status.State.Terminated.Message))
-		if err != nil {
-			return TerminalResult{}, fmt.Errorf("%w for Pod %s/%s: %w", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, err)
+		if found != nil {
+			return nil, fmt.Errorf("worker Pod %s/%s has ambiguous container status", pod.Namespace, pod.Name)
 		}
-		if result.RunID != identity.RunID || result.Operation != identity.Operation {
-			return TerminalResult{}, fmt.Errorf("worker result identity does not match Job %s/%s", namespace, name)
-		}
-		contradiction := exact.Succeeded && (pod.Status.Phase != corev1.PodSucceeded || status.State.Terminated.ExitCode != 0 || exact.Job.Status.Failed != 0)
-		return TerminalResult{Result: result, ContradictoryStatus: contradiction}, nil
+		found = status
 	}
-	return TerminalResult{}, fmt.Errorf("%w: worker Pod %s/%s has no terminated %s container", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, WorkerContainerName)
+	if found == nil || found.State.Terminated == nil {
+		return nil, fmt.Errorf("%w: worker Pod %s/%s has no terminated %s container", ErrUnreadableWorkerResult, pod.Namespace, pod.Name, WorkerContainerName)
+	}
+	return found, nil
+}
+
+// Capacity evidence can authorize another writer. A failed count alone does
+// not prove the controller has finished, or distinguish a deadline failure.
+func confirmedWorkerFailure(job *batchv1.Job, pod *corev1.Pod, status *corev1.ContainerStatus) bool {
+	exit := status.State.Terminated
+	if job.DeletionTimestamp != nil || job.Status.Active != 0 || job.Status.Succeeded != 0 || job.Status.Failed > 1 ||
+		(job.Status.Terminating != nil && *job.Status.Terminating > 0) ||
+		pod.UID == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodFailed || pod.Status.Reason != "" ||
+		status.RestartCount != 0 || status.State.Waiting != nil || status.State.Running != nil ||
+		exit.ExitCode <= 0 || exit.Signal != 0 || (exit.Reason != "" && exit.Reason != "Error") {
+		return false
+	}
+	failed := false
+	for _, condition := range job.Status.Conditions {
+		if condition.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch condition.Type {
+		case batchv1.JobComplete, batchv1.JobSuccessCriteriaMet:
+			return false
+		case batchv1.JobFailed, batchv1.JobFailureTarget:
+			if condition.Reason != "" && condition.Reason != batchv1.JobReasonBackoffLimitExceeded {
+				return false
+			}
+			failed = failed || condition.Type == batchv1.JobFailed
+		}
+	}
+	return failed
 }
 
 type WorkerSpec struct {
 	Name                 string
+	JobUID               types.UID
+	CapacityContext      string
 	Namespace            string
 	Identity             ManagedIdentity
 	Image                string
@@ -471,6 +528,7 @@ type WorkerSpec struct {
 	ClonePVCName         string
 	VerificationPVCName  string
 	TargetPVCName        string
+	TargetPVCUID         types.UID
 }
 
 func BuildWorkerJob(spec WorkerSpec) (*batchv1.Job, error) {
@@ -519,7 +577,24 @@ func BuildWorkerJob(spec WorkerSpec) (*batchv1.Job, error) {
 			Containers: []corev1.Container{{Name: WorkerContainerName, Image: spec.Image, ImagePullPolicy: corev1.PullIfNotPresent, Args: append([]string(nil), spec.Args...), Env: env, VolumeMounts: mounts, TerminationMessagePath: run.TerminationLogPath, TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}},
 		}},
 	}}
+	if spec.TargetPVCUID != "" {
+		if spec.Identity.Operation != run.OperationRestore {
+			return nil, fmt.Errorf("only restore workers can pin a restore target")
+		}
+		job.Spec.Template.Annotations = map[string]string{RestoreTargetUIDAnnotation: string(spec.TargetPVCUID)}
+	}
+	if spec.CapacityContext != "" {
+		if spec.Identity.Operation != run.OperationBackup || !slices.Equal(spec.Args, []string{"backup"}) ||
+			spec.VerificationPVCName == "" || !validVerificationContext(spec.CapacityContext) {
+			return nil, fmt.Errorf("verification context requires a backup with a verification PVC and a bounded JSON object")
+		}
+		job.Spec.Template.Annotations = map[string]string{VerificationContextAnnotation: spec.CapacityContext}
+	}
 	return job, nil
+}
+
+func validVerificationContext(value string) bool {
+	return len(value) > 0 && len(value) <= 16384 && value[0] == '{' && json.Valid([]byte(value))
 }
 
 func validateWorkerVolumes(spec WorkerSpec) error {
@@ -556,6 +631,9 @@ func workerVolumes(spec WorkerSpec, nfsClaim string) ([]corev1.Volume, []corev1.
 }
 
 func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Job, error) {
+	if spec.JobUID != "" {
+		return nil, fmt.Errorf("cannot create a worker with a pinned Job UID")
+	}
 	expected, err := BuildWorkerJob(spec)
 	if err != nil {
 		return nil, err
@@ -756,29 +834,34 @@ func BuildManagedPVC(spec ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error)
 }
 
 func (c *Client) CreateManagedPVC(ctx context.Context, expected *corev1.PersistentVolumeClaim, identity ManagedIdentity) error {
+	_, err := c.createManagedPVC(ctx, expected, identity)
+	return err
+}
+
+func (c *Client) createManagedPVC(ctx context.Context, expected *corev1.PersistentVolumeClaim, identity ManagedIdentity) (*corev1.PersistentVolumeClaim, error) {
 	if expected == nil {
-		return fmt.Errorf("expected PVC is required")
+		return nil, fmt.Errorf("expected PVC is required")
 	}
 	if err := validateManagedObject(expected, identity.Instance, &identity); err != nil {
-		return err
+		return nil, err
 	}
 	claims := c.typed.CoreV1().PersistentVolumeClaims(expected.Namespace)
-	if _, err := claims.Create(ctx, expected, metav1.CreateOptions{}); err == nil {
-		return nil
-	} else if !apierrors.IsAlreadyExists(err) {
-		return fmt.Errorf("create managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
+	pvc, err := claims.Create(ctx, expected, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		pvc, err = claims.Get(ctx, expected.Name, metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("get existing managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("create managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
 	}
-	existing, err := claims.Get(ctx, expected.Name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("get existing managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
+	if pvc.DeletionTimestamp != nil {
+		return nil, fmt.Errorf("managed PVC %s/%s is terminating", expected.Namespace, expected.Name)
 	}
-	if err := validateManagedObject(existing, identity.Instance, &identity); err != nil {
-		return fmt.Errorf("managed PVC collision %s/%s was left untouched: %w", expected.Namespace, expected.Name, err)
+	if err := validateManagedPVCSpec(pvc, expected, identity); err != nil {
+		return nil, fmt.Errorf("managed PVC %s/%s was left untouched: %w", expected.Namespace, expected.Name, err)
 	}
-	if !apiequality.Semantic.DeepEqual(existing.Spec, expected.Spec) {
-		return fmt.Errorf("managed PVC %s/%s has incompatible immutable configuration and was left untouched", expected.Namespace, expected.Name)
-	}
-	return nil
+	return pvc, nil
 }
 
 func (c *Client) WaitForManagedPVCBound(ctx context.Context, namespace, name string, identity ManagedIdentity, interval time.Duration) error {

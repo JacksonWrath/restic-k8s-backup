@@ -71,7 +71,7 @@ esac
 	if len(message) > run.MaxOverallErrorBytes || !utf8.ValidString(message) || !utf8.ValidString(err.Error()) {
 		t.Errorf("invalid diagnostic: %q", message)
 	}
-	if _, err := command.Run(ctx, "-r", "/repo", "restore"); err == nil || !strings.Contains(err.Error(), "restic restore: exit status 1: cannot open target") {
+	if _, err := command.Run(ctx, "-r", "/repo", "restore", "id:/source", "--target", t.TempDir(), "--json"); err == nil || !strings.Contains(err.Error(), "restic restore: exit status 1: cannot open target") {
 		t.Errorf("restore with stdout only: %v", err)
 	}
 }
@@ -241,10 +241,21 @@ func TestRestoreVerificationPreservesMountedRootAndClearsChildren(t *testing.T) 
 		t.Fatal(err)
 	}
 	fake := &scriptedCommand{}
+	ref := workerRepository(t)
+	runID := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	at := time.Now().UTC()
 	id := strings.Repeat("a", 64)
-	worker := Worker{Restic: fake}
-	if err := worker.restoreVerification(context.Background(), "/repository", id, BackupSourcePath, verificationRoot); err != nil {
-		t.Fatalf("restoreVerification() error = %v", err)
+	candidate := workerSnapshot(t, strings.Repeat("b", 64), at, ref, runID, false, false)
+	complete := workerSnapshot(t, id, at, ref, runID, true, false)
+	verified := workerSnapshot(t, strings.Repeat("c", 64), at, ref, runID, true, true)
+	fake.snapshots = [][]repository.Snapshot{{}, {candidate}, {complete}, {verified}}
+	clone := t.TempDir()
+	worker := Worker{Restic: fake, TerminationLog: &bytes.Buffer{}}
+	if _, err := worker.RunBackup(context.Background(), BackupInput{
+		Repository: ref, MountRoot: "/repository", RunID: runID, ClonePath: clone,
+		VerificationDue: true, VerificationPath: verificationRoot, RetentionPolicy: mustPolicy(t, 7, 4),
+	}); err != nil {
+		t.Fatalf("RunBackup() error = %v", err)
 	}
 	if info, err := os.Stat(verificationRoot); err != nil || !info.IsDir() {
 		t.Fatalf("verification root was not preserved: %v, %v", info, err)
@@ -253,7 +264,7 @@ func TestRestoreVerificationPreservesMountedRootAndClearsChildren(t *testing.T) 
 		t.Fatalf("stale verification child remains: %v", err)
 	}
 	restore := fake.callContaining("restore")
-	want := []string{"-r", "/repository", "restore", id + ":/source", "--target", verificationRoot, "--sparse", "--exclude-xattr", "security.selinux"}
+	want := []string{"-r", "/repository/homelab/apps/data", "restore", id + ":" + clone, "--target", verificationRoot, "--json", "--exclude-xattr", "security.selinux"}
 	if !slices.Equal(restore, want) {
 		t.Fatalf("verification restore arguments = %q, want %q", restore, want)
 	}
@@ -378,7 +389,7 @@ func TestRestoreTargetSafetyAndAuthorizedDelete(t *testing.T) {
 	snapshotID := strings.Repeat("d", 64)
 	for _, allowNonEmpty := range []bool{false, true} {
 		target := t.TempDir()
-		want := []string{"-r", "/mnt/restic/homelab/apps/data", "restore", snapshotID + ":/source", "--target", target, "--sparse", "--exclude-xattr", "security.selinux"}
+		want := []string{"-r", "/mnt/restic/homelab/apps/data", "restore", snapshotID + ":/source", "--target", target, "--json", "--exclude-xattr", "security.selinux"}
 		if allowNonEmpty {
 			if err := os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600); err != nil {
 				t.Fatal(err)
@@ -605,5 +616,117 @@ func TestOnlyOmittedUnixSocketsAreExempt(t *testing.T) {
 		if err := compareSymlinks(pair[0], pair[1], "link"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("lost readlink error: %v", err)
 		}
+	}
+}
+
+func TestVerifyRetryProvesIdentityAndRunsOnlyRemainingSteps(t *testing.T) {
+	t.Parallel()
+	ref := workerRepository(t)
+	id := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	at := time.Date(2026, 8, 4, 1, 0, 0, 123, time.UTC)
+	completed := workerSnapshot(t, strings.Repeat("a", 64), at, ref, id, true, false)
+	verified := workerSnapshot(t, strings.Repeat("b", 64), at, ref, id, true, true)
+	wrongTime := completed
+	wrongTime.Time = at.Add(time.Nanosecond)
+	wrongSource := completed
+	wrongSource.Tags = append([]string(nil), completed.Tags...)
+	wrongSource.Tags[0] = "cluster:elsewhere"
+	unchanged := verified
+	unchanged.ID = completed.ID
+	shifted := verified
+	shifted.Time = wrongTime.Time
+	for _, tc := range []struct {
+		name                string
+		before, after       []repository.Snapshot
+		fail                string
+		commandErr          error
+		mismatch, skipPrune bool
+		want                []string
+	}{
+		{name: "missing", before: []repository.Snapshot{}, want: []string{"snapshots"}},
+		{name: "duplicate", before: []repository.Snapshot{completed, completed}, want: []string{"snapshots"}},
+		{name: "wrong source", before: []repository.Snapshot{wrongSource}, want: []string{"snapshots"}},
+		{name: "wrong time", before: []repository.Snapshot{wrongTime}, want: []string{"snapshots"}},
+		{name: "wrong completed ID", before: []repository.Snapshot{workerSnapshot(t, verified.ID, at, ref, id, true, false)}, want: []string{"snapshots"}},
+		{name: "incomplete", before: []repository.Snapshot{workerSnapshot(t, completed.ID, at, ref, id, false, false)}, want: []string{"snapshots"}},
+		{name: "already verified", before: []repository.Snapshot{unchanged}, want: []string{"snapshots"}},
+		{name: "capacity", commandErr: errTargetENOSPC, want: []string{"snapshots", "restore"}},
+		{name: "diagnostic text alone", commandErr: errors.New("write /verify/retry/data: no space left on device"), want: []string{"snapshots", "restore"}},
+		{name: "compare", mismatch: true, want: []string{"snapshots", "restore"}},
+		{name: "tag", fail: "tag", want: []string{"snapshots", "restore", "tag"}},
+		{name: "unchanged verified ID", after: []repository.Snapshot{unchanged}, want: []string{"snapshots", "restore", "tag", "snapshots"}},
+		{name: "changed verified time", after: []repository.Snapshot{shifted}, want: []string{"snapshots", "restore", "tag", "snapshots"}},
+		{name: "missing verified tag", after: []repository.Snapshot{completed}, want: []string{"snapshots", "restore", "tag", "snapshots"}},
+		{name: "retention", fail: "forget", want: []string{"snapshots", "restore", "tag", "snapshots", "forget"}},
+		{name: "prune", fail: "prune", want: []string{"snapshots", "restore", "tag", "snapshots", "forget", "prune"}},
+		{name: "success without prune", skipPrune: true, want: []string{"snapshots", "restore", "tag", "snapshots", "forget"}},
+		{name: "success", want: []string{"snapshots", "restore", "tag", "snapshots", "forget", "prune"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := BackupInput{Repository: ref, MountRoot: "/repository", ClonePath: t.TempDir(), VerificationPath: t.TempDir(), RunID: id, VerificationDue: true, PruneDue: !tc.skipPrune, RetentionPolicy: mustPolicy(t, 3, 2)}
+			if tc.mismatch {
+				if err := os.WriteFile(filepath.Join(input.ClonePath, "missing"), []byte("data"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.before == nil {
+				tc.before = []repository.Snapshot{completed}
+			}
+			if tc.after == nil {
+				tc.after = []repository.Snapshot{verified}
+			}
+			fake := &scriptedCommand{snapshots: [][]repository.Snapshot{tc.before, tc.after}, failCommand: tc.fail, restoreError: tc.commandErr}
+			var termination bytes.Buffer
+			w := Worker{Restic: fake, TerminationLog: &termination}
+			result, err := w.RunVerifyRetry(context.Background(), input, completed.ID, timestamp(at))
+			var calls []string
+			for _, call := range fake.calls {
+				calls = append(calls, call[2])
+			}
+			if !slices.Equal(calls, tc.want) {
+				t.Fatalf("commands=%q want %q, error=%v", calls, tc.want, err)
+			}
+			if decoded, decodeErr := run.Decode(termination.Bytes()); decodeErr != nil || decoded != result {
+				t.Fatalf("result=%+v, %v", decoded, decodeErr)
+			}
+			wantVerified := fake.hasCall("forget")
+			wantSuccess := wantVerified && tc.fail == ""
+			if (err == nil) != wantSuccess || result.Operation != run.OperationBackup || !result.Backup.Succeeded || result.BackupCompletedAt != timestamp(at) ||
+				!result.Verification.Attempted || result.Verification.Succeeded != wantVerified || result.Retention.Attempted != wantVerified ||
+				result.Retention.Succeeded != (wantVerified && tc.fail != "forget") || result.Prune.Succeeded != (wantSuccess && !tc.skipPrune) ||
+				(result.ErrorCode == run.RestoreTargetENOSPC) != (tc.commandErr == errTargetENOSPC) {
+				t.Fatalf("unexpected retry result: %+v, err=%v", result, err)
+			}
+			wantID := completed.ID
+			if wantVerified {
+				wantID = verified.ID
+			}
+			if result.BackupSnapshotID != wantID {
+				t.Fatalf("snapshot=%s want %s", result.BackupSnapshotID, wantID)
+			}
+			target := filepath.Join(input.VerificationPath, "retry")
+			if restore := fake.callContaining("restore"); restore != nil && !slices.Equal(restore, restoreArguments("/repository/homelab/apps/data", completed.ID, input.ClonePath, target)) {
+				t.Fatalf("restore=%q", restore)
+			}
+			if tag := fake.callContaining("tag"); tag != nil && !slices.Equal(tag[3:], []string{"--add", "verified", completed.ID}) {
+				t.Fatalf("tag=%q", tag)
+			}
+			if forget := fake.callContaining("forget"); forget != nil && (!containsArguments(forget, "--keep-tag", "run:"+string(id)) || !containsArguments(forget, "--keep-daily", "3") || !containsArguments(forget, "--keep-weekly", "2")) {
+				t.Fatalf("retention=%q", forget)
+			}
+			// Even an interrupted or failed attempt consumes the directory.
+			sentinel := filepath.Join(target, "evidence")
+			if err := os.WriteFile(sentinel, []byte("preserve"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			termination.Reset()
+			duplicate, err := w.RunVerifyRetry(context.Background(), input, completed.ID, timestamp(at))
+			if !errors.Is(err, os.ErrExist) || len(fake.calls) != len(calls) || !duplicate.Backup.Succeeded || duplicate.Verification.Succeeded || duplicate.ErrorCode != "" {
+				t.Fatalf("duplicate=%+v, %v", duplicate, err)
+			}
+			if b, err := os.ReadFile(sentinel); err != nil || string(b) != "preserve" {
+				t.Fatalf("lost retry evidence: %q %v", b, err)
+			}
+		})
 	}
 }

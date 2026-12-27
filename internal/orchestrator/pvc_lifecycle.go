@@ -24,6 +24,7 @@ const (
 	pvcLifecycleBlocked
 	pvcLifecycleRecoveryRequired
 	pvcLifecycleNoop
+	pvcLifecycleRetryPending
 )
 
 // pvcLifecycleOutcome describes the terminal ownership of one reservation.
@@ -67,6 +68,7 @@ type pvcWorkerAuthorization struct {
 // inspection results, one-shot annotation timing, and resource construction.
 // A reattached worker is mutually exclusive with an inspection reservation.
 type pvcLifecyclePlan struct {
+	Retry            *verificationRetry
 	Inspection       *pvcInspectionReservation
 	ReattachedWorker *kube.ManagedWorker
 	ReattachedSpec   *kube.ReattachedWorkerSpec
@@ -80,6 +82,11 @@ type pvcLifecyclePlan struct {
 func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.PersistentVolumeClaim, plan pvcLifecyclePlan) (pvcLifecycleOutcome, error) {
 	if pvc == nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC is required")
+	}
+	if plan.Retry != nil {
+		// An invocation that needed extra capacity must report it even if
+		// the continuation succeeds and earns the verified tag.
+		return pvcLifecycleOutcome{State: pvcLifecycleSafelyFailed}, o.continueVerification(ctx, pvc, *plan.Retry)
 	}
 	if plan.Inspection != nil && plan.ReattachedWorker != nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC lifecycle cannot have both inspection and reattached worker")
@@ -148,7 +155,8 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 	if authorization.Worker == nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleNoop}, nil
 	}
-	if _, err := o.kube.CreateWorker(ctx, *authorization.Worker); err != nil {
+	created, err := o.kube.CreateWorker(ctx, *authorization.Worker)
+	if err != nil {
 		reasons := []run.ProblemReason{run.ProblemWorkerFailed}
 		if authorization.OnCreateFailure != nil {
 			if cleanupErr := authorization.OnCreateFailure(ctx); cleanupErr != nil {
@@ -161,6 +169,7 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 		}
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &authorization.Worker.Identity}, err
 	}
+	authorization.Worker.JobUID = created.UID
 	worker, _, err := o.kube.WaitForManagedWorker(ctx, *authorization.Worker, o.pollInterval)
 	if err != nil {
 		if authorization.Worker.Identity.Operation == run.OperationBackup {
@@ -202,6 +211,9 @@ func (o *Orchestrator) finishPVCLifecycleWorker(ctx context.Context, pvc *corev1
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &worker.Identity}, err
 	}
 	reconciliation, err := o.reconcileTerminalWorkers(ctx, fresh, []kube.ManagedWorker{worker})
+	if reconciliation.retry {
+		return pvcLifecycleOutcome{State: pvcLifecycleRetryPending, Worker: &worker.Identity}, nil
+	}
 	outcome := pvcLifecycleOutcome{State: pvcLifecycleSucceeded, Worker: &worker.Identity}
 	if reconciliation.evidence == terminalEvidenceUncertain || reconciliation.blocked {
 		outcome.State = pvcLifecycleBlocked

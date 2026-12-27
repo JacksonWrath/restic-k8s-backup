@@ -434,6 +434,11 @@ func installControlledWorkSetJobsWithCreated(t *testing.T, client *fake.Clientse
 			job.Status.Active = 1
 		}
 		pod := workerPod(job, terminal, message)
+		pod.UID = types.UID(job.Name + "-pod-uid")
+		if terminal && !succeeded {
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonBackoffLimitExceeded}}
+			pod.Status.ContainerStatuses[0].State.Terminated.ExitCode = 1
+		}
 		if terminal && succeeded {
 			pod.Status.Phase = corev1.PodSucceeded
 		}

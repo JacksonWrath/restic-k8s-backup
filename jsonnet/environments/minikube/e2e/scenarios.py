@@ -47,6 +47,10 @@ LAST_BACKUP_RUN = "backup.restic.io/last-backup-run"
 LAST_BACKUP_COMPLETED_AT = "backup.restic.io/last-backup-completed-at"
 LAST_VERIFICATION_COMPLETED_AT = "backup.restic.io/last-verification-completed-at"
 RESTORE_SNAPSHOT = "backup.restic.io/restore-snapshot"
+RESTORE_CAPACITY = "backup.restic.io/restore-capacity"
+RESTORE_CAPACITY_PROBLEM = "backup.restic.io/restore-capacity-problem"
+ALLOW_NON_EMPTY = "backup.restic.io/restore-allow-non-empty"
+VERIFICATION_REQUEST = "3Gi"
 LAST_RESTORE_SNAPSHOT = "backup.restic.io/last-restore-snapshot"
 LAST_RESTORE_COMPLETED_AT = "backup.restic.io/last-restore-completed-at"
 BACKUP_COMPLETE = "backup-complete"
@@ -435,6 +439,25 @@ def assert_snapshot_clone_relationship(
     exactly_one(mounts, "read-only worker mount for the observed clone")
 
 
+def assert_verification_capacity(clone: dict[str, Any], verification: dict[str, Any]) -> None:
+    clone_request = clone["spec"].get("resources", {}).get("requests", {}).get("storage")
+    target_request = verification["spec"].get("resources", {}).get("requests", {}).get("storage")
+    if not clone_request or clone_request == VERIFICATION_REQUEST or target_request != VERIFICATION_REQUEST:
+        raise HarnessError(
+            f"expected only verification to request {VERIFICATION_REQUEST}, "
+            f"observed clone {clone_request} and verification {target_request}"
+        )
+
+
+def assert_undersized_refusal(annotations: dict[str, str], snapshot_id: str) -> None:
+    if annotations.get(RESTORE_CAPACITY_PROBLEM) != "restore_target_undersized":
+        raise HarnessError("undersized restore did not record the expected capacity problem")
+    if annotations.get(RESTORE_SNAPSHOT) != snapshot_id or annotations.get(ALLOW_NON_EMPTY) != "true":
+        raise HarnessError("undersized restore consumed the snapshot request or overwrite authorization")
+    if LAST_RESTORE_SNAPSHOT in annotations or LAST_RESTORE_COMPLETED_AT in annotations:
+        raise HarnessError("undersized restore advanced a restore milestone")
+
+
 def assert_same_active_run(
     jobs: Iterable[dict[str, Any]], current_run: str, original_uid: str
 ) -> dict[str, Any]:
@@ -647,6 +670,7 @@ class BackupScenario:
             verification_spec = verification.get("spec")
             if not isinstance(verification_spec, dict) or verification_spec.get("dataSource") is not None:
                 raise HarnessError("managed verification PVC was not an empty temporary PVC")
+            assert_verification_capacity(clone, verification)
         elif verification_pvcs:
             raise HarnessError("backup with verification disabled created an unexpected temporary PVC")
         worker = exactly_one(
@@ -1492,6 +1516,8 @@ def verification_restore(config: HarnessConfig, infrastructure: InfrastructureSm
     )
 
     def exercise() -> None:
+        annotate = ("annotate", "pvc", scenario.identity.source_pvc, "--namespace", scenario.identity.namespace)
+        scenario.tools.kubectl(*annotate, f"{RESTORE_CAPACITY}={VERIFICATION_REQUEST}")
         backup_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         backup_run, backup_resources = scenario.wait_for_active_path(
             backup_invocation, expect_verification=True
@@ -1509,6 +1535,22 @@ def verification_restore(config: HarnessConfig, infrastructure: InfrastructureSm
             raise HarnessError("verified backup did not provide a full snapshot ID for explicit restore")
         scenario.recreate_empty_source_for_restore(snapshot_id)
         scenario.deploy_restore_only_render()
+
+        def reject_restore_dispatch(_observation: InvocationObservation) -> None:
+            jobs = scenario.reads.list(
+                "job", namespace=scenario.identity.namespace, selector=managed_selector(scenario.identity, operation="restore")
+            )
+            if restore_workers_mounting_target(jobs, scenario.identity):
+                raise HarnessError("undersized preflight dispatched a target-mounting Restore Job")
+
+        scenario.tools.kubectl(*annotate, f"{RESTORE_CAPACITY}={VERIFICATION_REQUEST}", f"{ALLOW_NON_EMPTY}=true")
+        refused = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
+        refused.wait_for_terminal(expect_success=False, on_observation=reject_restore_dispatch)
+        assert_undersized_refusal(scenario.annotations(scenario.source_pvc()), snapshot_id)
+
+        # The verified payload fits the original 2Gi target. Withdraw unused
+        # overwrite permission so the worker must still check for an empty PVC.
+        scenario.tools.kubectl(*annotate, f"{RESTORE_CAPACITY}=2Gi", f"{ALLOW_NON_EMPTY}-", "--overwrite")
         restore_invocation = scenario.poller.start(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         restore_worker, restore_pod = restore_invocation.wait_for(
             lambda _invocation: scenario.maybe_restore_worker()
@@ -1519,6 +1561,8 @@ def verification_restore(config: HarnessConfig, infrastructure: InfrastructureSm
             raise HarnessError("one restore-only invocation did not project the exact verified snapshot ID")
         if RESTORE_SNAPSHOT in scenario.annotations(projected_restore):
             raise HarnessError("one restore-only invocation did not clear the exact restore override")
+        if RESTORE_CAPACITY_PROBLEM in scenario.annotations(projected_restore):
+            raise HarnessError("successful explicit restore did not clear the target capacity problem")
         scenario.assert_consumed_restore_worker(restore_worker, restore_pod)
         scenario.assert_restored_tree()
 

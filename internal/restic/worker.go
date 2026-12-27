@@ -44,6 +44,13 @@ func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, err
 	if command.Env != nil {
 		process.Env = append([]string(nil), command.Env...)
 	}
+	if len(args) >= 3 && args[0] == "-r" && args[2] == "restore" {
+		// Never fall back to buffering restore output if its argument contract changes.
+		if len(args) < 7 || args[4] != "--target" || !filepath.IsAbs(args[5]) || args[6] != "--json" {
+			return nil, errors.New("restic restore requires an absolute target and JSON output")
+		}
+		return nil, runRestoreCommand(ctx, process, args[5])
+	}
 	// Output keeps warnings out of snapshot JSON and captures a bounded
 	// prefix and suffix of stderr on nonzero exit.
 	output, err := process.Output()
@@ -64,9 +71,6 @@ func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, err
 	}
 	detail := exited.Stderr
 	exited.Stderr = nil // Keep only the sanitized diagnostic on the returned error.
-	if args[0] == "restore" && len(bytes.TrimSpace(detail)) == 0 {
-		detail = output
-	}
 	for _, value := range process.Environ() {
 		if password, ok := strings.CutPrefix(value, "RESTIC_PASSWORD="); ok && password != "" {
 			detail = bytes.ReplaceAll(detail, []byte(password), []byte("[redacted]"))
@@ -79,6 +83,8 @@ func (command ExecCommand) Run(ctx context.Context, args ...string) ([]byte, err
 }
 
 const DefaultLockCleanupTimeout = time.Minute
+
+const VerifyRetryCommand = "verify-retry"
 
 // BackupSourcePath is the fixed in-container clone path. Restore operations
 // select this exact snapshot subpath so PVC trees are restored at their root.
@@ -128,13 +134,7 @@ type RestoreInput struct {
 // component fails, then returns a non-nil error for any unsuccessful outcome.
 func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result run.Result, returned error) {
 	result = newResult(input.RunID, run.OperationBackup)
-	defer func() {
-		if err := worker.writeResult(result); err != nil {
-			returned = errors.Join(returned, fmt.Errorf("write worker termination result: %w", err))
-		} else if returned == nil {
-			slog.Info("backup worker completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "current_snapshot_id", result.BackupSnapshotID, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune)
-		}
-	}()
+	defer worker.finishBackupResult(input, &result, &returned)
 
 	if err := worker.validateBackupInput(input); err != nil {
 		return worker.fail(&result, err)
@@ -195,8 +195,8 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 	if err != nil {
 		return worker.fail(&result, fmt.Errorf("validate completed snapshot: %w", err))
 	}
-	if !completedTags.BackupComplete || completedTags.Verified {
-		return worker.fail(&result, fmt.Errorf("completed snapshot %s has contradictory tags", completed.ID))
+	if !completedTags.BackupComplete || completedTags.Verified || completed.ID == candidate.ID || !completed.Time.Equal(candidate.Time) {
+		return worker.fail(&result, fmt.Errorf("completed snapshot %s has contradictory identity or tags", completed.ID))
 	}
 	result.Backup.Succeeded = true
 	result.BackupSnapshotID = completed.ID
@@ -205,35 +205,101 @@ func (worker Worker) RunBackup(ctx context.Context, input BackupInput) (result r
 
 	if input.VerificationDue {
 		result.Verification.Attempted = true
-		if err := worker.restoreVerification(ctx, repositoryPath, completed.ID, input.ClonePath, input.VerificationPath); err != nil {
-			return worker.fail(&result, fmt.Errorf("restore exact snapshot for verification: %w", err))
+		if err := clearDirectoryContents(input.VerificationPath); err != nil {
+			return worker.fail(&result, fmt.Errorf("clear verification target contents: %w", err))
+		}
+	}
+	return worker.verifyAndMaintain(ctx, input, repositoryPath, result)
+}
+
+func (worker Worker) finishBackupResult(input BackupInput, result *run.Result, returned *error) {
+	if err := worker.writeResult(*result); err != nil {
+		*returned = errors.Join(*returned, fmt.Errorf("write worker termination result: %w", err))
+	} else if *returned == nil {
+		slog.Info("backup worker completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "current_snapshot_id", result.BackupSnapshotID, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune)
+	}
+}
+
+// RunVerifyRetry continues a completed backup, without repository setup or a
+// new backup. The frozen backup milestone survives every verification failure.
+func (worker Worker) RunVerifyRetry(ctx context.Context, input BackupInput, snapshotID, completedAt string) (result run.Result, returned error) {
+	result = newResult(input.RunID, run.OperationBackup)
+	defer worker.finishBackupResult(input, &result, &returned)
+	if err := run.ValidateSnapshotID(snapshotID); err != nil {
+		return worker.fail(&result, err)
+	}
+	if _, err := run.ParseMilestoneTime(completedAt); err != nil {
+		return worker.fail(&result, err)
+	}
+	result.Backup = run.ComponentResult{Attempted: true, Succeeded: true}
+	result.BackupSnapshotID = snapshotID
+	result.BackupCompletedAt = completedAt
+	result.Verification.Attempted = true
+	if !input.VerificationDue || input.InitializeIfMissing {
+		return worker.fail(&result, errors.New("verification retry requires verification and an existing repository"))
+	}
+	if err := worker.validateBackupInput(input); err != nil {
+		return worker.fail(&result, err)
+	}
+	repositoryPath, err := input.Repository.Root(input.MountRoot)
+	if err != nil {
+		return worker.fail(&result, err)
+	}
+
+	// A duplicate Pod must fail before any Restic command. Never remove or
+	// empty this directory, even after a crash or an unsuccessful attempt.
+	input.VerificationPath = filepath.Join(input.VerificationPath, "retry")
+	if err := os.Mkdir(input.VerificationPath, 0700); err != nil {
+		return worker.fail(&result, fmt.Errorf("claim exclusive verification retry directory: %w", err))
+	}
+	if _, err := worker.checkVerificationSnapshot(ctx, input, repositoryPath, result, false); err != nil {
+		return worker.fail(&result, fmt.Errorf("validate completed snapshot for verification retry: %w", err))
+	}
+	return worker.verifyAndMaintain(ctx, input, repositoryPath, result)
+}
+
+// Before retry, require the exact completed ID. After tagging, only the ID
+// and verified flag may change while the run and snapshot time stay fixed.
+func (worker Worker) checkVerificationSnapshot(ctx context.Context, input BackupInput, repositoryPath string, result run.Result, verified bool) (string, error) {
+	snapshots, err := worker.snapshots(ctx, repositoryPath)
+	if err != nil {
+		return "", err
+	}
+	snapshot, err := repository.FindSnapshotByRun(snapshots, input.Repository, input.RunID)
+	if err != nil {
+		return "", err
+	}
+	tags, err := repository.ValidateProjectOwnedSnapshot(snapshot, input.Repository)
+	if err != nil {
+		return "", err
+	}
+	changed := snapshot.ID != result.BackupSnapshotID
+	if changed != verified || timestamp(snapshot.Time) != result.BackupCompletedAt || !tags.BackupComplete || tags.Verified != verified {
+		return "", fmt.Errorf("snapshot %s has contradictory identity or tags", snapshot.ID)
+	}
+	return snapshot.ID, nil
+}
+
+func (worker Worker) verifyAndMaintain(ctx context.Context, input BackupInput, repositoryPath string, result run.Result) (run.Result, error) {
+	if input.VerificationDue {
+		args := restoreArguments(repositoryPath, result.BackupSnapshotID, input.ClonePath, input.VerificationPath)
+		if _, err := worker.command().Run(ctx, args...); err != nil {
+			return worker.failRestore(&result, fmt.Errorf("restore exact snapshot for verification: %w", err))
 		}
 		if err := compareRestoredTree(input.ClonePath, input.VerificationPath); err != nil {
 			return worker.fail(&result, fmt.Errorf("compare restored snapshot: %w", err))
 		}
-		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "tag", "--add", repository.VerifiedTag, completed.ID); err != nil {
+		if _, err := worker.command().Run(ctx, "-r", repositoryPath, "tag", "--add", repository.VerifiedTag, result.BackupSnapshotID); err != nil {
 			return worker.fail(&result, fmt.Errorf("add verified tag: %w", err))
 		}
-		snapshots, err = worker.snapshots(ctx, repositoryPath)
+		verifiedID, err := worker.checkVerificationSnapshot(ctx, input, repositoryPath, result, true)
 		if err != nil {
 			return worker.fail(&result, fmt.Errorf("read back verified snapshot: %w", err))
 		}
-		completed, err = repository.FindSnapshotByRun(snapshots, input.Repository, input.RunID)
-		if err != nil {
-			return worker.fail(&result, fmt.Errorf("find verified snapshot: %w", err))
-		}
-		completedTags, err = repository.ValidateProjectOwnedSnapshot(completed, input.Repository)
-		if err != nil {
-			return worker.fail(&result, fmt.Errorf("validate verified snapshot: %w", err))
-		}
-		if !completedTags.BackupComplete || !completedTags.Verified {
-			return worker.fail(&result, fmt.Errorf("verified snapshot %s has contradictory tags", completed.ID))
-		}
-		result.BackupSnapshotID = completed.ID
-		result.BackupCompletedAt = timestamp(completed.Time)
+		result.BackupSnapshotID = verifiedID
 		result.Verification.Succeeded = true
 		result.VerificationCompletedAt = timestamp(worker.now())
-		slog.Info("verification completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "snapshot_id_at_milestone", completed.ID, "completed_at", result.VerificationCompletedAt)
+		slog.Info("verification completed", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "snapshot_id_at_milestone", verifiedID, "completed_at", result.VerificationCompletedAt)
 	}
 
 	result.Retention.Attempted = true
@@ -340,7 +406,7 @@ func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result
 		arguments = append(arguments, "--delete")
 	}
 	if _, err := worker.command().Run(ctx, arguments...); err != nil {
-		return worker.fail(&result, fmt.Errorf("restore exact snapshot %s: %w", input.SnapshotID, err))
+		return worker.failRestore(&result, fmt.Errorf("restore exact snapshot %s: %w", input.SnapshotID, err))
 	}
 	result.Restore.Succeeded = true
 	result.RestoreSnapshotID = input.SnapshotID
@@ -385,19 +451,18 @@ func (worker Worker) snapshots(ctx context.Context, repositoryPath string) ([]re
 	return snapshots, nil
 }
 
-func (worker Worker) restoreVerification(ctx context.Context, repositoryPath, snapshotID, clonePath, verificationPath string) error {
-	if err := clearDirectoryContents(verificationPath); err != nil {
-		return fmt.Errorf("clear verification target contents: %w", err)
+func (worker Worker) failRestore(result *run.Result, err error) (run.Result, error) {
+	if errors.Is(err, errTargetENOSPC) {
+		result.ErrorCode = run.RestoreTargetENOSPC
 	}
-	_, err := worker.command().Run(ctx, restoreArguments(repositoryPath, snapshotID, clonePath, verificationPath)...)
-	return err
+	return worker.fail(result, err)
 }
 
-// Both restores can exceed the original volume's capacity if holes expand.
+// Use ordinary writes for zero ranges, which may represent reserved space.
 // Leave SELinux labels under the destination's control, including on new entries.
 func restoreArguments(repositoryPath, snapshotID, sourcePath, targetPath string) []string {
 	return []string{"-r", repositoryPath, "restore", snapshotID + ":" + sourcePath,
-		"--target", targetPath, "--sparse", "--exclude-xattr", "security.selinux"}
+		"--target", targetPath, "--json", "--exclude-xattr", "security.selinux"}
 }
 
 func (worker Worker) command() Command {

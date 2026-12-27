@@ -23,6 +23,7 @@ const (
 // milestones could not be recorded. Only unreadable results are eligible for
 // the exact current-run inspection fallback.
 type terminalReconciliation struct {
+	retry     bool
 	evidence  terminalEvidence
 	uncertain []kube.ManagedIdentity
 	// Observation, projection and cleanup failures all block replacement.
@@ -62,6 +63,28 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			continue
 		}
 		result := evidence.Result
+		if result.Restore.Succeeded && !matchesRestoreSnapshot(worker, result.RestoreSnapshotID) {
+			return terminalReconciliation{blocked: true}, fmt.Errorf("restore result does not match the authorized snapshot for Job %s", worker.Job.Name)
+		}
+		if result.ErrorCode != "" {
+			o.logger.Error("restore target exhausted", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID, "code", result.ErrorCode, "error", result.Error)
+			if evidence.ContradictoryStatus || worker.Succeeded {
+				err := fmt.Errorf("contradictory worker status for %s", result.ErrorCode)
+				if result.Operation == run.OperationBackup {
+					err = o.backupFailure(ctx, pvc, result.RunID, err, run.ProblemWorkerResultFailed)
+				}
+				return terminalReconciliation{blocked: true}, err
+			}
+			if result.Operation == run.OperationBackup {
+				if err := o.beginVerificationRetry(ctx, pvc, worker, result); err != nil {
+					return terminalReconciliation{blocked: true}, err
+				}
+				return terminalReconciliation{evidence: terminalEvidenceKnown, retry: true}, nil
+			}
+			if err := o.restoreProblem(ctx, pvc, result.ErrorCode); err != nil {
+				return terminalReconciliation{blocked: true}, err
+			}
+		}
 		o.logger.Info("worker result consumed", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID, "backup_snapshot_id", result.BackupSnapshotID, "restore_snapshot_id", result.RestoreSnapshotID, "backup", result.Backup, "verification", result.Verification, "retention", result.Retention, "prune", result.Prune, "restore", result.Restore)
 		var problems []run.ProblemReason
 		if result.Operation == run.OperationBackup {
@@ -79,10 +102,7 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			all = errors.Join(all, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
 			continue
 		}
-		err = o.kube.DeleteManagedWorker(ctx, pvc.Namespace, worker.Job.Name, worker.Identity, o.pollInterval)
-		if err == nil && result.Operation == run.OperationBackup {
-			err = o.cleanupBackupArtifacts(ctx, pvc.Namespace, worker.Identity)
-		}
+		err = o.cleanupTerminalWorker(ctx, pvc, worker)
 		if err != nil {
 			blocked = true
 			if result.Operation == run.OperationBackup {
@@ -93,6 +113,10 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 		}
 		o.logger.Info("worker resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)
 		if result.Operation == run.OperationBackup && len(problems) == 0 {
+			if err := o.clearCapacityWarning(ctx, pvc, worker, result); err != nil {
+				blocked = true
+				all = errors.Join(all, fmt.Errorf("clear capacity warning: %w", err))
+			}
 			if err := o.clearProblems(ctx, pvc, result); err != nil {
 				blocked = true
 				all = errors.Join(all, fmt.Errorf("clear resolved backup problems: %w", err))
@@ -145,7 +169,7 @@ func (o *Orchestrator) projectWorkerMilestones(ctx context.Context, pvc *corev1.
 		// returned object is the readback that authorizes any later removal of a
 		// matching rollback request; never clear an override based solely on the
 		// stale PVC read that preceded worker reconciliation.
-		projected, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, nil, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt})
+		projected, err := o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, map[string]*string{run.AnnotationRestoreCapacityProblem: observed(pvc, run.AnnotationRestoreCapacityProblem)}, map[string]string{run.AnnotationLastRestoreSnapshot: result.RestoreSnapshotID, run.AnnotationLastRestoreCompletedAt: result.RestoreCompletedAt}, run.AnnotationRestoreCapacityProblem)
 		if err != nil {
 			return err
 		}
@@ -176,6 +200,9 @@ func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.P
 			return err
 		}
 		a := fresh.Annotations
+		if _, pending := a[run.AnnotationVerificationRetry]; pending {
+			return fmt.Errorf("PVC %s/%s has a verification handoff, cannot project ordinary backup milestones", pvc.Namespace, pvc.Name)
+		}
 		current, hasCurrent := a[run.AnnotationCurrentRun]
 		sameRun := a[run.AnnotationLastBackupRun] == string(id)
 		identicalBackup := sameRun && a[run.AnnotationLastBackupCompletedAt] == completedAt
@@ -200,6 +227,7 @@ func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.P
 			}
 		}
 		expected := backupPreconditions(a)
+		expected[run.AnnotationVerificationRetry] = nil
 		if len(problems) > 0 && o.tracksProblems(fresh) {
 			marker, err := mergeProblems(a, id, problems)
 			if err != nil {

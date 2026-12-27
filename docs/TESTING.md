@@ -69,6 +69,33 @@ repository inspection can confirm the backup. Manual and scheduled
 invocations must still be serialized as described in the
 [operations guide](IMPLEMENTATION.md#manual-invocations-and-overlap).
 
+### Recovery capacity
+
+Use focused checks while changing sizing, handoff or classification.
+
+```sh
+go test ./internal/run ./internal/metrics -run Capacity
+go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|Capacity|Verification|Retry'
+```
+
+- Validate positive whole bytes, suffixes, numeric equivalence, overflow
+  and rounding from the actual first binding. Check automatic sizing and
+  explicit requests separately from clone sizing.
+- Cover disabled, scheduled and forced verification, healthy and older
+  timestamps, warning-only early tests on override addition, change or
+  removal, mid-run edits and unchanged settings after larger success.
+  An unsuccessful early capacity test must remain due.
+- Check JSON framing, mixed errors, malformed records, oversized diagnostics,
+  misleading filenames, filesystem statistics and bounded termination results.
+  Exercise the pinned binary before changing the classifier.
+- Inject interruptions at projection, claim replacement, Job creation and
+  cleanup. Check original identities, changed full IDs after tagging,
+  lost evidence, duplicate starts, deadline and worker-slot enforcement.
+  A continuation must never repeat backup or recreate a pinned target.
+- Check preflight refusal before consent, incomplete resize, explicit
+  recovery after partial writes and no automatic restore replacement.
+  Keep confirmed target problems independent of verification warnings.
+
 ### Backup health
 
 The marker and orchestration tests cover typed failure classification, replay,
@@ -76,8 +103,10 @@ component omissions, atomic projection, source replacement and conditional
 clearing after cleanup. The exporter tests use a fake clock and parse HTTP
 exposition, including initial and stale scans, restart, opt-out, re-enabling
 and removal. They check exact calendar boundaries, irregular schedules,
-daylight-saving transitions and invalid metadata. These tests run without
-a Prometheus server.
+daylight-saving transitions and invalid metadata. Check all three capacity
+codes, deduplication, coexistence with freshness and invalid state, and
+the bound-byte gauge only during a proved larger success warning. These
+tests run without a Prometheus server.
 
 ## Docker-backed Restic integration
 
@@ -97,12 +126,21 @@ explicit parent selection, abandoned-candidate forgetting, retention filtering,
 exact restore selection, content/tree comparison, and read-only repository
 inspection.
 
-`TestRealResticSparseVerificationAndRecovery` limits the source, verification
-and recovery filesystems to 64 MiB each. A 58 MiB nonzero file and a 32 MiB
-hole between data bytes make a dense restore too large. The backup worker
-must verify the tree and finish maintenance. A separate restore worker
-recovers the final full ID onto a fresh target. The test checks the restored
-ID and compares the tree, including a symlink and a file under `lost+found`.
+`TestRealResticCapacityRetry` fills an 8 MiB source with mixed allocations.
+Ordinary restore fails on an 8 MiB target. A fresh 16 MiB target allows
+the continuation to verify the same snapshot and run maintenance. Reject
+a duplicate continuation in the existing work directory. Check explicit
+recovery independently on small and large targets.
+
+`TestRealResticRetryStillTooSmall` uses a 58 MiB nonzero file and a 32 MiB
+gap. Both 64 MiB and 77 MiB targets must fail on the same completed ID.
+An independent 96 MiB first-attempt control verifies the tree, including
+a symlink and a file under `lost+found`.
+
+`TestRealResticReservedAndSparseZeros` compares a hole with a preallocated
+zero file. Check allocation on fresh targets and an existing matching hole
+on authorized overwrite. These are controlled filesystem observations,
+not application reservation guarantees.
 
 `TestRealResticSocketAndHardLinks` binds and closes a Unix socket in the
 worker image before backup. It requires one counted omission alongside a
@@ -110,16 +148,17 @@ FIFO, dangling links, an empty file, regular `ipc-socket` and `ordinary.sock`
 paths, hard links and `lost+found` contents. It checks shared inode identity,
 mode and modification time.
 
-`TestRealResticVerificationFailureDiagnostics` checks both a
-read-only mount and nonzero data exceeding the target limit. The filesystem
-error must reach the worker log and termination result, the backup must
-survive, and retention and prune must stay skipped. Both tests independently
-read back the run's final snapshot ID and tags.
+`TestRealResticVerificationFailureDiagnostics` checks a read-only mount,
+inode exhaustion and nonzero data exceeding the target limit. Only confirmed
+target block exhaustion may carry the typed code. Require diagnostics, a
+surviving completed backup and skipped maintenance. Check the exact final
+snapshot ID and tags independently.
 
 ### SELinux regression check
 
-The argument tests require the same sparse and SELinux options for verification,
-empty-target recovery and authorized overwrite. Only the last adds `--delete`.
+Argument tests require ordinary writes without `--sparse`, JSON output and
+the same SELinux filter on both verification attempts, empty-target recovery
+and authorized overwrite. Only the last adds `--delete`.
 To exercise the kernel denial, use an isolated Linux guest with SELinux
 enforcing and disposable ext4 filesystems. Docker mounts on a host without
 SELinux cannot establish this behavior.
@@ -203,9 +242,15 @@ finish cleanup and resolve the marker and series. The harness reads the
 Service through the Kubernetes API proxy and waits for new scan timestamps.
 Prometheus Operator discovery and alert delivery require separate verification.
 
-The verification/restore workflow must likewise prove that inspection, Restore
-worker completion and restore milestone projection occur within one
-orchestrator Job invocation.
+The verification/restore workflow requests 3 GiB for verification and checks
+that the snapshot clone has a distinct request. On the recreated 2 GiB
+target, require an expected refusal before consent consumption, with no
+Restore worker or restore milestone and a durable `restore_target_undersized`
+marker. Withdraw the unused consent and set a suitable minimum for the
+known fixture. A separate explicit invocation must complete inspection and
+empty-only restore, project the exact verified ID, clear the target marker
+and finish cleanup. Check the restored tree. The CSI fixture tests requested
+and bound sizes. Use the limited Docker filesystems for actual exhaustion.
 The interrupted-recovery workflow must stop one exact in-flight orchestrator
 after it has dispatched child work, then prove that one replacement invocation
 reattaches and finishes that work without a duplicate. Cleanup isolation must

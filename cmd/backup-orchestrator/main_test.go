@@ -148,3 +148,39 @@ func restoreWorkerValues() map[string]string {
 func workerEnvironment(values map[string]string) func(string) string {
 	return func(name string) string { return values[name] }
 }
+
+func TestDispatchVerificationRetry(t *testing.T) {
+	env := backupWorkerValues()
+	delete(env, "RESTIC_WORKER_INITIALIZE")
+	env["RESTIC_WORKER_VERIFY"] = "true"
+	env["RESTIC_WORKER_SNAPSHOT"] = strings.Repeat("b", 64)
+	env["RESTIC_WORKER_BACKUP_COMPLETED_AT"] = "2026-08-04T12:00:00.123456789Z"
+	count := 0
+	entry := workerEntrypoints{verifyRetry: func(_ context.Context, b backupWorkerInput, id, at string) error {
+		count++
+		if input := b.workerInput(); input.InitializeIfMissing || !input.VerificationDue || input.ClonePath != restic.BackupSourcePath || input.RetentionPolicy.KeepDaily != 7 || input.RetentionPolicy.KeepWeekly != 4 || input.PruneDue || id != env["RESTIC_WORKER_SNAPSHOT"] || at != env["RESTIC_WORKER_BACKUP_COMPLETED_AT"] {
+			t.Fatalf("retry arguments: %+v %s %s", input, id, at)
+		}
+		return nil
+	}}
+	dispatch := func() error {
+		return dispatchWorker(context.Background(), "verify-retry", workerEnvironment(env), entry)
+	}
+	if err := dispatch(); err != nil {
+		t.Fatal(err)
+	}
+	for key, invalid := range map[string]string{
+		"RESTIC_WORKER_SNAPSHOT": "latest", "RESTIC_WORKER_VERIFY": "false", "RESTIC_WORKER_INITIALIZE": "true",
+		"RESTIC_WORKER_BACKUP_COMPLETED_AT": "2026-08-04T12:00:00.0Z", "RESTIC_WORKER_KEEP_DAILY": "07", "RESTIC_WORKER_PRUNE": "",
+	} {
+		old := env[key]
+		env[key] = invalid
+		if err := dispatch(); err == nil {
+			t.Errorf("accepted invalid %s", key)
+		}
+		env[key] = old
+	}
+	if count != 1 {
+		t.Fatalf("called retry %d times", count)
+	}
+}

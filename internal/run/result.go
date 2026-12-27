@@ -44,6 +44,7 @@ type Result struct {
 	Restore                 ComponentResult `json:"restore"`
 	RestoreSnapshotID       string          `json:"restoreSnapshotId,omitempty"`
 	RestoreCompletedAt      string          `json:"restoreCompletedAt,omitempty"`
+	ErrorCode               string          `json:"errorCode,omitempty"`
 	Error                   string          `json:"error,omitempty"`
 }
 
@@ -108,6 +109,18 @@ func (result Result) Validate() error {
 			return fmt.Errorf("restore result must not contain backup components")
 		}
 	}
+	if result.ErrorCode != "" {
+		if result.ErrorCode != RestoreTargetENOSPC || result.Error == "" {
+			return fmt.Errorf("worker error code must describe a known failure with a diagnostic")
+		}
+		failed := result.Restore
+		if result.Operation == OperationBackup {
+			failed = result.Verification
+		}
+		if !failed.Attempted || failed.Succeeded {
+			return fmt.Errorf("target exhaustion requires a failed verification or restore")
+		}
+	}
 	return nil
 }
 
@@ -156,6 +169,14 @@ func Decode(encoded []byte) (Result, error) {
 	}
 	if err := result.Validate(); err != nil {
 		return Result{}, err
+	}
+	// Only the exact worker encoding can authorize a further attempt. JSON
+	// decoding alone tolerates duplicate fields and omitted component states.
+	if result.ErrorCode != "" {
+		expected, err := Encode(result)
+		if err != nil || !bytes.Equal(encoded, expected) {
+			return Result{}, fmt.Errorf("noncanonical worker failure evidence")
+		}
 	}
 	return result, nil
 }

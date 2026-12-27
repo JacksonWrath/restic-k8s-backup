@@ -21,6 +21,8 @@ type workSetItem struct {
 	pvc      corev1.PersistentVolumeClaim
 	state    workSetState
 	followup workSetFollowup
+	retry    bool
+	heldSlot bool
 }
 
 type workSetState uint8
@@ -68,7 +70,8 @@ func (o *Orchestrator) captureWorkSet(ctx context.Context, namespaces []string) 
 			represented = append(represented, namespace)
 		}
 		for i := range pvcs {
-			items = append(items, workSetItem{pvc: *pvcs[i].DeepCopy(), state: workSetPending})
+			_, retry := pvcs[i].Annotations[run.AnnotationVerificationRetry]
+			items = append(items, workSetItem{pvc: *pvcs[i].DeepCopy(), state: workSetPending, retry: retry})
 		}
 	}
 	return items, represented, all
@@ -132,7 +135,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				progressed = true
 				continue
 			}
-			if len(workers) != 0 && workers[0].Terminal && item.followup != workSetTerminalResultRecovery {
+			if !item.retry && len(workers) != 0 && workers[0].Terminal && item.followup != workSetTerminalResultRecovery {
 				if err := o.startWorkSetLifecycle(ctx, item, workers[0], nil, completions, running); err != nil {
 					item.state = workSetTerminal
 					all = errors.Join(all, fmt.Errorf("%s: %w", key, err))
@@ -176,9 +179,35 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 		}
 
 		available := o.workSetAvailable(inv, items)
+		// A live handoff has first claim on the slot it held. A retry found
+		// at startup or recovered from a terminal Job must wait its turn.
+		// Both still obey a reduced worker limit after restart.
+		for _, heldSlot := range []bool{true, false} {
+			for i := range items {
+				item := &items[i]
+				if available <= 0 {
+					break
+				}
+				if !item.retry || item.state != workSetPending || item.heldSlot != heldSlot {
+					continue
+				}
+				workers, inspections := workForPVC(inv, item.pvc.Namespace, item.pvc.Name)
+				var worker kube.ManagedWorker
+				if len(workers) == 1 {
+					worker = workers[0]
+				}
+				if err := o.startWorkSetLifecycle(ctx, item, worker, inspectionPointer(inspections), completions, running); err != nil {
+					item.state = workSetTerminal
+					all = errors.Join(all, fmt.Errorf("%s: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), err))
+				} else {
+					available--
+				}
+				progressed = true
+			}
+		}
 		for index := range items {
 			item := &items[index]
-			if item.state != workSetPending {
+			if item.state != workSetPending || item.retry {
 				continue
 			}
 			workers, inspections := workForPVC(inv, item.pvc.Namespace, item.pvc.Name)
@@ -198,7 +227,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 			// The normal-mode no-op prefilter is intentionally after terminal
 			// evidence reconciliation and before allocating an inspection slot.
 			if len(inspections) == 0 && o.config.Mode == config.ModeNormal {
-				fresh, getErr := o.kube.RefreshPVC(ctx, &item.pvc)
+				fresh, getErr := o.refreshWorkSetPVC(ctx, item)
 				if getErr != nil {
 					item.state = workSetTerminal
 					all = errors.Join(all, fmt.Errorf("%s: refresh PVC: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), getErr))
@@ -258,7 +287,10 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				// A reattached backup worker can finalize an old exact completion.
 				// Re-evaluate due status once, without treating it as a second worker
 				// replacement for this invocation.
-				if completion.existingWorker && o.config.Mode == config.ModeNormal && completion.outcome.State == pvcLifecycleRecoveryRequired && item.followup == workSetNoFollowup {
+				if completion.outcome.State == pvcLifecycleRetryPending {
+					item.retry = true
+					item.state = workSetPending
+				} else if completion.existingWorker && o.config.Mode == config.ModeNormal && completion.outcome.State == pvcLifecycleRecoveryRequired && item.followup == workSetNoFollowup {
 					// A missing or invalid backup result is recoverable only through
 					// an exact current-run inspection. Keep the terminal worker as
 					// evidence, then give that inspection one controlled chance.
@@ -266,7 +298,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 					item.state = workSetPending
 				} else if completion.staleInspection && completion.outcome.State == pvcLifecycleNoop {
 					item.state = workSetPending
-				} else if completion.existingWorker && item.followup == workSetNoFollowup && (completion.outcome.State == pvcLifecycleSafelyFailed || (o.config.Mode == config.ModeNormal && completion.outcome.State == pvcLifecycleSucceeded)) {
+				} else if completion.existingWorker && item.followup == workSetNoFollowup && o.config.Mode == config.ModeNormal && (completion.outcome.State == pvcLifecycleSafelyFailed || completion.outcome.State == pvcLifecycleSucceeded) && (completion.outcome.Worker == nil || completion.outcome.Worker.Operation == run.OperationBackup) {
 					item.followup = workSetExistingWorkerReevaluated
 					item.state = workSetPending
 				} else {
@@ -385,12 +417,23 @@ func (o *Orchestrator) consumeInventoryOnlyTerminalInspections(ctx context.Conte
 	return changed, all
 }
 
+func (o *Orchestrator) refreshWorkSetPVC(ctx context.Context, item *workSetItem) (*corev1.PersistentVolumeClaim, error) {
+	fresh, err := o.kube.RefreshPVC(ctx, &item.pvc)
+	if err != nil {
+		return nil, err
+	}
+	if _, present := fresh.Annotations[run.AnnotationVerificationRetry]; present != item.retry {
+		return nil, fmt.Errorf("verification retry state changed during dispatch")
+	}
+	return fresh, nil
+}
+
 func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetItem, worker kube.ManagedWorker, inspection *kube.ManagedInspection, completions chan<- workSetCompletion, running map[string]bool) error {
 	key := workSetKey(item.pvc.Namespace, item.pvc.Name)
 	if running[key] {
 		return fmt.Errorf("PVC lifecycle is already running")
 	}
-	fresh, err := o.kube.RefreshPVC(ctx, &item.pvc)
+	fresh, err := o.refreshWorkSetPVC(ctx, item)
 	if err != nil {
 		return fmt.Errorf("refresh PVC: %w", err)
 	}
@@ -412,6 +455,8 @@ func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetI
 		return err
 	}
 	item.state = workSetRunning
+	// Only a terminal first worker can enter reconciliation without a slot.
+	item.heldSlot = item.retry || !worker.Terminal
 	running[key] = true
 	go func() {
 		outcome, lifecycleErr := o.runPVCLifecycle(ctx, fresh, plan)
@@ -421,12 +466,19 @@ func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetI
 }
 
 func (o *Orchestrator) workSetLifecyclePlan(pvc *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, inspection *kube.ManagedInspection) (pvcLifecyclePlan, bool, bool, error) {
+	if raw, ok := pvc.Annotations[run.AnnotationVerificationRetry]; ok {
+		if o.config.Mode != config.ModeNormal || inspection != nil {
+			return pvcLifecyclePlan{}, false, false, fmt.Errorf("pending verification retry requires normal backup recovery without competing work")
+		}
+		retry, err := o.readVerificationRetry(pvc, raw, worker)
+		return pvcLifecyclePlan{Retry: &retry}, false, false, err
+	}
 	if worker.Job != nil {
 		expectedName := resourceName(string(worker.Identity.Operation), pvc.Name, worker.Identity.RunID)
 		if worker.Job.Name != expectedName || worker.Identity.SourcePVC != pvc.Name {
 			return pvcLifecyclePlan{}, true, false, fmt.Errorf("worker identity does not have its deterministic resource name")
 		}
-		spec := kube.ReattachedWorkerSpec{Name: worker.Job.Name, Namespace: pvc.Namespace, Identity: worker.Identity, Image: o.config.ResticImage, ActiveDeadline: o.config.WorkerActiveDeadline}
+		spec := kube.ReattachedWorkerSpec{Name: worker.Job.Name, JobUID: worker.Job.UID, Namespace: pvc.Namespace, Identity: worker.Identity, Image: o.config.ResticImage, ActiveDeadline: o.config.WorkerActiveDeadline}
 		switch worker.Identity.Operation {
 		case run.OperationBackup:
 			spec.ClonePVCName = resourceName("clone", pvc.Name, worker.Identity.RunID)
@@ -434,6 +486,14 @@ func (o *Orchestrator) workSetLifecyclePlan(pvc *corev1.PersistentVolumeClaim, w
 			spec.VerificationPVCOptional = true
 		case run.OperationRestore:
 			spec.TargetPVCName = pvc.Name
+			// Older Jobs predate the pin. For new Jobs a same-name
+			// replacement cannot inherit the original target's evidence.
+			if uid, pinned := worker.Job.Spec.Template.Annotations[kube.RestoreTargetUIDAnnotation]; pinned {
+				if uid == "" || uid != string(pvc.UID) {
+					return pvcLifecyclePlan{}, true, false, fmt.Errorf("restore target PVC was replaced")
+				}
+				spec.TargetPVCUID = pvc.UID
+			}
 		default:
 			return pvcLifecyclePlan{}, true, false, fmt.Errorf("unsupported worker operation %q", worker.Identity.Operation)
 		}

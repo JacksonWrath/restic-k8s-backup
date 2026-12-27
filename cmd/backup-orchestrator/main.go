@@ -25,7 +25,7 @@ import (
 )
 
 func main() {
-	if len(os.Args) == 2 && (os.Args[1] == restic.InspectionCommand || os.Args[1] == "backup" || os.Args[1] == "restore") {
+	if len(os.Args) == 2 && (os.Args[1] == restic.InspectionCommand || os.Args[1] == "backup" || os.Args[1] == restic.VerifyRetryCommand || os.Args[1] == "restore") {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
 		if err := runWorker(ctx, os.Args[1]); err != nil {
@@ -74,9 +74,8 @@ func reportRunFailure(logger *slog.Logger, err error) {
 	logger.Error("orchestrator run failed", "error", err)
 }
 
-// runWorker is the combined-image endpoint for the inspection, backup, and
-// restore workers. The orchestrator writes only validated values into this
-// environment; no annotations are shell source or worker argv.
+// Workers receive validated inputs through their environment. Annotations
+// never become shell source or worker argv.
 func runWorker(ctx context.Context, operation string) error {
 	return dispatchWorker(ctx, operation, os.Getenv, productionWorkerEntrypoints())
 }
@@ -90,6 +89,15 @@ type backupWorkerInput struct {
 	PruneDue            bool
 }
 
+func (input backupWorkerInput) workerInput() restic.BackupInput {
+	return restic.BackupInput{
+		Repository: input.Repository, RunID: input.RunID, MountRoot: kube.NFSMountPath,
+		ClonePath: kube.CloneMountPath, VerificationPath: kube.VerificationMountPath,
+		InitializeIfMissing: input.InitializeIfMissing, VerificationDue: input.VerificationDue,
+		RetentionPolicy: input.RetentionPolicy, PruneDue: input.PruneDue,
+	}
+}
+
 type restoreWorkerInput struct {
 	Repository    repository.RepositoryRef
 	RunID         run.ID
@@ -98,9 +106,10 @@ type restoreWorkerInput struct {
 }
 
 type workerEntrypoints struct {
-	inspect func(context.Context, []string, func(string) string) error
-	backup  func(context.Context, backupWorkerInput) error
-	restore func(context.Context, restoreWorkerInput) error
+	inspect     func(context.Context, []string, func(string) string) error
+	backup      func(context.Context, backupWorkerInput) error
+	verifyRetry func(context.Context, backupWorkerInput, string, string) error
+	restore     func(context.Context, restoreWorkerInput) error
 }
 
 func productionWorkerEntrypoints() workerEntrypoints {
@@ -110,7 +119,11 @@ func productionWorkerEntrypoints() workerEntrypoints {
 			return err
 		},
 		backup: func(ctx context.Context, input backupWorkerInput) error {
-			_, err := (restic.Worker{}).RunBackup(ctx, restic.BackupInput{Repository: input.Repository, MountRoot: kube.NFSMountPath, ClonePath: kube.CloneMountPath, VerificationPath: kube.VerificationMountPath, RunID: input.RunID, ActiveRuns: map[run.ID]struct{}{}, InitializeIfMissing: input.InitializeIfMissing, VerificationDue: input.VerificationDue, RetentionPolicy: input.RetentionPolicy, PruneDue: input.PruneDue})
+			_, err := (restic.Worker{}).RunBackup(ctx, input.workerInput())
+			return err
+		},
+		verifyRetry: func(ctx context.Context, input backupWorkerInput, snapshotID, completedAt string) error {
+			_, err := (restic.Worker{}).RunVerifyRetry(ctx, input.workerInput(), snapshotID, completedAt)
 			return err
 		},
 		restore: func(ctx context.Context, input restoreWorkerInput) error {
@@ -139,6 +152,26 @@ func dispatchWorker(ctx context.Context, operation string, getenv func(string) s
 			return err
 		}
 		return entrypoints.backup(ctx, input)
+	case restic.VerifyRetryCommand:
+		if entrypoints.verifyRetry == nil {
+			return fmt.Errorf("verification retry worker entrypoint is required")
+		}
+		input, err := parseBackupDecisions(getenv)
+		if err != nil {
+			return err
+		}
+		if !input.VerificationDue || getenv("RESTIC_WORKER_INITIALIZE") != "" {
+			return fmt.Errorf("verification retry requires RESTIC_WORKER_VERIFY=true and no RESTIC_WORKER_INITIALIZE")
+		}
+		snapshot := getenv("RESTIC_WORKER_SNAPSHOT")
+		if err := run.ValidateSnapshotID(snapshot); err != nil {
+			return fmt.Errorf("RESTIC_WORKER_SNAPSHOT: %w", err)
+		}
+		completed := getenv("RESTIC_WORKER_BACKUP_COMPLETED_AT")
+		if _, err := run.ParseMilestoneTime(completed); err != nil {
+			return fmt.Errorf("RESTIC_WORKER_BACKUP_COMPLETED_AT: %w", err)
+		}
+		return entrypoints.verifyRetry(ctx, input, snapshot, completed)
 	case "restore":
 		if entrypoints.restore == nil {
 			return fmt.Errorf("restore worker entrypoint is required")
@@ -154,6 +187,15 @@ func dispatchWorker(ctx context.Context, operation string, getenv func(string) s
 }
 
 func parseBackupWorkerInput(getenv func(string) string) (backupWorkerInput, error) {
+	input, err := parseBackupDecisions(getenv)
+	if err != nil {
+		return backupWorkerInput{}, err
+	}
+	input.InitializeIfMissing, err = parseWorkerBoolean(getenv, "RESTIC_WORKER_INITIALIZE")
+	return input, err
+}
+
+func parseBackupDecisions(getenv func(string) string) (backupWorkerInput, error) {
 	ref, id, err := parseWorkerIdentity(getenv)
 	if err != nil {
 		return backupWorkerInput{}, err
@@ -170,10 +212,6 @@ func parseBackupWorkerInput(getenv func(string) string) (backupWorkerInput, erro
 	if err != nil {
 		return backupWorkerInput{}, err
 	}
-	initialize, err := parseWorkerBoolean(getenv, "RESTIC_WORKER_INITIALIZE")
-	if err != nil {
-		return backupWorkerInput{}, err
-	}
 	verify, err := parseWorkerBoolean(getenv, "RESTIC_WORKER_VERIFY")
 	if err != nil {
 		return backupWorkerInput{}, err
@@ -182,7 +220,7 @@ func parseBackupWorkerInput(getenv func(string) string) (backupWorkerInput, erro
 	if err != nil {
 		return backupWorkerInput{}, err
 	}
-	return backupWorkerInput{Repository: ref, RunID: id, RetentionPolicy: policy, InitializeIfMissing: initialize, VerificationDue: verify, PruneDue: prune}, nil
+	return backupWorkerInput{Repository: ref, RunID: id, RetentionPolicy: policy, VerificationDue: verify, PruneDue: prune}, nil
 }
 
 func parseRestoreWorkerInput(getenv func(string) string) (restoreWorkerInput, error) {

@@ -18,7 +18,8 @@ reports unresolved failures and overdue backups between scheduled runs.
 The approved behavior is in [docs/DESIGN.md](docs/DESIGN.md). Deployment,
 configuration, and recovery details are in
 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md); local verification is in
-[docs/TESTING.md](docs/TESTING.md).
+[docs/TESTING.md](docs/TESTING.md). For diagnosis and clear rules, see the
+[problem code reference](docs/ERRORS.md).
 
 ## Scope
 
@@ -136,6 +137,24 @@ The library contains the complete defaults and rendering contract. CLI flags,
 environment variables, validation, and resource mechanics are documented in
 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
+## Recovery capacity
+
+Set the optional PVC annotation `backup.restic.io/restore-capacity: "120Gi"`
+to test a particular recovery size and require at least that bound capacity
+during explicit restore. Without it, verification uses the clone's resolved
+size. Recovery writes can use more space than the source. No application
+PVC is resized.
+
+On confirmed verification target exhaustion, the orchestrator tries the
+same completed snapshot once on a fresh larger claim. A successful comparison
+and tag readback advance verification, but the parent Job still reports the
+initial shortfall.
+The warning persists until a later backup verifies on its first attempt and
+finishes all required work and cleanup. Changing the intended capacity while
+that warning exists requests an early test on the next scheduled or forced
+backup with verification enabled. On healthy PVCs changes wait for regular
+verification. See [recovery sizing](docs/IMPLEMENTATION.md#recovery-sizing).
+
 ## Backup health
 
 Set `metrics.enabled` to `true` and supply `metrics.image` in the normal
@@ -149,7 +168,8 @@ respective digests or version tags.
 | `metrics.image` | `ghcr.io/jacksonwrath/restic-k8s-backup-metrics-exporter` |
 
 The CronJob and exporter share a versioned policy ConfigMap. Confirm the
-controller's time zone and allow enough completion grace for every worker wave.
+controller's time zone and allow enough completion grace for provisioning,
+both verification attempts and every worker wave.
 
 A failed verification stays visible even after a fresh backup milestone and
 successful no-op polls. A later backup must finish all due work and cleanup
@@ -177,23 +197,27 @@ increase throughput; use `maxWorkers`. See the
 [operations guide](docs/IMPLEMENTATION.md#manual-invocations-and-overlap) for
 conflict handling and recovery from a suspended schedule.
 
-For a declarative restore, first stop workloads that write to the PVC, then set
-a full 64-character Restic snapshot ID only when you do not want the newest
-complete backup:
+For recovery, keep scheduling suspended and review **every enabled PVC
+in scope**. Stop workloads that mount the targets. To select a specific
+complete backup, supply its full 64-character Restic snapshot ID.
 
 ```sh
 kubectl annotate pvc app-data \
   -n apps \
-  backup.restic.io/restore-snapshot=<full-64-character-restic-snapshot-id>
+  'backup.restic.io/restore-snapshot=<full-64-character-restic-snapshot-id>'
 ```
 
-Run the orchestrator with `--restore-only`. Without the override annotation it
-selects the newest `backup-complete` snapshot. The target must be empty (apart
-from an allowed filesystem root directory such as `lost+found`) unless the PVC
-also carries `backup.restic.io/restore-allow-non-empty=true`. That authorization
-is consumed before the Restore Job starts, even if the target is empty, and
-must be added again after any failed or interrupted restore. After a successful
-restore, return the deployment to normal mode before resuming scheduled backup.
+Run one orchestrator Job with `--restore-only`. Without the override it
+selects the newest `backup-complete` snapshot. The target must be empty
+apart from `lost+found` unless the PVC carries explicit overwrite consent
+via `backup.restic.io/restore-allow-non-empty=true`. The orchestrator checks
+binding and capacity before consuming consent. Once consumed, authorization
+must be renewed for any further non-empty restore.
+
+A failed application restore can leave partial data. The orchestrator never
+retries it automatically. A scheduled restore-only CronJob can start a new
+invocation, so return to normal mode before resuming the schedule. See the
+[restore procedure](docs/IMPLEMENTATION.md#restore-only-recovery-workflow).
 
 Explicit cleanup is a separate maintenance operation. Run the orchestrator
 image as a one-off Job with `--cleanup-managed-resources` and, optionally,
@@ -231,5 +255,6 @@ Additional references:
 
 - [Approved architecture and behavior](docs/DESIGN.md)
 - [Implementation and recovery guide](docs/IMPLEMENTATION.md)
+- [Problem codes and recovery](docs/ERRORS.md)
 - [Optional backup health exporter implementation plan](docs/METRICS_EXPORTER.md)
 - [Local verification and Minikube E2E](docs/TESTING.md)

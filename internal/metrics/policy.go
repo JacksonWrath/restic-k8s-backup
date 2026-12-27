@@ -157,3 +157,40 @@ func (p Policy) problems(a map[string]string, now time.Time) map[string]bool {
 	check("prune", prune, hasPrune, p.backup.PruneInterval)
 	return problems
 }
+
+// Capacity issues have independent lifetimes. A failed restore and a failed
+// verification can report the same reason on one PVC.
+func capacityProblems(a map[string]string, problems map[string]bool) int64 {
+	if _, err := run.ConfiguredCapacity(a); err != nil {
+		problems["invalid_state"] = true
+	}
+	if code, ok := a[run.AnnotationRestoreCapacityProblem]; ok {
+		switch code {
+		case run.RestoreTargetENOSPC, run.RestoreTargetUndersized:
+			problems[code] = true
+		default:
+			problems["invalid_state"] = true
+		}
+	}
+	raw, ok := a[run.AnnotationVerificationCapacityWarning]
+	if !ok {
+		return 0
+	}
+	warning, err := run.ParseCapacityWarning(raw)
+	if err != nil {
+		problems["invalid_state"] = true
+		return 0
+	}
+	problems[warning.Reason()] = true
+	if a[run.AnnotationLastBackupRun] == "" {
+		problems["invalid_state"] = true
+	}
+	if warning.Verified == "" {
+		return 0
+	}
+	if a[run.AnnotationLastVerificationCompletedAt] == "" {
+		problems["invalid_state"] = true
+	}
+	verified, _ := run.ParseCapacity(warning.Verified) // Validated by ParseCapacityWarning.
+	return verified.Value()
+}

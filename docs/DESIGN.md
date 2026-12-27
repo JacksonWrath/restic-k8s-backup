@@ -70,8 +70,13 @@ discover new PVCs or new requests while it is running.
 - Workloads are scaled down before restore. The application also refuses to
   restore while another active Pod mounts the target PVC.
 - Pod logs may be retained outside Kubernetes. Kubernetes resources and PVC
-  annotations therefore carry only orchestration state and a bounded set of
-  unresolved backup failure codes. Detailed diagnostics stay in logs.
+  annotations carry orchestration state, bounded failure codes and recovery
+  capacity warnings. Detailed diagnostics stay in logs.
+- An empty restore volume may need more storage than the source. Restic
+  writes ordinary files and does not preserve the original hole map.
+  Successful comparison proves neither physical allocation nor application
+  reservations or future write headroom. The operator provisions application
+  targets and handles any expansion separately.
 
 ## 5. Configuration and PVC discovery
 
@@ -116,6 +121,11 @@ A PVC may override:
 - VolumeSnapshotClass.
 - Daily retention.
 - Weekly retention.
+- `backup.restic.io/restore-capacity`, an absolute Kubernetes storage
+  quantity such as `120Gi`. Parse with `resource.ParseQuantity` and require
+  a positive exact whole byte count in range before conversion. Compare
+  quantities numerically. Absence means automatic verification sizing and
+  no explicit minimum in restore-only mode.
 
 In restore-only mode a PVC may optionally request an older snapshot with:
 
@@ -132,12 +142,13 @@ A deliberately destructive restore to a non-empty PVC additionally requires:
 backup.restic.io/restore-allow-non-empty=true
 ```
 
-This annotation is ignored outside restore-only mode. When a restore attempt
-observes it, the orchestrator removes it with an exact compare-and-patch before
-creating the Restore Job, whether the target is currently empty or non-empty.
-If that patch fails, the restore does not start. The authorization is therefore
-one-shot and must be added again after any failed or interrupted restore. The
-optional snapshot override is cleared after a successful restore.
+This annotation is ignored outside restore-only mode. After successful
+preflight including capacity checks, the orchestrator removes it with an
+exact compare-and-patch before creating the Restore Job, whether the target
+is currently empty or non-empty.
+If that patch fails, the restore does not start. A consumed authorization
+is never reinstated, even if a final safety check or Job creation fails.
+A successful restore clears only a matching snapshot override.
 
 Invalid global configuration fails before work begins. Invalid PVC-specific
 configuration fails only that PVC and does not stop independent PVCs from
@@ -170,6 +181,13 @@ without the stable management labels is never used, changed, or deleted.
 CronJob, Job, or Pod UIDs are not stable application identities. They may be
 used to observe the current Kubernetes owner relationship, but they are not
 used to decide which resources belong to an installation after redeployment.
+
+A verification continuation is a second serial Job in the same backup
+operation and run. Pin the source, snapshot, clone, first verification claim,
+replacement claim and observed Job identities across the handoff. Revalidate
+UIDs, binding, source, run, operation, labels, immutable specifications,
+snapshot data source and deletion state before use or ordinary removal.
+The handoff cannot grant authority over a same-named replacement.
 
 ## 7. Repository layout and snapshot tags
 
@@ -257,7 +275,12 @@ This short-lived preflight is the only application resource that may precede
 recording a new backup `current-run`, because it cannot create or change
 repository or source data.
 
-In normal mode, a PVC without `current-run` that is conclusively not due from
+Resolve a pending `backup.restic.io/verification-retry` before no-op, force,
+replacement or restore dispatch. Restore-only mode cannot start a verification
+continuation. An accepted retry needs the original, exact failed worker result.
+A repository inspection cannot authorize it.
+
+In normal mode, a PVC without pending work that is conclusively not due from
 its local backup milestone and has no force request is a no-op without a
 repository inspection. Current-run recovery, every due backup candidate, and
 every restore-only candidate still require exact inspection before any
@@ -336,18 +359,31 @@ minimum and the provisioner may have rounded the actual volume above it.
 The orchestrator creates a temporary PVC from the snapshot with that resolved
 capacity and mounts the clone read-only in the worker.
 
-When verification is due, the orchestrator also creates an empty temporary
-verification PVC with the same resolved capacity. The worker mounts it
-read-write.
+When verification is due, create an empty temporary claim at the same
+resolved capacity unless `restore-capacity` specifies an explicit first
+request. This can test a smaller fresh volume. Neither the clone request nor
+any application PVC is changed. Check the bound size against the request.
+The worker mounts the verification claim read-write.
+
+Evaluate verification only for a scheduled or forced backup. When enabled,
+verification is due at a missing or expired verification timestamp. An
+unresolved `verification-capacity-warning` also requests verification if
+there is no proved larger success or if the first-attempt setting in that
+warning differs from today's override. Adding or removing an override
+counts as a change, as does changing its numeric value. With no warning,
+even an older milestone needs no extra metadata and configuration changes
+wait for the usual interval. A zero verification interval disables every
+such check. Freeze the setting with the run, including absence.
 
 Failures before worker creation cause the run's temporary resources to be
 cleaned and the PVC to be retried from the beginning on the next opportunity.
 There is no benefit in reconstructing a partially prepared snapshot or clone.
 
-### 8.3 One serial worker
+### 8.3 Serial workers
 
-One Kubernetes Job performs all Restic operations for a PVC run in sequence.
-The Job has no internal parallel Restic processes.
+The initial backup Job performs Restic operations in sequence. Only a
+confirmed verification target shortfall allows a second Job as described
+below. The Jobs never overlap or run internal parallel Restic processes.
 
 The worker:
 
@@ -370,8 +406,8 @@ The worker:
    adds `verified` only after comparison succeeds.
 9. If verification was not due or succeeded, applies retention to
    `backup-complete` snapshots.
-10. If verification was not due or succeeded, runs prune when the global prune
-    interval is due.
+10. After successful retention, runs prune when the global prune interval
+    is due.
 11. Writes one small structured termination result containing the exact backup
     snapshot ID and completion time plus separate verification, retention, and
     prune outcomes.
@@ -381,13 +417,47 @@ allows an absent entry only for a source Unix socket omitted by Restic. It
 counts those omissions and still rejects lookup errors, type changes and
 extra paths.
 
-The worker uses Restic's locking. No additional repository writer protocol is
-needed because a repository has one live cluster writer and one serial worker.
+Both verification and recovery restore `<full-ID>:/source` with ordinary
+writes and `--exclude-xattr security.selinux`. Only an authorized application
+overwrite adds `--delete`. Keep Restic locking and one active writer.
+
+#### Confirmed verification target exhaustion
+
+Only the Restic process adapter may classify target block exhaustion. Drain
+both streams through bounded readers and validate complete JSON records
+before diagnostic truncation or redaction. For pinned Linux Restic 0.18.1
+require exit 1, the expected final error, and at least one restore item
+error. Every error must be the supported `write` failure for the exact
+validated item under the target with the canonical ENOSPC message. Require
+target filesystem statistics showing zero available blocks and at least
+one free inode.
+Unknown, mixed, oversized, truncated or ambiguous evidence, backend errors,
+quotas and inode exhaustion do not qualify. Recheck on each binary upgrade.
+
+Use the typed code `restore_target_enospc` only on failed verification
+restore or failed explicit restore. Keep the complete structured result
+within 4,096 bytes. Never classify from logs, an aggregate summary, a Job
+timeout or a missing result.
+
+After a confirmed first shortfall allow one additional attempt on a fresh
+claim. For the greater of first request and bound capacity `B`, request
+`roundUpMiB(B + max(ceil(B / 5), 8 MiB))` with checked arithmetic. Require a
+bound capacity at least that request and strictly greater than the first
+bound size. Overflow prevents the retry. Never automatically change the
+configured capacity or size a volume from logical file length.
+
+The `verify-retry` worker must prove the original full ID, unique run, source
+tags, completion state and unchanged snapshot time. It never initializes,
+unlocks, selects a parent, or backs up again. Restore into a new exclusive
+directory on the larger volume. Compare against the same read-only clone.
+After a successful comparison, tag `verified`, validate the changed full ID,
+source and run tags and snapshot time, then perform the original retention
+and due prune once. Preserve the current run in retention.
 
 The orchestrator observes every worker it dispatches until the Job becomes
 terminal. It consumes the strongest valid structured result, projects every
-achieved milestone, performs ownership-validated cleanup, and only then
-releases that capacity slot for another PVC in the invocation work set.
+achieved milestone, performs the applicable handoff or ownership-validated
+cleanup, and releases the slot for another PVC only after the run drains.
 The same bounded zero-Pod rule applies to an exact compatible non-terminal
 worker created or reattached before its first Pod appears; terminal, duplicate,
 or contradictory Pod evidence still fails closed.
@@ -421,9 +491,10 @@ When verification succeeds, the source PVC additionally updates:
 backup.restic.io/last-verification-completed-at=<timestamp>
 ```
 
-This timestamp exists only to determine when verification is next due. A
-failed verification leaves it unchanged so verification is attempted again on
-the next eligible backup.
+A first or larger success advances this timestamp. A failure leaves it
+unchanged. Keep no additional capacity history on healthy PVCs. A larger
+success with unchanged settings returns to the ordinary verification interval
+even while the warning remains.
 
 When prune succeeds, the source PVC updates:
 
@@ -438,15 +509,18 @@ interrupted prune leaves it unchanged.
 
 - Backup failure means no backup milestone is recorded and no
   `backup-complete` tag is added.
-- Verification failure does not revoke `backup-complete` or the backup
-  milestone. The `verified` tag and verification timestamp are not added.
+- Terminal verification failure does not revoke `backup-complete` or the
+  backup milestone. Only successful verification and tag readback prove a
+  new verification milestone.
 - When verification was due and fails, retention and prune are skipped for that
   invocation. Their prior successful timestamps remain unchanged, so due
   maintenance is retried after a later backup whose verification is not due or
   succeeds. The verification failure does not block that later backup attempt.
 - Retention or prune failure does not revoke a completed backup.
-- Any verification, retention, or prune failure makes the overall worker and
-  orchestrator invocation unsuccessful so external monitoring can alert.
+- Any terminal verification, retention, or prune failure makes the worker and
+  orchestrator unsuccessful. A fully successful continuation exits zero and
+  preserves all achieved milestones. The parent still exits nonzero for
+  the initial shortfall, even with monitoring disabled.
 - Other PVCs continue when one PVC fails. The orchestrator returns a nonzero
   final status after processing all work it can safely process.
 
@@ -475,6 +549,32 @@ A failed clear reports an error. A crash before clearing can leave the marker
 visible until another full success. A no-op poll, inspection, restore, explicit
 cleanup or repository-only recovery cannot clear it.
 
+#### Capacity warnings
+
+Always record a confirmed verification shortfall in a separate
+`backup.restic.io/verification-capacity-warning`. Keep the run, original
+override or automatic setting, initial request and bound capacity, retry
+request when representable, and exact completed snapshot ID. This represents
+`restore_target_enospc` until a proved larger success records the actual
+verified bound size and updated full snapshot ID. Then report
+`verification_larger_target_used`. The size describes a tested volume only.
+A `verified` tag alone never conveys capacity.
+
+Avoid accumulating a provisional `verification_failed` on the first shortfall.
+Record additional terminal failures independently. A later poll or unrelated
+backup inherits no nonzero status from the warning. Clear only after a
+distinct backup verifies on its first attempt at the intended capacity,
+succeeds at every required step and finishes cleanup. Guard the clear by UID,
+run, completion time, observed warning and unchanged policy. An edit alone,
+a larger success, a backup without verification, a restore, inspection or
+interrupted cleanup cannot clear it.
+
+Track confirmed explicit restore capacity failures separately on the target
+in `backup.restic.io/restore-capacity-problem`. This contains only
+`restore_target_undersized` or `restore_target_enospc`. A successful explicit
+restore clears it. Backups preserve it. It never conveys authorization or
+changes scheduling.
+
 ### 8.6 Retention and pruning
 
 Global daily and weekly retention defaults apply to every repository. A PVC
@@ -482,7 +582,8 @@ may override either value.
 
 After each successful backup, Restic forget applies the resolved policy only
 to `backup-complete` snapshots, unless verification was due and failed in that
-invocation. The current run's completed snapshot is always kept. Tags are not
+invocation. When the continuation succeeds, it applies the original policy
+once. The current run's completed snapshot is always kept. Tags are not
 part of retention grouping, so `verified` does not create a separate retention
 class.
 
@@ -511,22 +612,49 @@ its fixed work set and handles it as follows:
 - A terminal worker is read and its completed milestones are finalized if the
   orchestrator stopped before recording them. After its result is safely
   consumed, its exact Job and Pod are deleted.
-- A failed, expired, missing, or only partially prepared run is cleaned and
-  replaced from the beginning, up to one replacement attempt for that PVC in
-  the invocation.
+- Ordinary incomplete backups may be cleaned and replaced once in the
+  invocation. Never replace a failed application restore or a consumed
+  verification continuation.
 - After a completed interrupted run is finalized, a new worker is created only
   when the backup interval is due or the PVC carries a force-backup request.
-- A worker has a configurable active deadline. After it is terminal and no Pod
-  remains active, it cannot reserve capacity or block later backups.
-- Only active workers and active read-only inspection Jobs consume the
-  configured concurrency limit.
+- Each worker has a configurable active deadline. An old terminal Job
+  cannot by itself authorize new dispatch or bypass the worker limit.
+  Keep reservations for active work, handoffs and unresolved evidence.
 - If the orchestrator itself is interrupted, the next invocation reattaches
   exact active work or consumes exact terminal evidence. Interruption is a
   recovery path, not the ordinary boundary between inspection, worker
   dispatch, worker completion, and milestone projection.
 
-Redoing backup work is preferred to reconstructing a large intermediate state
-machine. Local-network bandwidth is not a reason to preserve incomplete work.
+### Verification handoff
+
+1. Require a matching `current-run`, exact failed Job and Pod, and valid
+   result proving backup completion, due verification, the typed shortfall
+   and no maintenance. In one conditional patch project the backup milestone
+   and exact snapshot time, remove `current-run`, and write the warning and
+   bounded temporary `verification-retry` record. Preserve the post-completion
+   full ID, pinned identities and original inputs including image, deadline,
+   capacity, retention and prune decision. Check UID, resource version and
+   observed state. No evidence deletion or clearing before this transition.
+2. Reconcile the recorded phase before new work. Wait for exact first Job and
+   Pod deletion, then delete only the first scratch PVC and await disappearance.
+   Keep the snapshot and clone. Bound preparation by a persisted deadline
+   based on the original worker deadline. Pin the separate, freshly bound
+   scratch UID before dispatch. Never recreate a missing pinned claim.
+3. Reconcile the deterministic Job name against the exact contract. Pin its
+   UID once observed and reattach compatible work. Use the original active
+   deadline, zero Job backoff and no container restarts. A lost known Job,
+   contradictory identity or uncertain API observation cannot authorize
+   another retry. Before any Restic action, exclusively create the work
+   directory on the pinned fresh volume. Only its creator proceeds. Never
+   remove or reuse it. This bounds actual retry work even after a lost
+   create response or duplicate Pod start.
+4. Project every proved milestone and mark the handoff consumed in the same
+   conditional patch. A conclusive preparation failure records its reason
+   and ends the retry. Missing termination evidence cannot prove a component
+   timestamp or maintenance success. Retain the backup and capacity warning
+   and report `worker_result_failed` when evidence is lost. Never substitute
+   inspection for failed projection of a readable result. Preserve unresolved
+   ambiguity and its evidence.
 
 ## 10. Kubernetes cleanup and terminal workers
 
@@ -545,6 +673,12 @@ resources are left intact as uncertain evidence for a later invocation or
 operator inspection. They are
 not ordinary retained history and cannot be deleted merely to unblock
 temporary PVC cleanup.
+
+During a verification handoff, preserve the original clone and snapshot
+until the continuation is consumed. Then clean the exact continuation Job,
+Pod, scratch PVC, clone and snapshot in dependency order. Retire the temporary
+record only after cleanup. A consumed record permits cleanup only on replay.
+An unresolved projection preserves the worker and artifacts.
 
 Read-only inspection Jobs are preflight helpers rather than retained workers.
 They are deleted after their terminal result is consumed. The orchestrator
@@ -577,24 +711,32 @@ For every enabled PVC in scope, restore-only mode:
    from `backup.restic.io/restore-snapshot`.
 3. Requires the selected snapshot to have the expected source tags and
    `backup-complete`.
-4. Proves that no other active Pod mounts the target PVC.
-5. Requires the target PVC to be empty, apart from an allowed filesystem root
-   directory such as `lost+found`, unless the PVC carries the explicit
-   non-empty restore annotation.
+4. Confirms the target UID, binding and actual capacity, with no pending
+   filesystem resize. A confirmed bound capacity below `restore-capacity`
+   reports `restore_target_undersized` and both sizes. An unknown capacity
+   or incomplete binding is a separate prerequisite failure. A prior
+   verification shortfall warrants a warning even without a configured floor.
+5. Proves that no other active Pod mounts the target. The restore worker
+   enforces emptiness apart from an allowed filesystem root directory such
+   as `lost+found`, unless explicitly authorized.
 6. If `backup.restic.io/restore-allow-non-empty` is present, consumes it with an
-   exact compare-and-patch. It then runs one Restore Job with the exact resolved
-   snapshot ID and the target PVC mounted read-write.
-7. Waits for that exact Restore Job to become terminal and consumes its bounded
-   result. On success, records:
+   exact compare-and-patch after preflight. Recheck target identity,
+   annotations and mount safety before dispatch. A preflight refusal starts
+   no Restore Job. A successful dispatch pins the target UID on the immutable
+   Job template, mounts the target read-write and restores the exact resolved
+   ID. Reattachment rejects a different UID and projection requires the full
+   authorized snapshot ID.
+7. Waits for that exact Restore Job to become terminal and consumes its
+   bounded result. A successful result must match the authorized snapshot
+   ID before the orchestrator records the two restore milestones.
 
    ```text
    backup.restic.io/last-restore-snapshot=<full-snapshot-id>
    backup.restic.io/last-restore-completed-at=<timestamp>
    ```
 
-8. Clears `backup.restic.io/restore-snapshot` after successful readback of the
-   PVC update. The non-empty authorization was already consumed before Job
-   creation.
+8. Clears a matching `backup.restic.io/restore-snapshot` after successful
+   readback of the PVC update. Preserve any newer selection.
 9. Deletes the safely resolved terminal Restore Job and Pod before considering
    the PVC complete for the invocation.
 
@@ -602,11 +744,12 @@ A successful restore milestone is a valid local baseline for later normal
 backups. It does not claim that restore created a backup or that the restored
 snapshot was verified.
 
-A failed restore may have partially written the target. It is not
-automatically retried when the target is non-empty because any prior non-empty
-authorization has already been consumed. The operator must recreate or clean
-the PVC, or deliberately add the override again, before explicitly running
-restore-only mode again.
+A failed restore may have partially written the target. Never resize an
+application PVC or automatically retry an application restore, including
+when reconciling a failed Job. Require a new explicit invocation with fresh
+checks. Provision an adequately sized empty volume or arrange suitable
+expansion separately and confirm filesystem resize completion. A non-empty
+target requires fresh explicit authorization.
 
 ## 12. Stable NFS and credential infrastructure
 
@@ -688,7 +831,10 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 - Existing active inspection Jobs are observed under the same rule.
 - An inspection and the worker authorized by its result use one continuous
   capacity reservation. The slot transfers from inspection to worker without
-  briefly authorizing unrelated work between them.
+  briefly authorizing unrelated work between them. Keep that slot through
+  verification handoff, provisioning, continuation, projection and cleanup.
+  After restart, gate new dispatch on available capacity even if the original
+  failed worker has already terminated or the configured limit decreased.
 - The orchestrator fills every available slot, waits when undispatched items in
   the work set remain behind active Jobs, and reuses each slot after exact
   terminal result consumption, milestone projection, and required cleanup.
@@ -728,7 +874,13 @@ Installation gauges show coverage, distinct unhealthy PVCs and scan time.
 Only affected PVCs have series by namespace, claim and reason. In addition
 to stored failures, the exporter computes missing, invalid and overdue state
 from the CronJob schedule, effective time zone, intervals and completion grace.
-These derived conditions never become PVC state.
+These derived conditions never become PVC state. Validate both capacity
+markers independently and report their three bounded reasons through
+`restic_backup_problem`. Count each affected claim once. Expose the bound
+size of a successful larger target as `restic_backup_verified_capacity_bytes`
+only while its warning exists. Never put sizes or IDs in labels. Allow time
+for provisioning and both Jobs when setting completion grace. See the
+[error reference](ERRORS.md) for diagnosis and resolution.
 
 The application logs one concise per-PVC summary containing the independent
 component outcomes and exact current snapshot ID. It does not copy failure
@@ -753,6 +905,9 @@ messages, command output, or stack traces into Kubernetes annotations.
   policy through required ConfigMap keys and needs no NFS access or Restic
   credentials.
 - Resource names alone never authorize normal use or cleanup.
+- Validate frozen inputs against trusted installation configuration. Neither
+  warnings nor retry records can select arbitrary commands, paths, images or
+  resources. Never probe an application target by writing to it.
 
 ## 17. Required verification
 
@@ -767,6 +922,15 @@ Local tests must cover:
 - Temporary clone and verification PVC capacity precedence across snapshot
   restore size, bound PV capacity, and PVC status capacity, including refusal
   when no positive value exists.
+- Capacity parsing, numeric equivalence, addition and removal of overrides,
+  old and healthy milestones, mid-run edits, failed early checks, unchanged
+  fallback settings, disabled verification and overflow-safe retry sizing.
+- Restore JSON framing and filesystem corroboration, rejection of mixed and
+  ambiguous evidence, bounded termination messages and both capacity outcomes.
+- Same-snapshot continuation, changed tag IDs, restart at handoff and cleanup,
+  duplicate starts, lost evidence, worker limits and warning persistence
+  through exporter restart. Verify application preflight before consent,
+  incomplete resizing and no automatic retry after failure.
 - Abandoned candidate cleanup and explicit complete-parent selection.
 - Backup success with verification or maintenance failure.
 - Verification due, not due, success, and failure, including suppression and

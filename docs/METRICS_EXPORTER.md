@@ -13,7 +13,10 @@ the same deployed backup policy from a ConfigMap. A ServiceMonitor should be
 able to scrape a few installation-wide gauges and additional series only for
 PVCs with problems.
 
-**Keep each failure visible until a later backup of the same PVC succeeds
+The [error reference](ERRORS.md) explains the three capacity codes,
+15 ordinary failure reasons and seven conditions calculated at scan time.
+
+**Keep each ordinary failure visible until a later backup of the same PVC succeeds
 at every step due for that run.** This is the agreed recovery rule. A fresh
 snapshot alone is insufficient. A successful poll with nothing due cannot
 resolve a failure.
@@ -28,11 +31,12 @@ backup completes all required work for that PVC.
 ### Design boundary
 
 [DESIGN.md](DESIGN.md) sections 1, 4, 8.4–8.5, 10 and 15 describe a finite
-application and minimal PVC state. Update the design during implementation
-to document the agreed extension for unresolved failures. The optional server
-is a separate read-only process. Keep the CLI finite, diagnostics in logs
-and repository evidence in Restic. Preserve scheduling, retries, worker
-capacity, milestone meaning, restore safety and cleanup ownership.
+application and bounded PVC state, including the serial continuation
+and stricter recovery rules for [capacity warnings](#capacity-warnings).
+The optional server is a separate read-only process. Keep the CLI finite,
+diagnostics in logs and repository evidence in Restic. Preserve scheduling,
+retries, worker capacity, milestone meaning, restore safety and cleanup
+ownership.
 
 ## 1. Deploy two independent workloads
 
@@ -142,8 +146,11 @@ and never pass them through as metric labels.
 
 ### Classification rules
 
-- Classify failures at their source using typed outcomes. Never parse error
-  strings. Extend the [worker result](../internal/run/result.go) with a
+- Classify failures at their source using typed outcomes. The orchestrator
+  and exporter never parse error strings. Only the pinned [Restic subprocess
+  adapter](../internal/restic/restore.go) may recognize a target write failure
+  from strict restore JSON and corroborating filesystem evidence. The
+  [worker result](../internal/run/result.go) carries a
   validated indication of [repository setup failure](../internal/restic/worker.go)
   before `Backup.Attempted` becomes true. An unattempted backup alone cannot
   establish the cause. Preserve the termination message size limit.
@@ -160,8 +167,8 @@ and never pass them through as metric labels.
 
 Enable new failure recording in the monitoring-enabled CronJob template
 with an explicit flag. Continue maintaining an existing marker through
-recovery even if export is later switched off. Untouched installations need
-no monitoring writes. Enabling export cannot recreate past failures.
+recovery even if export is later switched off. Enabling export cannot
+recreate past failures.
 
 ### Write and clear rules
 
@@ -209,6 +216,33 @@ never clear the marker. Recovery can prove `backup-complete` without proving
 the later components. A distinct successful replacement in the same invocation
 can clear it even if the aggregate invocation still reports an earlier error.
 
+### Capacity warnings
+
+Keep capacity issues separate from `backup-problems`. The orchestrator
+maintains both capacity annotations regardless of monitoring. The exporter
+checks the override, warning structure, quantities, identities and allowed
+restore codes. Invalid data raises `invalid_state` alongside any independent
+reasons and freshness signals. The temporary `verification-retry` record
+does not provide metric labels or prove an outcome.
+
+| Reason | Evidence and resolution |
+| --- | --- |
+| `restore_target_enospc` | A verification warning without proved larger success, an explicit restore capacity problem with this code, or both. A retry can change the verification reason. Explicit recovery must succeed to clear the separate restore problem. |
+| `verification_larger_target_used` | The verification warning includes the actual larger bound size after independent verification and tag readback. The parent still reports the shortfall. |
+| `restore_target_undersized` | Preflight confirmed the bound application target is below its explicit minimum. Successful explicit recovery clears this target problem. |
+
+A first shortfall alone is provisional for `verification_failed`. Never
+add that generic code for an otherwise successful continuation or a second
+confirmed target exhaustion. A successful continuation cannot clear prior
+ordinary failures, since its first Job failed. Keep other failures such as
+provisioning, comparison, retention and cleanup independent. Both verification
+capacity reasons require a distinct later backup that verifies on its first attempt
+at the then-intended capacity, finishes all required work and cleanup and
+meets the guarded clear conditions in [the design](DESIGN.md#capacity-warnings).
+A backup without verification cannot clear them. Changing the override while
+a warning exists requests an early test on the next backup with verification
+enabled. This does not change the exporter's freshness formulas.
+
 ## 4. Scan and expose a small metric set
 
 Scan immediately and then at the configured interval. Use the existing
@@ -224,7 +258,7 @@ zeros. A malformed claim is an individual problem and must not hide other
 claims. Drop deleted or opted-out claims on the next complete scan. Opting
 out does not erase the marker. Re-enabling the same claim reveals it again.
 
-Use a dedicated Prometheus registry. All four families are gauges. Use
+Use a dedicated Prometheus registry. All five families are gauges. Use
 `backup_instance` for the configured installation and `pvc_namespace` for
 the source namespace to avoid collisions with scrape target labels.
 
@@ -234,6 +268,7 @@ the source namespace to avoid collisions with scrape target labels.
 | `restic_backup_unhealthy_pvcs` | Number of distinct PVCs with one or more problems |
 | `restic_backup_last_scan_timestamp_seconds` | Unix seconds of the last complete successful list and evaluation |
 | `restic_backup_problem` | One series of value 1 per affected PVC and reason, omitted when resolved |
+| `restic_backup_verified_capacity_bytes` | Bound bytes of a successful larger target while the verification warning exists, labeled by `backup_instance`, `pvc_namespace` and `pvc` only |
 
 For example, after verification fails on one of twelve PVCs, the endpoint
 would include these samples.
@@ -247,8 +282,9 @@ restic_backup_problem{backup_instance="demo",pvc_namespace="apps",pvc="data",rea
 
 Emit every unresolved reason on every scrape. Rebuild the set on each
 complete scan so resolved series disappear. Never label by run, snapshot,
-Job, Pod, UID, time or free-form error. A healthy installation has three
-application series regardless of PVC count.
+Job, Pod, UID, time, capacity or free-form error. A single PVC can report
+the same reason through two markers. Emit it once and count the PVC once.
+A healthy installation has three application series regardless of PVC count.
 
 ### Seven exporter-only conditions
 
@@ -262,8 +298,8 @@ successful backup.
 - Let `wake(t)` be the first scheduled poll **at or after** time `t` in the
   configured zone. Use a compatible cron parser and test exact boundaries.
   Let `B` be the backup interval and `G` the completion grace. Allow for
-  queueing and multiple worker waves when setting `G`. The worker deadline
-  does not bound the whole invocation.
+  queueing, provisioning, both serial verification attempts and multiple
+  worker waves when setting `G`. Each Job has its own deadline.
 - Emit `backup_overdue` after `wake(lastBackup + B) + G`. Use the canonical
   Restic snapshot timestamp already recorded on the PVC. For example, a
   02:05 snapshot with a daily 02:00 poll and a 24-hour interval first becomes
@@ -285,12 +321,13 @@ successful backup.
 ### Alert on the condition
 
 Use a stable alert identity across exporter Pod changes. For example, the
-following expression selects explicit failures. Evaluate missing and overdue
-reasons separately so an onboarding grace period cannot delay failure alerts.
+following expression selects failures, invalid state and capacity warnings.
+Evaluate missing and overdue reasons separately so an onboarding grace
+period cannot delay failure alerts.
 
 ```promql
 max by (backup_instance, pvc_namespace, pvc, reason) (
-  restic_backup_problem{reason=~".*_failed"}
+  restic_backup_problem{reason=~".*_failed|invalid_state|restore_target_enospc|restore_target_undersized|verification_larger_target_used"}
 ) == 1
 ```
 
@@ -307,7 +344,9 @@ distinguish a healthy installation from a missing exporter.
    repeated failures, no-op, restore, repository recovery, same-run replay,
    unrelated PVCs, cleanup failures and a later fully successful backup.
    Update success fixtures to include retention and the actual due flags.
-   Exercise all 15 stored codes and seven calculated conditions. Test
+   Exercise all 15 ordinary codes, three capacity codes and seven calculated
+   conditions. Verify the larger capacity gauge with a rounded-up binding,
+   restart, overlapping reasons and malformed markers. Test
    repository setup before backup, fallback precedence, deduplication and
    independent failures. Reject calculated conditions and arbitrary strings
    as stored reasons. Verify unknown input never becomes a metric label.

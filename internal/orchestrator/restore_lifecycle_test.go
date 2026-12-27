@@ -140,8 +140,8 @@ func TestRestoreCapacityIsRequiredBeforeAuthorizationButNotTerminalCleanup(t *te
 	o.config.MaxWorkers = 1
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if err := runCapturedWorkSet(ctx, o, "apps"); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err=%v, want deadline while inventory-only worker holds capacity", err)
+	if err := runCapturedWorkSet(ctx, o, "apps"); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v, want retained failure without another restore attempt", err)
 	}
 	updated := pvcForTest(t, client)
 	if updated.Annotations[run.AnnotationRestoreAllowNonEmpty] != "true" {
@@ -262,7 +262,7 @@ func TestRestoreLeavesBackupControlAnnotationsUntouched(t *testing.T) {
 	}
 }
 
-func TestRestoreReplacementAfterFailureRequiresFreshNonEmptyAuthorization(t *testing.T) {
+func TestReattachedFailedRestoreNeverDispatchesAReplacement(t *testing.T) {
 	pvc := enabledPVC("apps", "data")
 	id := testRunID(t, "0123456789abcdef")
 	failed, failedPod := workerFixture(t, resourceName("restore", "data", id), "data", run.OperationRestore, true, string(mustRestoreResult(t, false)))
@@ -275,12 +275,8 @@ func TestRestoreReplacementAfterFailureRequiresFreshNonEmptyAuthorization(t *tes
 	if err := runRestoreNamespace(t, o); err == nil {
 		t.Fatal("failed retained restore did not report an invocation failure")
 	}
-	worker, created := createdJob(t, client, "apps", resourceName("restore", "data", newRun))
-	if !created {
-		t.Fatal("replacement restore worker was not created")
-	}
-	if got := environmentValue(worker.Spec.Template.Spec.Containers[0].Env, "RESTIC_WORKER_ALLOW_NON_EMPTY"); got != "false" {
-		t.Fatalf("replacement allowed non-empty target=%q; worker could bypass its pre-Restic empty-target check", got)
+	if _, created := createdJob(t, client, "apps", resourceName("restore", "data", newRun)); created {
+		t.Fatal("replacement restore worker created during reconciliation")
 	}
 }
 

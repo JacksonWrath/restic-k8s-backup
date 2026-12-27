@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -806,6 +807,9 @@ func markPVCsBound(client *fake.Clientset) {
 	client.PrependReactor("create", "persistentvolumeclaims", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		claim := action.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim)
 		claim.Status.Phase = corev1.ClaimBound
+		claim.UID = types.UID("uid-" + claim.Name)
+		claim.Spec.VolumeName = "pv-" + claim.Name
+		claim.Status.Capacity = claim.Spec.Resources.Requests.DeepCopy()
 		return false, nil, nil
 	})
 }
@@ -813,6 +817,7 @@ func markPVCsBound(client *fake.Clientset) {
 func markSnapshotsReady(dynamic *dynamicfake.FakeDynamicClient) {
 	dynamic.PrependReactor("create", "volumesnapshots", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		snapshot := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured)
+		snapshot.SetUID(types.UID("uid-" + snapshot.GetName()))
 		if err := unstructured.SetNestedField(snapshot.Object, true, "status", "readyToUse"); err != nil {
 			return true, nil, err
 		}
