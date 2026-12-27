@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -516,4 +519,91 @@ func mustPolicy(t *testing.T, daily, weekly int) run.RetentionPolicy {
 		t.Fatal(err)
 	}
 	return policy
+}
+
+func TestOnlyOmittedUnixSocketsAreExempt(t *testing.T) {
+	for _, cause := range []error{unix.EIO, unix.EACCES, unix.ELOOP, unix.ENOTDIR} {
+		if omittedSocket(os.ModeSocket, &os.PathError{Op: "lstat", Err: cause}) {
+			t.Fatalf("treated %v as socket absence", cause)
+		}
+	}
+	// Keep the path below the Unix-domain address limit on macOS.
+	source, err := os.MkdirTemp("", "sock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(source) })
+	target := t.TempDir()
+	socket := filepath.Join(source, "endpoint")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{source, target} {
+		for _, name := range []string{"ordinary.sock", "ipc-socket"} {
+			if err := os.WriteFile(filepath.Join(root, name), []byte("same"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := unix.Mkfifo(filepath.Join(root, "queue"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("endpoint", filepath.Join(root, "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := compareTree(source, target); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ path, change, want string }{
+		{"endpoint", "file", "type mismatch"},
+		{"extra", "file", "unexpected restored path"},
+		{"ordinary.sock", "remove", "missing"},
+		{"ipc-socket", "remove", "missing"},
+		{"ipc-socket", "file", "content mismatch"},
+		{"queue", "remove", "missing"},
+		{"queue", "file", "type mismatch"},
+		{"link", "remove", "missing"},
+		{"link", "link", "symlink target mismatch"},
+	} {
+		t.Run(test.path+"-"+test.change, func(t *testing.T) {
+			path := filepath.Join(target, test.path)
+			save := filepath.Join(t.TempDir(), "save")
+			if err := os.Rename(path, save); err == nil {
+				defer func() {
+					if err := os.Rename(save, path); err != nil {
+						t.Fatal(err)
+					}
+				}()
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			switch test.change {
+			case "file":
+				if err := os.WriteFile(path, []byte("diff"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(path)
+			case "link":
+				if err := os.Symlink("changed", path); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(path)
+			}
+			if err := compareTree(source, target); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("compareTree returned %v, want %q", err, test.want)
+			}
+		})
+	}
+	link := filepath.Join(target, "link")
+	absent := filepath.Join(target, "missing")
+	for _, pair := range [][2]string{{absent, link}, {link, absent}, {absent, absent}} {
+		if err := compareSymlinks(pair[0], pair[1], "link"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("lost readlink error: %v", err)
+		}
+	}
 }

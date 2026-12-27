@@ -158,10 +158,16 @@ stored label, but the kernel can label the directory Restic creates on the
 target and deny removal of that label. Other attributes retain Restic's
 normal handling.
 
-Verification requires a successful restore and compares paths, entry types,
-symlink targets and all regular file bytes, including `lost+found` contents.
-`verified` does not certify extended attributes, SELinux labels or physical
-block allocation.
+After a successful restore, verification independently walks the clone and
+the restored tree in both directions. It checks paths, entry types, symlink
+text and every regular file's bytes, including `lost+found` contents. Restic
+omits Unix sockets. The verifier counts an omission in `omitted_unix_sockets`
+only when the source inode is a socket and the target lookup reports absence.
+A present entry must match the source type. A missing FIFO, symlink or
+regular file fails verification, even if its name ends in `.sock`.
+Unexpected entries and I/O errors also fail.
+`verified` does not certify ownership, permissions, timestamps, hard link
+identity, device numbers, extended attributes, SELinux labels or allocation.
 
 Verification failure leaves the backup milestone intact but does not add the
 `verified` tag or timestamp; it also skips retention and prune for that run.

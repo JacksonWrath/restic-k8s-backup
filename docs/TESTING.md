@@ -29,6 +29,11 @@ also checks restore safety, one-shot annotations, Kubernetes ownership, NFS
 validation, managed cleanup, and the order in which snapshot, PV, and PVC
 capacity determine temporary PVC size.
 
+The comparison tests bind a Unix socket and retain its inode after close.
+They reject missing regular files and FIFOs, socket substitutions, changed
+bytes or link text, failed lookups and symlink reads, and extra target
+paths. Socket binding must be allowed in the test's temporary directory.
+
 ### Orchestrator behavior
 
 - A single invocation creates or reattaches an inspection, waits for its exact
@@ -98,6 +103,12 @@ hole between data bytes make a dense restore too large. The backup worker
 must verify the tree and finish maintenance. A separate restore worker
 recovers the final full ID onto a fresh target. The test checks the restored
 ID and compares the tree, including a symlink and a file under `lost+found`.
+
+`TestRealResticSocketAndHardLinks` binds and closes a Unix socket in the
+worker image before backup. It requires one counted omission alongside a
+FIFO, dangling links, an empty file, regular `ipc-socket` and `ordinary.sock`
+paths, hard links and `lost+found` contents. It checks shared inode identity,
+mode and modification time.
 
 `TestRealResticVerificationFailureDiagnostics` checks both a
 read-only mount and nonzero data exceeding the target limit. The filesystem

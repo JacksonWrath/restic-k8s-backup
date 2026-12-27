@@ -521,8 +521,13 @@ func compareRestoredTree(clonePath, verificationPath string) error {
 	return compareTree(clonePath, verificationPath)
 }
 
+func omittedSocket(source os.FileMode, lookupErr error) bool {
+	return source&os.ModeSocket != 0 && errors.Is(lookupErr, os.ErrNotExist)
+}
+
 func compareTree(expectedRoot, actualRoot string) error {
 	var comparer fileComparer
+	var omittedSockets int
 	if err := filepath.WalkDir(expectedRoot, func(expectedPath string, expectedEntry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -531,14 +536,21 @@ func compareTree(expectedRoot, actualRoot string) error {
 		if err != nil {
 			return err
 		}
-		actualPath := filepath.Join(actualRoot, relative)
-		actualInfo, err := os.Lstat(actualPath)
-		if err != nil {
-			return fmt.Errorf("missing %s: %w", relative, err)
-		}
 		expectedInfo, err := expectedEntry.Info()
 		if err != nil {
 			return err
+		}
+		actualPath := filepath.Join(actualRoot, relative)
+		actualInfo, err := os.Lstat(actualPath)
+		if err != nil {
+			if omittedSocket(expectedInfo.Mode(), err) {
+				omittedSockets++
+				return nil
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("missing %s: %w", relative, err)
+			}
+			return fmt.Errorf("inspect restored path %s: %w", relative, err)
 		}
 		if expectedInfo.Mode().Type() != actualInfo.Mode().Type() {
 			return fmt.Errorf("type mismatch at %s", relative)
@@ -564,17 +576,13 @@ func compareTree(expectedRoot, actualRoot string) error {
 			}
 		}
 		if expectedInfo.Mode()&os.ModeSymlink != 0 {
-			expected, _ := os.Readlink(expectedPath)
-			actual, _ := os.Readlink(actualPath)
-			if expected != actual {
-				return fmt.Errorf("symlink target mismatch at %s", relative)
-			}
+			return compareSymlinks(expectedPath, actualPath, relative)
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	return filepath.WalkDir(actualRoot, func(actualPath string, actualEntry os.DirEntry, walkErr error) error {
+	if err := filepath.WalkDir(actualRoot, func(actualPath string, actualEntry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -583,10 +591,32 @@ func compareTree(expectedRoot, actualRoot string) error {
 			return err
 		}
 		if _, err := os.Lstat(filepath.Join(expectedRoot, relative)); err != nil {
-			return fmt.Errorf("unexpected restored path %s", relative)
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("unexpected restored path %s: %w", relative, err)
+			}
+			return fmt.Errorf("inspect source path %s: %w", relative, err)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	slog.Info("restored tree compared", "omitted_unix_sockets", omittedSockets)
+	return nil
+}
+
+func compareSymlinks(expectedPath, actualPath, relative string) error {
+	expected, err := os.Readlink(expectedPath)
+	if err != nil {
+		return fmt.Errorf("read source symlink %s: %w", relative, err)
+	}
+	actual, err := os.Readlink(actualPath)
+	if err != nil {
+		return fmt.Errorf("read restored symlink %s: %w", relative, err)
+	}
+	if expected != actual {
+		return fmt.Errorf("symlink target mismatch at %s", relative)
+	}
+	return nil
 }
 
 // A tree walk compares one file pair at a time, so it can reuse both buffers.

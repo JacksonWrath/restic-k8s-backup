@@ -119,7 +119,7 @@ func TestRealResticSparseVerificationAndRecovery(t *testing.T) {
 		test "$(stat -c %s /source/data)" -eq $((58 * 1024 * 1024))
 		test "$(stat -c %s /source/gap)" -eq $((32 * 1024 * 1024 + 3))
 	`
-	volume, snapshotID := testVerificationWorker(t, "size=64m", fixture, "")
+	volume, snapshotID, _ := testVerificationWorker(t, "64m", "size=64m", fixture, "", "")
 
 	// Recover the final ID in a separate worker with a fresh target. Recreate
 	// the source fixture only as the reference for the byte comparison.
@@ -151,23 +151,23 @@ func TestRealResticSparseVerificationAndRecovery(t *testing.T) {
 func TestRealResticVerificationFailureDiagnostics(t *testing.T) {
 	t.Run("read-only", func(t *testing.T) {
 		// An empty read-only mount passes target cleanup, then fails inside Restic.
-		testVerificationWorker(t, "ro", "echo sample > /source/payload", "read-only file system")
+		testVerificationWorker(t, "64m", "ro", "echo sample > /source/payload", "", "read-only file system")
 	})
 	t.Run("out of space", func(t *testing.T) {
 		// The payload has no zero ranges that sparse writes could omit.
-		testVerificationWorker(t, "size=1m", `
+		testVerificationWorker(t, "64m", "size=1m", `
 			dd if=/dev/zero bs=1M count=2 status=none | tr '\000' a > /source/data
-		`, "no space left on device")
+		`, "", "no space left on device")
 	})
 }
 
-func testVerificationWorker(t *testing.T, mountOptions, fixture, wantError string) (dockerVolume, string) {
+func testVerificationWorker(t *testing.T, sourceSize, mountOptions, fixture, check, wantError string) (dockerVolume, string, string) {
 	t.Helper()
 	image := requiredIntegrationImage(t)
 	volume := newDockerVolume(t, image)
 	ref := workerRepository(t)
 	id := workerRun(t, "20260804t020304.000000000z-2222222222222222")
-	cmd := exec.Command("docker", "run", "--rm", "--tmpfs", "/source:size=64m", "--tmpfs", "/verify:"+mountOptions,
+	cmd := exec.Command("docker", "run", "--rm", "--network", "none", "--tmpfs", "/source:size="+sourceSize, "--tmpfs", "/verify:"+mountOptions,
 		"-v", volume.name+":/repository", "--entrypoint", "/bin/sh",
 		"-e", "RESTIC_PASSWORD=integration-password",
 		"-e", "RESTIC_WORKER_REPOSITORY=homelab/apps/data",
@@ -178,6 +178,7 @@ func testVerificationWorker(t *testing.T, mountOptions, fixture, wantError strin
 			touch /dev/termination-log
 			status=0
 			backup-orchestrator backup || status=$?
+			`+check+`
 			cat /dev/termination-log
 			exit "$status"
 		`)
@@ -193,6 +194,7 @@ func testVerificationWorker(t *testing.T, mountOptions, fixture, wantError strin
 		t.Fatalf("decode worker result: %v; logs: %s", err, logs.String())
 	}
 	if !result.Backup.Succeeded || !result.Verification.Attempted || result.Verification.Succeeded != success ||
+		(result.VerificationCompletedAt != "") != success ||
 		result.Retention.Attempted != success || result.Retention.Succeeded != success ||
 		result.Prune.Attempted != success || result.Prune.Succeeded != success {
 		t.Fatalf("unexpected verification result: %+v", result)
@@ -216,10 +218,11 @@ func testVerificationWorker(t *testing.T, mountOptions, fixture, wantError strin
 		t.Fatal(err)
 	}
 	tags, err := repository.ValidateProjectOwnedSnapshot(snapshot, ref)
-	if err != nil || snapshot.ID != result.BackupSnapshotID || !tags.BackupComplete || tags.Verified != success {
+	if err != nil || snapshot.ID != result.BackupSnapshotID || !tags.BackupComplete || tags.Verified != success ||
+		tags.RunID != id || timestamp(snapshot.Time) != result.BackupCompletedAt {
 		t.Fatalf("snapshot = %+v, %v; want completed ID %s, verified=%t", snapshot, err, result.BackupSnapshotID, success)
 	}
-	return volume, snapshot.ID
+	return volume, snapshot.ID, logs.String()
 }
 
 func TestRealResticExitThree(t *testing.T) {
@@ -500,4 +503,44 @@ func requiredIntegrationImage(t *testing.T) string {
 		t.Fatal("RESTIC_INTEGRATION_IMAGE is required; run make restic-integration")
 	}
 	return image
+}
+
+func TestRealResticSocketAndHardLinks(t *testing.T) {
+	const setup = `
+		mkdir -p /source/nested /source/lost+found
+		ln -s /source/bound /dev/log
+		busybox syslogd -n -O /dev/null &
+		pid=$!
+		for i in $(seq 1 100); do test -S /source/bound && break; sleep 0.02; done
+		ln /source/bound /source/nested/endpoint
+		kill "$pid"
+		wait "$pid" || true
+		rm -f /source/bound
+		test -S /source/nested/endpoint
+		mkfifo /source/pipe
+		ln -s absent /source/dangling
+		ln -s nested/endpoint /source/to-socket
+		echo saved > /source/lost+found/item
+		echo regular > /source/ipc-socket
+		touch /source/empty
+		echo sample > /source/nested/data
+		ln /source/nested/data /source/ordinary.sock
+		chmod 0640 /source/nested/data
+		touch -t 202001020304.05 /source/nested/data
+	`
+	const check = `
+		test ! -e /verify/nested/endpoint
+		test -p /verify/pipe
+		test -f /verify/empty
+		test "$(readlink /verify/dangling)" = absent
+		test "$(readlink /verify/to-socket)" = nested/endpoint
+		test "$(stat -c %i /verify/ordinary.sock)" = "$(stat -c %i /verify/nested/data)"
+		test "$(stat -c '%a:%Y' /verify/nested/data)" = "$(stat -c '%a:%Y' /source/nested/data)"
+		test "$(cat /verify/ipc-socket)" = regular
+		test "$(cat /verify/lost+found/item)" = saved
+	`
+	_, _, logs := testVerificationWorker(t, "8m", "size=8m", setup, check, "")
+	if !strings.Contains(logs, "omitted_unix_sockets=1") {
+		t.Fatalf("expected one socket omission: %s", logs)
+	}
 }

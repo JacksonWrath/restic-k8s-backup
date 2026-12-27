@@ -376,6 +376,11 @@ The worker:
     snapshot ID and completion time plus separate verification, retention, and
     prune outcomes.
 
+The clone remains an independent reference for verification. The comparison
+allows an absent entry only for a source Unix socket omitted by Restic. It
+counts those omissions and still rejects lookup errors, type changes and
+extra paths.
+
 The worker uses Restic's locking. No additional repository writer protocol is
 needed because a repository has one live cluster writer and one serial worker.
 
