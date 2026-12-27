@@ -148,6 +148,21 @@ serial worker then:
    policy; and
 7. runs prune only when due.
 
+Backups include `lost+found` and its contents. Restic captures extended
+attributes normally, including readable SELinux labels. Verification and
+restore-only recovery always restore `<full-snapshot-id>:/source` with
+`--sparse --exclude-xattr security.selinux`. Sparse writes let Restic leave
+some zero ranges unallocated. The filter prevents Restic from setting or
+removing SELinux labels. For example, the original `lost+found` may have no
+stored label, but the kernel can label the directory Restic creates on the
+target and deny removal of that label. Other attributes retain Restic's
+normal handling.
+
+Verification requires a successful restore and compares paths, entry types,
+symlink targets and all regular file bytes, including `lost+found` contents.
+`verified` does not certify extended attributes, SELinux labels or physical
+block allocation.
+
 Verification failure leaves the backup milestone intact but does not add the
 `verified` tag or timestamp; it also skips retention and prune for that run.
 Retention or prune failure never revokes a completed backup, although the
@@ -179,6 +194,15 @@ A failed restore with empty stderr uses stdout. Long messages keep the
 beginning and end. File paths can appear in these logs. Diagnostic text
 stays out of PVC annotations and metric labels.
 
+For `no space left on device` under `/verify`, capture the snapshot restore
+size, both PVC requests and bound capacities before cleanup. In the worker,
+check `df -k /source /verify` and `df -i /source /verify`. Compare logical
+sizes with allocated blocks on both mounts (for example, `stat -c '%s %b %B'`
+on a large file gives bytes, blocks and bytes per block). Sparse restore
+cannot reproduce every hole. Filesystem overhead, inode limits, quotas and
+storage backend limits can also reduce usable capacity. Any restore error
+still fails verification.
+
 ## Restore-only recovery workflow
 
 Use restore-only mode to establish a baseline after recreating a cluster or to
@@ -207,6 +231,11 @@ roll back a named snapshot:
 The optional snapshot override is cleared after a successful restore. A failed
 restore can have written partial data; recreate or clean the PVC before trying
 again unless a deliberate fresh non-empty authorization is supplied.
+
+Both empty-target restores and authorized overwrites leave SELinux labeling
+to the destination. Check any workload-specific labels before restarting the
+workload. Allow room for data that Restic cannot restore sparsely, especially
+when updating existing files. Only an authorized overwrite adds `--delete`.
 
 ## Explicit managed-resource cleanup
 

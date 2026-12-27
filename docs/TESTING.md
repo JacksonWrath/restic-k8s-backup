@@ -92,10 +92,42 @@ explicit parent selection, abandoned-candidate forgetting, retention filtering,
 exact restore selection, content/tree comparison, and read-only repository
 inspection.
 
-`TestRealResticVerificationFailureDiagnostics` runs the backup worker with
-an empty, read-only verification mount. It checks that Restic's filesystem
-error reaches both the worker log and the structured termination result,
-the backup still succeeds, and retention and prune stay skipped.
+`TestRealResticSparseVerificationAndRecovery` limits the source, verification
+and recovery filesystems to 64 MiB each. A 58 MiB nonzero file and a 32 MiB
+hole between data bytes make a dense restore too large. The backup worker
+must verify the tree and finish maintenance. A separate restore worker
+recovers the final full ID onto a fresh target. The test checks the restored
+ID and compares the tree, including a symlink and a file under `lost+found`.
+
+`TestRealResticVerificationFailureDiagnostics` checks both a
+read-only mount and nonzero data exceeding the target limit. The filesystem
+error must reach the worker log and termination result, the backup must
+survive, and retention and prune must stay skipped. Both tests independently
+read back the run's final snapshot ID and tags.
+
+### SELinux regression check
+
+The argument tests require the same sparse and SELinux options for verification,
+empty-target recovery and authorized overwrite. Only the last adds `--delete`.
+To exercise the kernel denial, use an isolated Linux guest with SELinux
+enforcing and disposable ext4 filesystems. Docker mounts on a host without
+SELinux cannot establish this behavior.
+
+1. Keep the source's filesystem-created `lost+found`. Add a payload, a
+   symlink and a directory with a `user.*` attribute. Mount the source
+   read-only, run a backup with verification due and record the final full ID.
+2. Inspect `restic cat tree "$id:/source"`. Check that `lost+found` has no
+   stored `security.selinux` attribute and that the unrelated attribute is
+   present on its own entry. A displayed security context alone does not
+   establish which attributes were stored.
+3. Use a fresh empty target where the kernel labels new directories. Ensure
+   Restic creates `lost+found` itself. An unfiltered Restic 0.18.1 restore of
+   `"$id:/source"` should exit 1 with `xattr.LRemove` denied for
+   `security.selinux`. A successful control leaves the denial untested.
+4. Run the restore worker with the same full ID on another empty filesystem.
+   Require success and check the reported ID. On both the verification and
+   recovery mounts, check the destination label, unrelated attribute, payload
+   and symlink. Require successful comparison and both snapshot tags.
 
 ## Deployment rendering
 

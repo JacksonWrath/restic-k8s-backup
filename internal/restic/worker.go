@@ -335,7 +335,7 @@ func (worker Worker) RunRestore(ctx context.Context, input RestoreInput) (result
 	}
 	slog.Info("restore target validated", "cluster", input.Repository.ClusterName, "namespace", input.Repository.Namespace, "pvc", input.Repository.PVC, "run_id", input.RunID, "non_empty_authorized", input.AllowNonEmpty)
 	result.Restore.Attempted = true
-	arguments := []string{"-r", repositoryPath, "restore", snapshotSubpath(input.SnapshotID, BackupSourcePath), "--target", input.TargetPath}
+	arguments := restoreArguments(repositoryPath, input.SnapshotID, BackupSourcePath, input.TargetPath)
 	if input.AllowNonEmpty {
 		arguments = append(arguments, "--delete")
 	}
@@ -389,8 +389,15 @@ func (worker Worker) restoreVerification(ctx context.Context, repositoryPath, sn
 	if err := clearDirectoryContents(verificationPath); err != nil {
 		return fmt.Errorf("clear verification target contents: %w", err)
 	}
-	_, err := worker.command().Run(ctx, "-r", repositoryPath, "restore", snapshotSubpath(snapshotID, clonePath), "--target", verificationPath)
+	_, err := worker.command().Run(ctx, restoreArguments(repositoryPath, snapshotID, clonePath, verificationPath)...)
 	return err
+}
+
+// Both restores can exceed the original volume's capacity if holes expand.
+// Leave SELinux labels under the destination's control, including on new entries.
+func restoreArguments(repositoryPath, snapshotID, sourcePath, targetPath string) []string {
+	return []string{"-r", repositoryPath, "restore", snapshotID + ":" + sourcePath,
+		"--target", targetPath, "--sparse", "--exclude-xattr", "security.selinux"}
 }
 
 func (worker Worker) command() Command {
@@ -454,8 +461,6 @@ func diagnosticText(text string, limit int) string {
 	half := (limit - len(omitted)) / 2
 	return strings.ToValidUTF8(message[:half]+omitted+message[len(message)-half:], "")
 }
-
-func snapshotSubpath(snapshotID, path string) string { return snapshotID + ":" + path }
 
 // clearDirectoryContents preserves the Kubernetes PVC mountpoint itself. A
 // mounted root must never be removed or recreated by a worker.

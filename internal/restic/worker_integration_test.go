@@ -40,7 +40,7 @@ func TestRealResticWorkers(t *testing.T) {
 	if firstComplete.Time.IsZero() {
 		t.Fatal("completed snapshot has no exact Restic time")
 	}
-	restic.run(t, ctx, "-r", "/work/repository", "restore", firstComplete.ID+":/work/clone", "--target", "/work/verify")
+	restic.run(t, ctx, restoreArguments("/work/repository", firstComplete.ID, "/work/clone", "/work/verify")...)
 	restic.shell(t, ctx, "diff -r /work/clone /work/verify")
 	firstVerified := restic.tag(t, ctx, ref, firstRun, firstComplete.ID, repository.VerifiedTag)
 	if firstVerified.ID == firstComplete.ID {
@@ -101,42 +101,125 @@ func TestRealResticWorkers(t *testing.T) {
 
 	restic.run(t, ctx, "-r", "/work/repository", "prune")
 	restic.shell(t, ctx, "mkdir -p /work/restored; printf stale > /work/restored/unrelated.txt")
-	restic.run(t, ctx, "-r", "/work/repository", "restore", secondComplete.ID+":/work/clone", "--target", "/work/restored", "--delete")
+	restore := restoreArguments("/work/repository", secondComplete.ID, "/work/clone", "/work/restored")
+	restic.run(t, ctx, append(restore, "--delete")...)
 	restic.shell(t, ctx, "test ! -e /work/restored/unrelated.txt; diff -r /work/clone /work/restored")
 }
 
-func TestRealResticVerificationFailureDiagnostics(t *testing.T) {
-	// An empty read-only mount passes target cleanup, then fails inside Restic.
-	cmd := exec.Command("docker", "run", "--rm", "--tmpfs", "/verify:ro", "--entrypoint", "/bin/sh",
+func TestRealResticSparseVerificationAndRecovery(t *testing.T) {
+	// The same 64 MiB limit fits the source and its sparse restore. Writing
+	// out the hole would need 90 MiB. Nonzero data bounds both ends of it.
+	const fixture = `
+		mkdir /source/lost+found
+		echo rescued > /source/lost+found/item
+		ln -s lost+found/item /source/link
+		dd if=/dev/zero bs=1M count=58 status=none | tr '\000' a > /source/data
+		printf start > /source/gap
+		printf end | dd of=/source/gap bs=1 seek=33554432 conv=notrunc status=none
+		test "$(stat -c %s /source/data)" -eq $((58 * 1024 * 1024))
+		test "$(stat -c %s /source/gap)" -eq $((32 * 1024 * 1024 + 3))
+	`
+	volume, snapshotID := testVerificationWorker(t, "size=64m", fixture, "")
+
+	// Recover the final ID in a separate worker with a fresh target. Recreate
+	// the source fixture only as the reference for the byte comparison.
+	cmd := exec.Command("docker", "run", "--rm", "--tmpfs", "/source:size=64m", "--tmpfs", "/target:size=64m",
+		"-v", volume.name+":/repository", "--entrypoint", "/bin/sh",
 		"-e", "RESTIC_PASSWORD=integration-password",
-		"-e", "RESTIC_WORKER_REPOSITORY=home/apps/data",
-		"-e", "RESTIC_WORKER_RUN_ID=20260804t020304.000000000z-2222222222222222",
-		"-e", "RESTIC_WORKER_KEEP_DAILY=7", "-e", "RESTIC_WORKER_KEEP_WEEKLY=4",
-		"-e", "RESTIC_WORKER_INITIALIZE=true", "-e", "RESTIC_WORKER_VERIFY=true", "-e", "RESTIC_WORKER_PRUNE=true",
-		requiredIntegrationImage(t), "-ec", `
-			mkdir -p /source /repository
-			echo sample > /source/payload
+		"-e", "RESTIC_WORKER_REPOSITORY=homelab/apps/data",
+		"-e", "RESTIC_WORKER_RUN_ID=20260804t030405.000000000z-3333333333333333",
+		"-e", "RESTIC_WORKER_SNAPSHOT="+snapshotID, "-e", "RESTIC_WORKER_ALLOW_NON_EMPTY=false",
+		volume.image, "-ec", fixture+`
 			touch /dev/termination-log
-			backup-orchestrator backup || { cat /dev/termination-log; exit 1; }
+			backup-orchestrator restore
+			diff -r /source /target
+			test "$(readlink /target/link)" = lost+found/item
+			cat /dev/termination-log
 		`)
 	var logs bytes.Buffer
 	cmd.Stderr = &logs
 	message, err := cmd.Output()
-	if err == nil {
-		t.Fatal("verification on a read-only mount succeeded")
+	if err != nil {
+		t.Fatalf("recover sparse snapshot: %v: %s %s", err, logs.String(), message)
+	}
+	result, err := run.Decode(message)
+	if err != nil || !result.Restore.Succeeded || result.RestoreSnapshotID != snapshotID {
+		t.Fatalf("recovery result = %+v, %v; want restored ID %s", result, err, snapshotID)
+	}
+}
+
+func TestRealResticVerificationFailureDiagnostics(t *testing.T) {
+	t.Run("read-only", func(t *testing.T) {
+		// An empty read-only mount passes target cleanup, then fails inside Restic.
+		testVerificationWorker(t, "ro", "echo sample > /source/payload", "read-only file system")
+	})
+	t.Run("out of space", func(t *testing.T) {
+		// The payload has no zero ranges that sparse writes could omit.
+		testVerificationWorker(t, "size=1m", `
+			dd if=/dev/zero bs=1M count=2 status=none | tr '\000' a > /source/data
+		`, "no space left on device")
+	})
+}
+
+func testVerificationWorker(t *testing.T, mountOptions, fixture, wantError string) (dockerVolume, string) {
+	t.Helper()
+	image := requiredIntegrationImage(t)
+	volume := newDockerVolume(t, image)
+	ref := workerRepository(t)
+	id := workerRun(t, "20260804t020304.000000000z-2222222222222222")
+	cmd := exec.Command("docker", "run", "--rm", "--tmpfs", "/source:size=64m", "--tmpfs", "/verify:"+mountOptions,
+		"-v", volume.name+":/repository", "--entrypoint", "/bin/sh",
+		"-e", "RESTIC_PASSWORD=integration-password",
+		"-e", "RESTIC_WORKER_REPOSITORY=homelab/apps/data",
+		"-e", "RESTIC_WORKER_RUN_ID="+string(id),
+		"-e", "RESTIC_WORKER_KEEP_DAILY=7", "-e", "RESTIC_WORKER_KEEP_WEEKLY=4",
+		"-e", "RESTIC_WORKER_INITIALIZE=true", "-e", "RESTIC_WORKER_VERIFY=true", "-e", "RESTIC_WORKER_PRUNE=true",
+		image, "-ec", fixture+`
+			touch /dev/termination-log
+			status=0
+			backup-orchestrator backup || status=$?
+			cat /dev/termination-log
+			exit "$status"
+		`)
+	var logs bytes.Buffer
+	cmd.Stderr = &logs
+	message, err := cmd.Output()
+	success := wantError == ""
+	if (err == nil) != success {
+		t.Fatalf("worker exit: %v, want success=%t; logs: %s", err, success, logs.String())
 	}
 	result, err := run.Decode(message)
 	if err != nil {
 		t.Fatalf("decode worker result: %v; logs: %s", err, logs.String())
 	}
-	if !result.Backup.Succeeded || !result.Verification.Attempted || result.Verification.Succeeded || result.Retention.Attempted || result.Prune.Attempted {
-		t.Fatalf("unexpected verification failure result: %+v", result)
+	if !result.Backup.Succeeded || !result.Verification.Attempted || result.Verification.Succeeded != success ||
+		result.Retention.Attempted != success || result.Retention.Succeeded != success ||
+		result.Prune.Attempted != success || result.Prune.Succeeded != success {
+		t.Fatalf("unexpected verification result: %+v", result)
 	}
-	for _, want := range []string{"restore exact snapshot for verification", "restic restore: exit status 1", "read-only file system"} {
-		if !strings.Contains(logs.String(), want) || !strings.Contains(result.Error, want) {
-			t.Errorf("missing %q in worker logs %q or result error %q", want, logs.String(), result.Error)
+	if !success {
+		for _, want := range []string{"restore exact snapshot for verification", "restic restore: exit status 1", wantError} {
+			if !strings.Contains(logs.String(), want) || !strings.Contains(result.Error, want) {
+				t.Errorf("missing %q in worker logs %q or result error %q", want, logs.String(), result.Error)
+			}
 		}
 	}
+
+	// Independently check the final snapshot, including after a failed restore.
+	output := volume.run(t, context.Background(), "-r", "/work/homelab/apps/data", "snapshots", "--json")
+	var snapshots []repository.Snapshot
+	if err := json.Unmarshal(output, &snapshots); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := repository.FindSnapshotByRun(snapshots, ref, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags, err := repository.ValidateProjectOwnedSnapshot(snapshot, ref)
+	if err != nil || snapshot.ID != result.BackupSnapshotID || !tags.BackupComplete || tags.Verified != success {
+		t.Fatalf("snapshot = %+v, %v; want completed ID %s, verified=%t", snapshot, err, result.BackupSnapshotID, success)
+	}
+	return volume, snapshot.ID
 }
 
 func TestRealResticExitThree(t *testing.T) {

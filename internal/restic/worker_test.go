@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -249,8 +250,25 @@ func TestRestoreVerificationPreservesMountedRootAndClearsChildren(t *testing.T) 
 		t.Fatalf("stale verification child remains: %v", err)
 	}
 	restore := fake.callContaining("restore")
-	if !contains(restore, id+":"+BackupSourcePath) || !containsArguments(restore, "--target", verificationRoot) {
-		t.Fatalf("verification restore arguments = %q, want exact source subpath and mounted root target", restore)
+	want := []string{"-r", "/repository", "restore", id + ":/source", "--target", verificationRoot, "--sparse", "--exclude-xattr", "security.selinux"}
+	if !slices.Equal(restore, want) {
+		t.Fatalf("verification restore arguments = %q, want %q", restore, want)
+	}
+}
+
+func TestVerificationRejectsMissingLostFoundContents(t *testing.T) {
+	t.Parallel()
+	clone, restored := t.TempDir(), t.TempDir()
+	for _, root := range []string{clone, restored} {
+		if err := os.Mkdir(filepath.Join(root, "lost+found"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(clone, "lost+found", "payload"), []byte("saved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := compareRestoredTree(clone, restored); err == nil || !strings.Contains(err.Error(), "missing lost+found/payload") {
+		t.Fatalf("compareRestoredTree() = %v, want missing lost+found payload", err)
 	}
 }
 
@@ -355,21 +373,26 @@ func TestRestoreTargetSafetyAndAuthorizedDelete(t *testing.T) {
 	ref := workerRepository(t)
 	runID := workerRun(t, "20260804t020304.000000000z-2222222222222222")
 	snapshotID := strings.Repeat("d", 64)
-	target := t.TempDir()
-	if err := os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fake := &scriptedCommand{}
-	var termination bytes.Buffer
-	result, err := (Worker{Restic: fake, TerminationLog: &termination}).RunRestore(context.Background(), RestoreInput{
-		Repository: ref, MountRoot: "/mnt/restic", TargetPath: target, RunID: runID, SnapshotID: snapshotID, AllowNonEmpty: true,
-	})
-	if err != nil || !result.Restore.Succeeded {
-		t.Fatalf("authorized RunRestore() = %#v, %v", result, err)
-	}
-	restore := fake.callContaining("restore")
-	if !contains(restore, snapshotID+":"+BackupSourcePath) || !contains(restore, "--delete") || !containsArguments(restore, "--target", target) {
-		t.Fatalf("authorized restore arguments = %q, want exact source subpath, target, and --delete", restore)
+	for _, allowNonEmpty := range []bool{false, true} {
+		target := t.TempDir()
+		want := []string{"-r", "/mnt/restic/homelab/apps/data", "restore", snapshotID + ":/source", "--target", target, "--sparse", "--exclude-xattr", "security.selinux"}
+		if allowNonEmpty {
+			if err := os.WriteFile(filepath.Join(target, "old.txt"), []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, "--delete")
+		}
+		fake := &scriptedCommand{}
+		var termination bytes.Buffer
+		result, err := (Worker{Restic: fake, TerminationLog: &termination}).RunRestore(context.Background(), RestoreInput{
+			Repository: ref, MountRoot: "/mnt/restic", TargetPath: target, RunID: runID, SnapshotID: snapshotID, AllowNonEmpty: allowNonEmpty,
+		})
+		if err != nil || !result.Restore.Succeeded {
+			t.Fatalf("RunRestore() = %#v, %v", result, err)
+		}
+		if restore := fake.callContaining("restore"); !slices.Equal(restore, want) {
+			t.Fatalf("recovery arguments = %q, want %q", restore, want)
+		}
 	}
 }
 
