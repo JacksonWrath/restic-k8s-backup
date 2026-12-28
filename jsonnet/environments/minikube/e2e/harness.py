@@ -1,4 +1,4 @@
-"""CLI boundary: parse and validate before later tasks may mutate a profile."""
+"""Dispatch Minikube infrastructure checks and product scenarios."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .scenarios import run_complete_suite, run_infrastructure_smoke, run_scenari
 
 def main(argv: Sequence[str]) -> int:
     try:
-        # Both validations precede dispatch. E0 dispatches only explicit failures.
+        # Validate the profile and command before any operation can recreate the profile.
         config = HarnessConfig.from_environ()
         invocation = parse_invocation(argv)
         if invocation.command == "infra-smoke":

@@ -62,8 +62,9 @@ discover new PVCs or new requests while it is running.
 - One live cluster name owns a repository scope at a time. Avoiding concurrent
   clusters with the same cluster name and NFS root is an operator
   responsibility.
-- The configured CSI driver supports VolumeSnapshots and creating PVCs from
-  them.
+- The configured CSI driver supports VolumeSnapshots and creating filesystem
+  PVCs from them. The storage class can bind temporary claims before a
+  worker Pod is scheduled.
 - The NFS share is reliable enough for Restic and is reachable from target
   namespaces.
 - The Restic password is supplied through a Kubernetes Secret.
@@ -368,8 +369,8 @@ The worker mounts the verification claim read-write.
 Evaluate verification only for a scheduled or forced backup. When enabled,
 verification is due at a missing or expired verification timestamp. An
 unresolved `verification-capacity-warning` also requests verification if
-there is no proved larger success or if the first-attempt setting in that
-warning differs from today's override. Adding or removing an override
+the larger attempt has not succeeded or if the first-attempt setting in
+that warning differs from the current override. Adding or removing an override
 counts as a change, as does changing its numeric value. With no warning,
 even an older milestone needs no extra metadata and configuration changes
 wait for the usual interval. A zero verification interval disables every
@@ -507,15 +508,17 @@ interrupted prune leaves it unchanged.
 
 ### 8.5 Independent component outcomes
 
-- Backup failure means no backup milestone is recorded and no
-  `backup-complete` tag is added.
+- A failed Restic backup command never qualifies for `backup-complete`.
+  If tagging succeeds but readback fails, the tag can exist even though
+  the worker cannot report a backup milestone. Recovery must validate the
+  exact completed snapshot for the current run before recording it.
 - Terminal verification failure does not revoke `backup-complete` or the
   backup milestone. Only successful verification and tag readback prove a
   new verification milestone.
-- When verification was due and fails, retention and prune are skipped for that
-  invocation. Their prior successful timestamps remain unchanged, so due
-  maintenance is retried after a later backup whose verification is not due or
-  succeeds. The verification failure does not block that later backup attempt.
+- A terminal verification failure skips retention and prune for that run.
+  The prune timestamp stays unchanged. Retention has no timestamp. A later
+  successful backup runs retention and any due prune if verification succeeds
+  or is not due.
 - Retention or prune failure does not revoke a completed backup.
 - Any terminal verification, retention, or prune failure makes the worker and
   orchestrator unsuccessful. A fully successful continuation exits zero and
@@ -821,13 +824,16 @@ policy so deleting the PV/PVC cannot erase the backup repository.
 - The CronJob Job template uses `backoffLimit: 0` and `restartPolicy: Never`.
   Interrupted work is recovered by a later wake-up; an automatic no-op retry
   must not turn a verification or maintenance failure into apparent success.
-- The Cron schedule is a polling cadence. It should be shorter than or equal
-  to the backup interval; the difference bounds how late a due backup may
-  start.
+- Poll at least as often as the backup interval. A backup that becomes due
+  just after a poll can wait until the next poll. Missed schedules, a
+  running invocation or a lack of free worker slots can delay it further.
 - A normal or restore-only invocation captures one fixed work set from its
   initial enabled-PVC discovery. New PVCs and requests that appear afterward
-  wait for the next Cron wake, so the CLI remains finite rather than becoming
-  a controller.
+  must wait for the next invocation.
+
+  The implementation fixes PVC membership but refreshes annotations before
+  dispatch. This leaves a gap in request handling. A new request on a queued
+  PVC can take effect in the same invocation.
 - The orchestrator has a configurable maximum number of active PVC workers and
   read-only inspection Jobs, defaulting to one.
 - Before dispatch and after every terminal transition, it inventories active

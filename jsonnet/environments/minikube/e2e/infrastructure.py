@@ -73,12 +73,10 @@ class InfrastructureSmoke:
         )
 
     def prepare_for_scenario(self) -> None:
-        """Establish the E1-proven shared fixture for one focused scenario.
+        """Prepare the shared infrastructure for a single scenario.
 
-        Scenario code deliberately reuses the pinned driver, NFS server, image
-        build/load, and rendered-endpoint checks.  Repository persistence is
-        the E1 smoke assertion, rather than a prerequisite each product
-        scenario has to reimplement.
+        The infrastructure smoke check tests repository persistence separately.
+        A focused scenario needs the images, drivers and NFS endpoint ready.
         """
 
         self._build_images_once()

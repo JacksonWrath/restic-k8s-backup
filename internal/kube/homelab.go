@@ -44,9 +44,8 @@ const (
 	RestoreTargetUIDAnnotation    = "backup.restic.io/restore-target-uid"
 )
 
-// ManagedMetadata is the complete label contract of a final homelab resource.
-// Stable infrastructure has only the installation identity; ephemeral work
-// also has a validated run, source PVC, and operation identity.
+// ManagedMetadata identifies the installation that owns a resource.
+// Ephemeral resources also identify the run, source PVC and operation.
 type ManagedMetadata struct {
 	Labels map[string]string
 }
@@ -670,10 +669,9 @@ func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Jo
 	return existing, nil
 }
 
-// DeleteManagedWorker removes one exact final worker and its sole controlled
-// Pod. It preflights both identities before deleting the Job first, preventing
-// a still-present controller from recreating Pod work during cleanup, and
-// waits for the Pod object to disappear before returning.
+// DeleteManagedWorker checks both identities before deleting the Job and
+// its Pod. Deleting the Job first prevents the controller from replacing
+// the Pod. Cleanup of mounted claims must wait for the Pod to disappear.
 func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string, identity ManagedIdentity, interval time.Duration) error {
 	if interval <= 0 {
 		return fmt.Errorf("managed worker deletion wait interval must be positive")

@@ -71,20 +71,22 @@ invocations must still be serialized as described in the
 
 ### Recovery capacity
 
-Use focused checks while changing sizing, handoff or classification.
+Run the following packages together to cover sizing, worker recovery,
+failure classification and monitoring. The tests also exercise scheduling,
+storage identity and worker reservations.
 
 ```sh
-go test ./internal/run ./internal/metrics -run Capacity
-go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|Capacity|Verification|Retry|FirstPassCleanup'
+go test ./internal/run ./internal/metrics ./internal/restic ./internal/kube ./internal/orchestrator
 ```
 
 - Validate positive whole bytes, suffixes, numeric equivalence, overflow
   and rounding from the actual first binding. Check automatic sizing and
   explicit requests separately from clone sizing.
-- Cover disabled, scheduled and forced verification, healthy and older
-  timestamps, warning-only early tests on override addition, change or
-  removal, mid-run edits and unchanged settings after larger success.
-  An unsuccessful early capacity test must remain due.
+- Check when scheduled and forced backups verify. Cover disabled verification,
+  missing and recent timestamps, changes to the override with and without a
+  warning, mid-run edits and unchanged settings after a successful retry.
+  A failed early capacity test must remain due on the next eligible backup.
+  Disabling verification must still allow an accepted retry to finish.
 - Check JSON framing, mixed errors, malformed records, oversized diagnostics,
   misleading filenames, filesystem statistics and bounded termination results.
   Check redaction of multiline passwords in plain and JSON diagnostics
@@ -226,10 +228,12 @@ TANKA_DANGEROUS_ALLOW_REDIRECT=true tk show \
 python3 -m unittest discover -s jsonnet/environments/minikube -p 'test_*.py'
 ```
 
-Review the final CronJob arguments and stable installation labels, the
-`concurrencyPolicy: Forbid` setting, `backoffLimit: 0`, `restartPolicy: Never`,
-retain-style NFS PV behavior, and the least-privilege RBAC rules. Rendering is
-not an E2E acceptance run.
+Review the rendered CronJob arguments, stable installation labels,
+`concurrencyPolicy: Forbid`, `backoffLimit: 0`, `restartPolicy: Never` and
+RBAC rules. The orchestrator creates the repository PV at runtime. Check
+its `Retain` reclaim policy in
+[`BuildManagedNFSInfrastructure`](../internal/kube/homelab.go) or on the
+PV during a disposable Minikube run.
 
 ## Minikube E2E validation
 

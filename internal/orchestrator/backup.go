@@ -112,9 +112,8 @@ func dueTime(value string, interval time.Duration, now func() time.Time) bool {
 	return !now().UTC().Before(at.Add(interval))
 }
 
-// authorizeBackupWorker retains all backup current-run recovery, due checks,
-// one-shot force consumption, and artifact construction in backup.go.  The
-// lifecycle runner owns only the reservation around the resulting exact Job.
+// authorizeBackupWorker resolves any interrupted run before checking whether
+// another backup is due. A recovered snapshot may satisfy the backup interval.
 func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result repository.InspectionResult, canCreate bool) (pvcWorkerAuthorization, error) {
 	inspected, err := o.parseBackupState(pvc)
 	if err != nil {
@@ -257,9 +256,8 @@ func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentV
 	return nil
 }
 
-// prepareBackupWorker keeps backup resource construction in its existing
-// policy owner while allowing the PVC lifecycle reservation to create and
-// wait for the exact worker it authorizes.
+// prepareBackupWorker waits for the clone and any verification claim to bind
+// so the worker starts with a stable source and a known target capacity.
 func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) (spec kube.WorkerSpec, returned error) {
 	reason := run.ProblemSnapshotFailed
 	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}

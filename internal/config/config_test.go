@@ -94,7 +94,7 @@ func TestLoadValidatesCombinedWorkerImage(t *testing.T) {
 	for _, image := range []string{
 		"example.test/backup-orchestrator:v1.2.3",
 		"example.test/backup-orchestrator:1.2.3-rc.1",
-		"registry.example:5000/backup-orchestrator@sha256:" + strings.Repeat("a", 64),
+		"registry.example.test:5000/backup-orchestrator@sha256:" + strings.Repeat("a", 64),
 		localMinikubeImage,
 	} {
 		args := replaceFinalArg(finalWorkerArgs(), "--restic-image=", "--restic-image="+image)
@@ -190,7 +190,7 @@ func TestLoadRejectsInvalidLogLevelAndReturnsHelpWithoutExiting(t *testing.T) {
 
 func finalWorkerArgs() []string {
 	return []string{
-		"--nfs-server=nfs.internal",
+		"--nfs-server=nfs.example.test",
 		"--nfs-path=/exports/restic",
 		"--restic-image=example.test/backup-orchestrator:v1.2.3",
 		"--backup-interval=24h",

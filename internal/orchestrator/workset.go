@@ -53,8 +53,8 @@ type workSetCompletion struct {
 
 func workSetKey(namespace, name string) string { return namespace + "/" + name }
 
-// captureWorkSet is the only enabled-PVC discovery in a normal or restore
-// invocation. Later inventory refreshes deliberately list only managed Jobs.
+// captureWorkSet fixes PVC membership for this invocation. Later inventory
+// refreshes list managed Jobs and Pods without discovering additional PVCs.
 func (o *Orchestrator) captureWorkSet(ctx context.Context, namespaces []string) ([]workSetItem, []string, error) {
 	orderedNamespaces := append([]string(nil), namespaces...)
 	sort.Strings(orderedNamespaces)

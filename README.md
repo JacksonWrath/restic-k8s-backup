@@ -18,8 +18,8 @@ reports unresolved failures and overdue backups between scheduled runs.
 The approved behavior is in [docs/DESIGN.md](docs/DESIGN.md). Deployment,
 configuration, and recovery details are in
 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md); local verification is in
-[docs/TESTING.md](docs/TESTING.md). For diagnosis and clear rules, see the
-[problem code reference](docs/ERRORS.md).
+[docs/TESTING.md](docs/TESTING.md). The [problem code reference](docs/ERRORS.md)
+explains how to diagnose and resolve each problem.
 
 ## Scope
 
@@ -50,6 +50,8 @@ You need:
 
 - Kubernetes with the CSI snapshot controller and a compatible
   `VolumeSnapshotClass`;
+- filesystem PVCs whose storage class can bind temporary clones and
+  verification claims before a worker Pod is scheduled;
 - an NFS server and the NFS CSI driver (default `nfs.csi.k8s.io`);
 - Jsonnet and Tanka to render and deploy the manifests; and
 - an Opaque Restic password Secret in the orchestrator namespace.
@@ -114,8 +116,6 @@ Common Jsonnet settings are:
 | `targetNamespace` | all permitted | Restrict PVC discovery to one namespace |
 | `schedule` | `0 2 * * *` | Cron wake-up cadence, not the per-PVC backup schedule |
 | `timeZone` | unset | Explicit CronJob time zone, otherwise the controller's zone |
-| `metrics.enabled` | `false` | Deploy the separate read-only exporter and record PVC failures |
-| `metrics.serviceMonitor.enabled` | `false` | Discover the exporter through Prometheus Operator |
 | `snapshotClass` | `rook-ceph-block` | Default CSI snapshot class |
 | `nfsServer` | required | NFS hostname or IP |
 | `nfsPath` | required | NFS export path |
@@ -130,8 +130,9 @@ Common Jsonnet settings are:
 | `restoreOnly` | `false` | Run only explicit restore processing |
 | `cleanupManagedResources` | `false` | Delete application-managed Kubernetes resources only |
 | `image` | required | Immutable combined project image used by the orchestrator and workers |
-| `metrics.enabled` | `false` | Run the read-only backup health exporter |
+| `metrics.enabled` | `false` | Deploy the separate read-only exporter and record PVC failures |
 | `metrics.image` | required when enabled | Separate image for the exporter Deployment |
+| `metrics.serviceMonitor.enabled` | `false` | Discover the exporter through Prometheus Operator |
 
 The library contains the complete defaults and rendering contract. CLI flags,
 environment variables, validation, and resource mechanics are documented in
@@ -139,21 +140,25 @@ environment variables, validation, and resource mechanics are documented in
 
 ## Recovery capacity
 
-Set the optional PVC annotation `backup.restic.io/restore-capacity: "120Gi"`
-to test a particular recovery size and require at least that bound capacity
-during explicit restore. Without it, verification uses the clone's resolved
-size. Recovery writes can use more space than the source. No application
-PVC is resized.
+An explicit restore requires a bound filesystem PVC with known capacity
+and no pending resize. Set `backup.restic.io/restore-capacity: "120Gi"` on
+the PVC to test that size during verification and require at least that
+capacity for recovery. Without an override, verification uses the clone's
+resolved size. Recovery writes can use more space than the source. The
+orchestrator never resizes application PVCs.
 
 On confirmed verification target exhaustion, the orchestrator tries the
 same completed snapshot once on a fresh larger claim. A successful comparison
 and tag readback advance verification, but the parent Job still reports the
 initial shortfall.
-The warning persists until a later backup verifies on its first attempt and
-finishes all required work and cleanup. Changing the intended capacity while
-that warning exists requests an early test on the next scheduled or forced
-backup with verification enabled. On healthy PVCs changes wait for regular
-verification. See [recovery sizing](docs/IMPLEMENTATION.md#recovery-sizing).
+
+With verification enabled, a warning without a successful retry keeps
+verification due on every scheduled or forced backup. After a successful
+retry, the normal interval applies unless the intended capacity changes
+while the warning is present. That change requests a test on the next
+backup. Only a later backup that verifies on its first attempt at the
+intended size and finishes all required work and cleanup clears the warning.
+See [recovery sizing](docs/IMPLEMENTATION.md#recovery-sizing).
 
 ## Backup health
 
@@ -225,12 +230,13 @@ image as a one-off Job with `--cleanup-managed-resources` and, optionally,
 stable management labels; it never deletes Restic repository data. Review its
 logs before resuming scheduled work.
 
-The relevant PVC status annotations are `current-run`, `last-backup-run`,
+Key run and milestone annotations include `current-run`, `last-backup-run`,
 `last-backup-completed-at`, `last-verification-completed-at`,
 `last-prune-completed-at`, `last-restore-snapshot`, and
-`last-restore-completed-at`. Backup due-ness uses the exact Restic snapshot
-time recorded in `last-backup-completed-at`, not CronJob creation or
-finalization time.
+`last-restore-completed-at`. The backup interval starts at the exact Restic
+snapshot time recorded in `last-backup-completed-at`. See the
+[PVC status reference](docs/IMPLEMENTATION.md#pvc-contract-and-status)
+for pending verification work, capacity warnings and failure markers.
 
 ## Development
 
@@ -256,5 +262,5 @@ Additional references:
 - [Approved architecture and behavior](docs/DESIGN.md)
 - [Implementation and recovery guide](docs/IMPLEMENTATION.md)
 - [Problem codes and recovery](docs/ERRORS.md)
-- [Optional backup health exporter implementation plan](docs/METRICS_EXPORTER.md)
+- [Backup health exporter and metric definitions](docs/METRICS_EXPORTER.md)
 - [Local verification and Minikube E2E](docs/TESTING.md)

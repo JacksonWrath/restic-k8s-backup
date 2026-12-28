@@ -13,8 +13,8 @@ backup.backupOrchestrator({
   image: 'homelab/backup-orchestrator:' + imageTag,
   clusterName: 'minikube',
   backupInterval: '24h',
-  // An initial PVC has no verification milestone, so this makes verification
-  // due on its first backup without changing the shared E2 render.
+  // Any positive interval makes verification due on the first backup
+  // because the new PVC has no verification milestone.
   verificationInterval: '1ns',
   pruneInterval: '168h',
   workerActiveDeadline: '2h',

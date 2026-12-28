@@ -4,12 +4,11 @@ FROM --platform=$BUILDPLATFORM golang:1.24 AS builder
 
 WORKDIR /src
 
+# Source edits can reuse the cached module download while go.mod and go.sum
+# remain unchanged.
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy the module source after downloading dependencies so new internal or
-# shared packages (and embedded assets) are included without another
-# Dockerfile change. Non-build repository content is excluded by .dockerignore.
 COPY . .
 
 ARG TARGETOS

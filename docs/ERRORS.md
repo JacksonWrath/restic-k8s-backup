@@ -140,7 +140,7 @@ through resolution.
 | Reason | Trigger and effect | What to inspect and how to recover |
 | --- | --- | --- |
 | `pvc_validation_failed` | Invalid per-claim configuration or milestones block processing. | Check annotations, quantities, retention counts, IDs and timestamps against the source of truth. Correct invalid configuration and preserve established milestones. |
-| `repository_inspection_failed` | Inspection could not establish safe repository facts. No new writer is authorized by that inspection. | Inspect the inspection Pod, read-only NFS access, Secret references and exact source and run tags. Restore access or resolve ambiguity before retrying. |
+| `repository_inspection_failed` | Inspection could not establish safe repository facts, or the orchestrator rejected a pending verification retry before starting an inspection. | Read the parent log first. If no inspection Pod was created, check `verification-retry` and the original worker image and deadline. For a failed inspection, check the Pod, read-only NFS access, Secret references and exact source and run tags. |
 | `baseline_check_failed` | Repository facts conflict with local history. Backup is refused. | Check scope, path, PVC identity and prior backup or restore evidence. For a recreated PVC with complete backups use explicit recovery. Investigate missing repositories before initialization. |
 | `snapshot_failed` | Snapshot creation, readiness or size resolution failed before cloning. | Inspect CSI controller events, class, ready status, restore size, bound PV and PVC capacity. Correct storage configuration or availability. |
 | `clone_failed` | The source clone could not be prepared. Backup cannot read its source. | Check snapshot data source, binding, storage class, quota and provisioner events. Restore snapshot-clone support and capacity. |
@@ -152,7 +152,7 @@ through resolution.
 | `prune_failed` | Prune failed and its timestamp did not advance. | Check worker logs, locks, NFS space and permissions. Restore working space and allow the next eligible prune. |
 | `worker_failed` | Worker creation, execution or termination failed without a more specific classification. | Inspect Job and Pod events, image availability, scheduling, deadline and container status. Resolve the execution failure and allow reconciliation. |
 | `worker_result_failed` | Missing, malformed, incomplete or contradictory terminal evidence cannot prove every component. | Check exact owner UIDs, Pod count, termination message and run identity. Preserve uncertain evidence. Repository recovery can establish backup completion only. |
-| `milestone_recording_failed` | An achieved result could not be persisted. Cleanup and replacement may be blocked. | Inspect API errors, RBAC, UID, resource version and conflicting annotations. Restore write access and let reconciliation replay the original result before deleting evidence. |
+| `milestone_recording_failed` | The orchestrator could not save a milestone or update the verification retry record. Cleanup and replacement may be blocked. | Inspect API errors, RBAC, resource UIDs, resource versions and conflicting annotations. Restore write access and preserve worker and storage evidence for reconciliation. |
 | `cleanup_failed` | Worker or temporary resource cleanup failed. This run cannot resolve prior failures. | Check ownership, active mounts, deletion events and finalizers. Resolve the obstruction and allow exact cleanup. Never force-delete uncertain resources. |
 
 ## Scan conditions

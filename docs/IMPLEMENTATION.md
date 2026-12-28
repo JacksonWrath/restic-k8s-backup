@@ -33,26 +33,35 @@ behavioral contract is [DESIGN.md](DESIGN.md).
 
 ## Configuration and flags
 
-Normal and restore-only modes require these flags (or their Jsonnet-rendered
-equivalents):
+For normal and restore-only invocations, supply `--nfs-server`, `--nfs-path`,
+`--restic-image`, `--backup-interval`, `--prune-interval` and
+`--worker-active-deadline`. Jsonnet supplies the intervals and deadline
+from its defaults unless overridden. The table includes optional flags
+and describes the CLI defaults.
 
 | Flag | Meaning |
 | --- | --- |
 | `--namespace` | Optional PVC namespace scope; empty scans all permitted namespaces. |
-| `--restic-secret-namespace` | Source password Secret namespace; defaults from `POD_NAMESPACE`, then the target namespace. |
-| `--nfs-server`, `--nfs-path`, `--nfs-subpath`, `--nfs-csi-driver` | NFS repository storage configuration. |
-| `--default-snapshot-class` | Default CSI `VolumeSnapshotClass`; required in normal mode. |
-| `--restic-secret-name`, `--restic-secret-key` | Source Restic password Secret and key. |
+| `--restic-secret-namespace` | Source password Secret namespace. Falls back to `POD_NAMESPACE`, then `--namespace`, then `default`. |
+| `--nfs-server`, `--nfs-path` | Required NFS server and export path. |
+| `--nfs-subpath`, `--nfs-csi-driver` | Optional subdirectory under the export and driver name (default `nfs.csi.k8s.io`). |
+| `--default-snapshot-class` | Default CSI `VolumeSnapshotClass` (`rook-ceph-block`). Must be nonempty in normal mode. |
+| `--restic-secret-name`, `--restic-secret-key` | Source Restic password Secret and key. Defaults are `restic-repository-password` and `password`. |
 | `--restic-image` | Required immutable combined image for workers. A digest or semantic-version tag is required, except `homelab/backup-orchestrator:local` for the local minikube environment. |
-| `--cluster-name` | Identifies the cluster and determines each repository root. |
+| `--cluster-name` | Identifies the cluster and determines each repository root. Defaults to `kubernetes`. |
 | `--backup-interval` | Positive per-PVC backup interval. |
-| `--verification-interval` | Non-negative verification interval; `0s` disables verification. |
+| `--verification-interval` | Non-negative verification interval. The default `0s` disables verification for new backups. |
 | `--prune-interval` | Positive global per-repository prune interval. |
-| `--record-backup-problems` | Opt into persistent PVC failures for normal backups. Disabled by default. |
+| `--record-backup-problems` | Record persistent PVC failures. Disabled by default and accepted only in normal mode. |
 | `--max-workers` | Maximum active backup/restore workers and read-only inspections; defaults to `1`. |
 | `--worker-active-deadline` | Positive worker deadline. |
-| `--default-keep-daily`, `--default-keep-weekly` | Default non-negative retention policy; at least one must be positive. |
-| `--log-level` | `debug`, `info`, `warn`, or `error`. |
+| `--default-keep-daily`, `--default-keep-weekly` | Non-negative retention counts (defaults `7` and `4`). At least one must be positive. |
+| `--log-level` | `debug`, `info` (default), `warn`, or `error`. |
+
+The orchestrator first tries in-cluster Kubernetes credentials. If those
+are unavailable, it reads the kubeconfig file named by `KUBECONFIG` or,
+when unset, `$HOME/.kube/config`. Check the selected context before running
+the CLI locally. The exporter requires in-cluster credentials.
 
 The mutually exclusive modes are:
 
@@ -117,16 +126,18 @@ operation label. Names alone never establish ownership.
 
 ## Normal backup workflow
 
-The Cron schedule is a polling cadence, not a backup schedule. On each finite
-invocation the orchestrator captures one fixed invocation work set of enabled
-PVCs, observes active managed work, and drains the work set without letting one
-safely resolved failure stop the others. It does not continuously discover new
-work while it runs. A backup is due when there is no prior successful backup,
-the exact snapshot completion time is older than `--backup-interval`, or the
-PVC has a force-backup request. A PVC with no pending work that is locally
-not due does not spend capacity on repository inspection. A manually created Job
-from the CronJob follows the same per-PVC due check and drains its invocation
-work set.
+The Cron schedule determines when the orchestrator checks for work. Each
+invocation discovers enabled PVCs once and accounts for active Jobs. A
+safely resolved failure on one PVC lets the others continue. The orchestrator
+rereads each queued PVC before dispatch, so a force request or restore
+selection added after discovery can affect the current invocation. Set
+requests before starting the Job.
+
+A backup is due when there is no prior successful backup, the full
+`--backup-interval` has elapsed since the snapshot time, or the PVC has a
+force-backup request. A PVC with no pending work and no backup due skips
+repository inspection. Jobs created manually from the CronJob use the
+same per-PVC checks.
 
 After recovering a successful application restore or finishing cleanup of a
 prior backup's verification retry, normal mode checks once whether a backup
@@ -148,8 +159,14 @@ bound source PV's `spec.capacity.storage`, and the source PVC's
 `status.capacity.storage`. It does not use the source PVC request. If no source
 provides a positive capacity, preparation fails. An empty verification PVC is
 created only when verification is due, using the resolved capacity or the
-explicit `restore-capacity` override. The initial backup worker follows
-these steps in sequence.
+explicit `restore-capacity` override.
+
+The clone and verification claims inherit the source PVC's storage class.
+Both must bind before the orchestrator creates their worker Job. A class
+that waits for a consuming Pod can leave the clone pending indefinitely.
+The worker's active deadline does not cover the clone wait.
+
+The initial backup worker follows these steps in sequence.
 
 1. Open or initialize the exact per-PVC repository.
 2. Remove stale Restic locks and exact abandoned candidates after the
@@ -219,15 +236,23 @@ verification claim. It never changes the clone or an application PVC. On recover
 include the intended setting on a recreated target. Retain it in the
 recovery configuration since deleting the source also loses its warnings.
 
-With verification enabled, a scheduled or forced backup verifies when the
-timestamp is missing or due. On a healthy PVC an override change waits for
-that interval. While a capacity warning exists, changing, adding or removing
-the original first-attempt setting requests an early test on the next
-backup. For example, if automatic sizing failed at 100 GiB and 120 GiB
-passed on retry, setting `120Gi` requests a first-attempt test. Changing
-`120Gi` to `122880Mi` alone changes nothing. No capacity edit triggers a
-backup. A zero verification interval disables testing. A running backup uses
-its original decision and cannot clear a warning against a changed policy.
+When verification is enabled, a scheduled or forced backup verifies if the
+last verification timestamp is missing or the interval has elapsed. The
+capacity warning determines whether an earlier test is due.
+
+- Without a warning, a change to `restore-capacity` waits for the normal interval.
+- If the warning records no successful retry, verification stays due on every
+  eligible backup, even when an earlier verification timestamp is recent.
+- If the warning records a successful retry, the usual interval applies
+  unless the operator adds, removes or numerically changes the original
+  first-attempt setting. Such a change requests verification on the next backup.
+
+For example, if automatic sizing failed at 100 GiB and 120 GiB passed on
+retry, setting `120Gi` requests a first-attempt test. Changing `120Gi` to
+`122880Mi` alone changes nothing. A capacity edit never triggers a backup.
+A zero verification interval disables new verification decisions. Work
+already authorized, including a pending retry, retains its original
+decision and cannot clear a warning against a changed capacity setting.
 
 If the first verification restore demonstrably runs out of target blocks,
 the orchestrator checks the source, snapshot, clone and scratch claim
@@ -296,9 +321,7 @@ leaves pending work for a later invocation.
 | Later backup without verification | Backup time advances. Warning stays visible. | Normal maintenance and status. |
 
 A failure after successful verification preserves the verification milestone.
-Retention failure skips prune. A capacity warning without a proved larger
-success keeps verification due on each eligible backup. After a larger
-success, an unchanged setting uses the normal verification interval.
+Retention failure skips prune.
 
 Inspect the warning's `configured` field (empty means automatic), `initial`
 request, `bound` capacity, `retry` request,
@@ -349,9 +372,11 @@ and use a single explicit Job.
    handoffs and [resolve them in normal mode](#recovery-sizing). Review the
    target namespace scope and the enabled claims. Resolve retained Restore
    Jobs and preserve their evidence before replacing an application PVC.
-2. Stop workloads that mount each target. Prefer fresh, empty, adequately
-   provisioned filesystem PVCs. Check prior warnings and preserve the intended
-   `restore-capacity` on recreated claims. Label each intended target
+2. Stop workloads that mount each target. Use bound filesystem PVCs with
+   known capacity and no unresolved resize. The restore worker cannot act as
+   the first consumer to trigger binding. Prefer fresh, empty volumes.
+   Check prior warnings and preserve the intended `restore-capacity` on
+   recreated claims. Label each intended target
    `backup.restic.io/enabled=true`.
 3. Omit `restore-snapshot` to choose the newest `backup-complete` snapshot,
    or supply one full 64-character snapshot ID. Prefixes and raw `latest`
@@ -359,7 +384,9 @@ and use a single explicit Job.
 4. Keep the target empty apart from `lost+found`. For a deliberate overwrite
    only, add `backup.restic.io/restore-allow-non-empty=true`.
 5. Run one orchestrator Job with `--restore-only` and the normal NFS, Secret,
-   image, cluster, interval, retention, worker and namespace settings.
+   image, cluster, interval, retention, worker and namespace settings. When
+   adapting a monitored template by hand, remove `--record-backup-problems`.
+   Jsonnet omits it when `restoreOnly` is enabled.
 6. The orchestrator checks snapshot selection, target identity, binding,
    actual capacity, completed filesystem resize and mount safety before
    consuming any non-empty authorization. A bound target smaller than
@@ -445,8 +472,7 @@ inspection-to-worker reservation are not a distributed semaphore. Concurrent
 invocations can race on inventory, dispatch, result consumption, and cleanup.
 They can exceed the intended worker limit or report missing evidence after
 another consumer deletes it. Use `max-workers` within one invocation for
-parallel PVC processing. Full overlapping-invocation support would need a
-separate approved coordination design.
+parallel PVC processing.
 
 Exact PVC annotation patches retry Kubernetes resourceVersion conflicts up to
 five attempts, checking the PVC UID and every selected precondition on
@@ -550,7 +576,8 @@ keys into direct flags for `--cluster-name`, `--namespace`, `--backup-interval`,
 The exporter also requires `--schedule`, `--time-zone`, `--scan-interval` and
 `--completion-grace`. Keys are flag names without leading dashes. Set the
 namespace explicitly to the empty string for all namespaces. Use positive
-Go durations except that zero disables verification.
+Go durations except that a zero verification interval disables verification
+for new backups and suppresses verification freshness checks.
 
 The schedule must be a calendar schedule, such as a five-field cron expression
 or `@daily`. Put an explicit IANA zone in top-level `timeZone` to set both

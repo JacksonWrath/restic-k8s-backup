@@ -236,8 +236,8 @@ func TestWorkSetRetryInspectionConflictReservation(t *testing.T) {
 				want = "multiple managed"
 			}
 			if tc.kind == "reduced" {
-				// Both active Jobs exceed today's limit. The next inventory
-				// sees them finish, but cannot resolve their conflicting results.
+				// Two Jobs are active with only one slot available. Seeing
+				// them finish cannot resolve their conflicting results.
 				want = "multiple active"
 				lists := 0
 				c.PrependReactor("list", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {

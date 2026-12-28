@@ -54,7 +54,7 @@ def validate_scenario(name: str | None) -> str:
 
 
 def parse_invocation(argv: Sequence[str]) -> Invocation:
-    """Accept the two focused interfaces and the final complete suite."""
+    """Parse an infrastructure smoke check, a single scenario or the full suite."""
 
     if list(argv) == ["infra-smoke"]:
         return Invocation(command="infra-smoke")

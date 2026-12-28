@@ -1,4 +1,4 @@
-"""The four approved black-box workflows and their scenario dispatcher."""
+"""Minikube scenarios for backup, recovery, verification and cleanup."""
 
 from __future__ import annotations
 
@@ -538,7 +538,7 @@ def restore_workers_mounting_target(
 
 
 class BackupScenario:
-    """Shared fixture and public-observation helpers for the E2/E3 scenarios."""
+    """Prepare test PVCs and observe backup outcomes through Kubernetes and Restic."""
 
     def __init__(
         self,
@@ -1192,7 +1192,7 @@ class BackupSchedulingScenario(BackupScenario):
 
 
 class CleanupIsolationScenario(BackupScenario):
-    """E4's two-PVC failure-isolation and label-authorized cleanup workflow."""
+    """Check independent PVC outcomes and cleanup authorized by management labels."""
 
     invalid_pvc_name = "cleanup-isolation-invalid"
     sentinel_name = "cleanup-isolation-unmatched-sentinel"
@@ -1413,8 +1413,8 @@ class CleanupIsolationScenario(BackupScenario):
         ]
 
     def _cleanup_after_success(self) -> None:
-        # This test-only reader is never application-managed.  Remove it
-        # explicitly before the inherited namespace/profile cleanup.
+        # The test owns the reader and its cluster-scoped PV. Deleting the
+        # scenario namespace alone would leave the PV behind.
         self.tools.kubectl("delete", "pod", self.post_cleanup_pod_name, "--namespace", self.identity.namespace, "--ignore-not-found", "--wait=true")
         self.tools.kubectl("delete", "pvc", self.post_cleanup_pvc_name, "--namespace", self.identity.namespace, "--ignore-not-found", "--wait=true")
         self.tools.kubectl("delete", "pv", self.post_cleanup_pv_name, "--ignore-not-found", "--wait=true")

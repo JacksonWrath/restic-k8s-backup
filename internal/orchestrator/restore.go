@@ -15,9 +15,9 @@ func restoreWorkerEnv(ref repository.RepositoryRef, id run.ID, snapshot string, 
 	return append(workerIdentityEnv(ref, id), corev1.EnvVar{Name: "RESTIC_WORKER_SNAPSHOT", Value: snapshot}, corev1.EnvVar{Name: "RESTIC_WORKER_ALLOW_NON_EMPTY", Value: fmt.Sprint(allowNonEmpty)})
 }
 
-// authorizeRestoreWorker keeps restore snapshot selection, mount safety, and
-// one-shot non-empty authorization in restore.go.  The lifecycle runner owns
-// the subsequent exact worker rendezvous and terminal handling.
+// authorizeRestoreWorker checks the selected snapshot and target before
+// consuming overwrite consent. Once consumed, consent stays spent even
+// if the final target check or Job creation fails.
 func (o *Orchestrator) authorizeRestoreWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, ref repository.RepositoryRef, requested string, result repository.InspectionResult) (pvcWorkerAuthorization, error) {
 	if result.Status != repository.InspectionRepositoryReadable {
 		return pvcWorkerAuthorization{}, fmt.Errorf("restore inspection did not find readable repository")

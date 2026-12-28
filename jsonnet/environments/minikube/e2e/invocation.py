@@ -140,7 +140,7 @@ class ExactInvocation:
 
 
 class InvocationFactory:
-    """Create exact invocation handles using the existing explicit-context boundary."""
+    """Track each manual invocation by the Job created in the test profile."""
 
     def __init__(self, reads: KubeReads, tools: Tools, *, interval_seconds: float = 1.0) -> None:
         self.reads = reads

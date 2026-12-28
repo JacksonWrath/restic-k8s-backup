@@ -107,9 +107,6 @@ func (c *Client) WaitForReattachedManagedWorker(ctx context.Context, spec Reatta
 	return result, pod, nil
 }
 
-// jobWaitObservation is deliberately Job-specific rather than a generic
-// resource framework: inspection and worker adapters retain their separate
-// identity and immutable-contract validation.
 type jobWaitObservation struct {
 	terminal bool
 	deadline time.Time
@@ -330,9 +327,8 @@ func managedJobDeadline(job *batchv1.Job) (time.Time, error) {
 	return start.Add(time.Duration(*job.Spec.ActiveDeadlineSeconds) * time.Second), nil
 }
 
-// exactWorkerPodOrNone retains exact ownership checks while exposing the one
-// safe zero-Pod state needed by the bounded waiters. Existing direct
-// observation remains strict through exactWorkerPod.
+// exactWorkerPodOrNone allows a waiter to observe a Job before its first
+// Pod appears. A terminal result still requires one Pod owned by this Job.
 func (c *Client) exactWorkerPodOrNone(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
 	if job.UID == "" {
 		return nil, fmt.Errorf("worker Job %s/%s has no UID", job.Namespace, job.Name)

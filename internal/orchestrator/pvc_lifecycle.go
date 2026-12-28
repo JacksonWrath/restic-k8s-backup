@@ -11,11 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// pvcLifecycleState is the small, explicit result vocabulary at the
-// inspection-to-worker reservation boundary.  It deliberately does not expose
-// loosely-related created and ready flags: a caller either retained evidence,
-// reached a safely resolved terminal state, or is blocked on evidence that
-// must remain for a later invocation.
+// pvcLifecycleState tells the scheduler whether it can release the slot,
+// continue recovery or must preserve unresolved work.
 type pvcLifecycleState uint8
 
 const (
@@ -29,20 +26,16 @@ const (
 	pvcLifecycleRetryRetired
 )
 
-// pvcLifecycleOutcome describes the terminal ownership of one reservation.
-// A resolved failure has had every valid milestone projected and its exact
-// resources cleaned; a blocked result always leaves the uncertain evidence in
-// Kubernetes.
+// A safely resolved failure allows slot reuse. A blocked result leaves
+// evidence in Kubernetes for a later invocation.
 type pvcLifecycleOutcome struct {
 	State   pvcLifecycleState
 	Worker  *kube.ManagedIdentity
 	Message string
 }
 
-// pvcInspectionReservation records whether the exact inspection was created
-// by this invocation or reattached after an interruption.  Both forms use the
-// same reconstructed contract and wait path; the provenance is retained only
-// for diagnostics and tests.
+// A reattached inspection skips creation but must pass the same checks
+// as a fresh inspection before its result can authorize a worker.
 type pvcInspectionReservation struct {
 	Spec   kube.InspectionJobSpec
 	Source pvcInspectionSource
@@ -55,20 +48,15 @@ const (
 	pvcInspectionReattached
 )
 
-// pvcWorkerAuthorization is returned by the operation-owning policy after a
-// safe inspection.  The runner creates and waits for the WorkerSpec itself so
-// its inspection reservation remains held until terminal projection and
-// cleanup.  A policy can also resolve the PVC without a mutating worker (for
-// example, after recovery has made it not due).
+// A nil Worker means the inspection resolved the PVC without further work,
+// for example when a recovered backup satisfies the interval.
 type pvcWorkerAuthorization struct {
 	Worker          *kube.WorkerSpec
 	OnCreateFailure func(context.Context) error
 }
 
-// pvcLifecyclePlan supplies only the exact work evidence and the operation
-// policy handoff.  Backup and restore retain responsibility for interpreting
-// inspection results, one-shot annotation timing, and resource construction.
-// A reattached worker is mutually exclusive with an inspection reservation.
+// Each plan starts at one point in the PVC's lifecycle. Resuming a worker,
+// verification retry or cleanup must not repeat its inspection.
 type pvcLifecyclePlan struct {
 	Cleanup          *verificationCleanup
 	Retry            *verificationRetry
@@ -78,10 +66,9 @@ type pvcLifecyclePlan struct {
 	AuthorizeWorker  func(context.Context, repository.InspectionResult) (pvcWorkerAuthorization, error)
 }
 
-// runPVCLifecycle holds one PVC's capacity reservation continuously from an
-// exact inspection through the worker it authorizes.  It is intentionally
-// independent from the future work-set supervisor: callers provide one
-// already-selected PVC and exact existing evidence.
+// runPVCLifecycle holds the PVC's slot across the gap between deleting the
+// inspection and creating its worker. During that gap neither Job is visible
+// to inventory, but dispatching another PVC could exceed the worker limit.
 func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.PersistentVolumeClaim, plan pvcLifecyclePlan) (pvcLifecycleOutcome, error) {
 	if pvc == nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC is required")
@@ -144,8 +131,8 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 	if err != nil {
 		return inspectionFailure(err, run.ProblemRepositoryInspectionFailed)
 	}
-	// The inspection is read-only preflight history.  Delete it only after its
-	// bounded result is safely consumed, before entering the policy boundary.
+	// Keep the inspection until its result is validated. It must be gone
+	// before a worker can start for the same PVC.
 	if err := o.kube.DeleteInspectionJob(ctx, plan.Inspection.Spec); err != nil {
 		if result.Status == repository.InspectionRepositoryError {
 			return inspectionFailure(err, run.ProblemRepositoryInspectionFailed, run.ProblemCleanupFailed)
@@ -193,10 +180,8 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 	return o.finishPVCLifecycleWorker(ctx, pvc, worker)
 }
 
-// pvcLifecycleEvidenceError marks a policy failure that cannot prove its
-// mutable pre-worker evidence was left in a conclusive terminal state.  The
-// runner keeps that PVC blocked; only the policy owner knows whether a failure
-// happened before or after its one-shot patch or artifact mutation boundary.
+// pvcLifecycleEvidenceError blocks replacement when authorization may have
+// consumed a one-shot request or left temporary resources behind.
 type pvcLifecycleEvidenceError struct{ err error }
 
 func (e *pvcLifecycleEvidenceError) Error() string { return e.err.Error() }
@@ -214,10 +199,8 @@ func lifecycleAuthorizationBlocked(err error) bool {
 	return errors.As(err, &evidence)
 }
 
-// finishPVCLifecycleWorker deliberately delegates terminal consumption,
-// strongest-valid projection, exact worker deletion, and backup artifact
-// cleanup to their existing owners.  In particular, terminal-result or
-// projection uncertainty is not converted into a cleanup attempt.
+// finishPVCLifecycleWorker distinguishes an unreadable backup result from
+// a failed milestone write. Only the former can be recovered by inspection.
 func (o *Orchestrator) finishPVCLifecycleWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, worker kube.ManagedWorker) (pvcLifecycleOutcome, error) {
 	fresh, err := o.kube.RefreshPVC(ctx, pvc)
 	if err != nil {
