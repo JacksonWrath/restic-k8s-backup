@@ -1156,8 +1156,8 @@ func sameVolumeMode(left, right *corev1.PersistentVolumeMode) bool {
 // stable infrastructure. It rechecks stable labels immediately before every
 // deletion and intentionally leaves repository data on the NFS volume
 // untouched. Stable-only CronJob-derived orchestrator Jobs and Pods are not
-// workers and are preserved. Stable PVCs are NFS PVCs; they are preserved
-// while any active Pod mounts them.
+// workers and are preserved. Active mounts protect stable NFS claims and
+// their volumes. Only PVs with a claim reference in this namespace qualify.
 func (c *Client) CleanupManagedInstallation(ctx context.Context, namespace, instance string) error {
 	if _, err := StableMetadata(instance); err != nil {
 		return err
@@ -1240,10 +1240,11 @@ func (c *Client) CleanupManagedInstallation(ctx context.Context, namespace, inst
 		return fmt.Errorf("list managed PVs for cleanup: %w", err)
 	}
 	for index := range pvs.Items {
-		if _, protected := protectedPVs[pvs.Items[index].Name]; protected {
+		pv := &pvs.Items[index]
+		if _, protected := protectedPVs[pv.Name]; protected || !c.pvInCleanupScope(pv, namespace) {
 			continue
 		}
-		if err := c.deleteStableLabeledPV(ctx, pvs.Items[index].Name, instance); err != nil {
+		if err := c.deleteStableLabeledPV(ctx, namespace, pv.Name, instance); err != nil {
 			return err
 		}
 	}
@@ -1367,7 +1368,21 @@ func (c *Client) deleteStableLabeledSecret(ctx context.Context, namespace, name,
 	return nil
 }
 
-func (c *Client) deleteStableLabeledPV(ctx context.Context, name, instance string) error {
+// PVs are cluster-scoped, but mount protection is local to this namespace.
+// A prebound PV can outlive a failed PVC creation, so no claim UID is required.
+func (c *Client) pvInCleanupScope(pv *corev1.PersistentVolume, namespace string) bool {
+	ref := pv.Spec.ClaimRef
+	if ref == nil || len(validation.IsDNS1123Label(ref.Namespace)) != 0 ||
+		len(validation.IsDNS1123Subdomain(ref.Name)) != 0 || ref.FieldPath != "" ||
+		(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") ||
+		(ref.APIVersion != "" && ref.APIVersion != "v1") {
+		c.logger.Warn("preserving managed PV with missing or invalid claimRef", "pv", pv.Name)
+		return false
+	}
+	return ref.Namespace == namespace
+}
+
+func (c *Client) deleteStableLabeledPV(ctx context.Context, namespace, name, instance string) error {
 	pv, err := c.typed.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -1377,6 +1392,9 @@ func (c *Client) deleteStableLabeledPV(ctx context.Context, name, instance strin
 	}
 	if err := validateManagedObject(pv, instance, nil); err != nil {
 		return fmt.Errorf("refuse cleanup PV %s: %w", name, err)
+	}
+	if !c.pvInCleanupScope(pv, namespace) {
+		return nil
 	}
 	uid := pv.UID
 	if err := c.typed.CoreV1().PersistentVolumes().Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {

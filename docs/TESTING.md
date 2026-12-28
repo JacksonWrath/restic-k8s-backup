@@ -29,6 +29,11 @@ also checks restore safety, one-shot annotations, Kubernetes ownership, NFS
 validation, managed cleanup, and the order in which snapshot, PV, and PVC
 capacity determine temporary PVC size.
 
+Cleanup tests inspect PV deletion requests for an empty namespace, the
+claim's namespace and an all-namespace invocation. They cover mounted and
+unmounted claims, prebound PVs without a PVC, and changes to ownership or
+`spec.claimRef` between the list and the final read.
+
 The comparison tests bind a Unix socket and retain its inode after close.
 They reject missing regular files and FIFOs, socket substitutions, changed
 bytes or link text, failed lookups and symlink reads, and extra target

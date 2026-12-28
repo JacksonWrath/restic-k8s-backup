@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestNewSuppliesPerOrchestratorRuntimeDefaults(t *testing.T) {
@@ -136,6 +137,58 @@ func TestRunNormalHonorsGlobalCapacityAcrossNamespaces(t *testing.T) {
 	}
 	if len(jobs.Items) != 0 {
 		t.Fatalf("global capacity allowed a new inspection: %#v", jobs.Items)
+	}
+}
+
+func TestRunCleanupScopesPVDeletionToClaimNamespace(t *testing.T) {
+	const instance = "test"
+	pv, pvc, err := kube.BuildManagedNFSInfrastructure(kube.ManagedNFSInfrastructureSpec{
+		Namespace: "apps-b", Instance: instance, Server: "nfs.example.test", Share: "/export", CSIDriver: "nfs.csi.k8s.io",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pvc.UID = "claim-uid"
+	pv.Spec.ClaimRef.UID = pvc.UID
+	pv.Spec.ClaimRef.Kind, pv.Spec.ClaimRef.APIVersion = "PersistentVolumeClaim", "v1"
+
+	for _, tt := range []struct {
+		name, namespace   string
+		mounted, deletePV bool
+	}{
+		{"empty namespace", "apps-a", true, false},
+		{"own namespace mounted", "apps-b", true, false},
+		{"all namespaces mounted", "", true, false},
+		{"other namespace unmounted", "apps-a", false, false},
+		{"own namespace unmounted", "apps-b", false, true},
+		{"all namespaces unmounted", "", false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(pv, pvc,
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps-a"}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps-b"}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps-c"}},
+			)
+			if tt.mounted {
+				if err := client.Tracker().Add(mountingPod(pvc.Namespace, "reader", pvc.Name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := config.Config{Mode: config.ModeCleanup, ClusterName: instance, Namespace: tt.namespace}
+			o := New(kube.NewClient(client, newDynamicClient()), cfg, nil)
+			if err := o.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			deleted := false
+			for _, action := range client.Actions() {
+				if action.Matches("delete", "persistentvolumes") && action.(k8stesting.DeleteAction).GetName() == pv.Name {
+					deleted = true
+				}
+			}
+			if deleted != tt.deletePV {
+				t.Fatalf("DELETE requested for %s = %t, want %t", pv.Name, deleted, tt.deletePV)
+			}
+		})
 	}
 }
 

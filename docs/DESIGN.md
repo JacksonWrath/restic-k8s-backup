@@ -806,9 +806,11 @@ Cleanup proceeds in dependency order:
 5. Managed namespace NFS PVCs and PVs.
 
 Before deletion, each object is read again and must still have both stable
-management labels. An NFS PVC is preserved when any remaining active Pod
-mounts it. Cleanup does not force finalizers, delete unrelated Pods, or touch
-same-named unmanaged resources.
+management labels. Each namespace pass preserves an NFS PVC and its PV when
+an active Pod mounts the claim. A cluster-scoped PV belongs to that pass only
+if its freshly read `spec.claimRef` identifies a PVC in that namespace. The
+reference can precede PVC creation. Cleanup does not force finalizers, delete
+unrelated Pods, or touch same-named unmanaged resources.
 
 The exporter Deployment, its Pods and supporting resources are outside worker
 inventory and explicit cleanup. Its Pods carry stable installation and distinct

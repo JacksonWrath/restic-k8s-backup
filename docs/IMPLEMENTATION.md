@@ -434,7 +434,14 @@ or database consistency. Check application requirements before restart.
 maintenance mode. It selects only resources carrying both stable labels,
 revalidates those labels immediately before deletion, and deletes Jobs/Pods,
 temporary PVCs, VolumeSnapshots, namespace credentials, and managed NFS
-PVCs/PVs in dependency order. It preserves an NFS PVC mounted by an active Pod.
+PVCs/PVs in dependency order. It preserves an NFS PVC mounted by an active Pod
+and the PV backing that claim.
+
+Even with `--namespace` omitted, cleanup processes one namespace at a time.
+It rechecks the PV's `spec.claimRef` before deletion and skips references to
+other namespaces. A valid local reference allows cleanup of a prebound PV
+even if creating the PVC failed. Cleanup warns and leaves a PV with a missing
+or malformed reference for investigation.
 
 Cleanup never deletes repository directories or other NFS data, never forces
 finalizers, and never acts on same-named unmanaged resources. The managed NFS

@@ -396,6 +396,23 @@ func TestManagedCredentialRejectsUnmanagedCollision(t *testing.T) {
 	}
 }
 
+func cleanupNFSPair(t *testing.T) (*corev1.PersistentVolume, *corev1.PersistentVolumeClaim) {
+	t.Helper()
+	pv, pvc, err := BuildManagedNFSInfrastructure(ManagedNFSInfrastructureSpec{
+		Namespace: "apps", Instance: testInstance, Server: "nfs.example.test", Share: "/export", CSIDriver: "nfs.csi.k8s.io",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pv.UID = "pv-uid"
+	return pv, pvc
+}
+
+func cleanupApps(typed *fake.Clientset) error {
+	dynamic := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{volumeSnapshotGVR: "VolumeSnapshotList"})
+	return NewClient(typed, dynamic).CleanupManagedInstallation(context.Background(), "apps", testInstance)
+}
+
 func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	stable, err := StableMetadata(testInstance)
 	if err != nil {
@@ -403,8 +420,7 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	}
 	identity := testIdentity(t, run.OperationBackup)
 	ephemeral, _ := identity.metadata()
-	nfsPV := &corev1.PersistentVolume{ObjectMeta: stable.objectMeta("nfs-pv", "")}
-	nfsPVC := &corev1.PersistentVolumeClaim{ObjectMeta: stable.objectMeta("nfs", "apps"), Spec: corev1.PersistentVolumeClaimSpec{VolumeName: nfsPV.Name}}
+	nfsPV, nfsPVC := cleanupNFSPair(t)
 	clone := &corev1.PersistentVolumeClaim{ObjectMeta: ephemeral.objectMeta("clone", "apps")}
 	workerJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "apps", UID: types.UID("worker-job"), Labels: ephemeral.Labels}}
 	workerPod := controlledWorkerPod("worker-pod", workerJob)
@@ -414,8 +430,7 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 	exporter.Labels["app.kubernetes.io/component"] = "backup-metrics-exporter"
 	activePod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "active", Namespace: "apps"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "nfs", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: nfsPVC.Name}}}}}}
 	typed := fake.NewSimpleClientset(nfsPV, nfsPVC, clone, workerJob, workerPod, orchestratorJob, orchestratorPod, exporter, activePod, &corev1.Secret{ObjectMeta: stable.objectMeta("credential", "apps")})
-	dynamic := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{volumeSnapshotGVR: "VolumeSnapshotList"})
-	if err := NewClient(typed, dynamic).CleanupManagedInstallation(context.Background(), "apps", testInstance); err != nil {
+	if err := cleanupApps(typed); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := typed.CoreV1().PersistentVolumeClaims("apps").Get(context.Background(), clone.Name, metav1.GetOptions{}); err == nil {
@@ -446,6 +461,73 @@ func TestCleanupManagedInstallationPreservesActiveNFSMountAndPV(t *testing.T) {
 		t.Fatal("ephemeral worker Pod survived cleanup")
 	}
 	assertJobDeletedBeforePod(t, typed.Actions(), workerJob.Name, workerPod.Name)
+}
+
+func TestCleanupManagedInstallationPreservesAmbiguousPVs(t *testing.T) {
+	for name, ref := range map[string]*corev1.ObjectReference{
+		"missing reference": nil,
+		"missing namespace": {Name: ManagedNFSClaimName},
+		"missing name":      {Namespace: "apps"},
+		"invalid name":      {Namespace: "apps", Name: "invalid/name"},
+		"field reference":   {Namespace: "apps", Name: ManagedNFSClaimName, FieldPath: "spec.volumeName"},
+		"wrong kind":        {Namespace: "apps", Name: ManagedNFSClaimName, Kind: "Pod"},
+		"wrong API version": {Namespace: "apps", Name: ManagedNFSClaimName, APIVersion: "apps/v1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pv, _ := cleanupNFSPair(t)
+			pv.Spec.ClaimRef = ref
+			typed := fake.NewSimpleClientset(pv)
+			if err := cleanupApps(typed); err != nil {
+				t.Fatal(err)
+			}
+			assertNoDeleteActions(t, typed.Actions())
+		})
+	}
+}
+
+func TestCleanupManagedInstallationRechecksPVBeforeDeletion(t *testing.T) {
+	pv, _ := cleanupNFSPair(t)
+	for _, tt := range []struct {
+		name                  string
+		change                func(*corev1.PersistentVolume)
+		wantDelete, wantError bool
+	}{
+		{name: "prebound without PVC", wantDelete: true},
+		{name: "missing reference", change: func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef = nil }},
+		{name: "foreign namespace", change: func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef.Namespace = "other" }},
+		{name: "lost management label", change: func(pv *corev1.PersistentVolume) { delete(pv.Labels, run.LabelManagedBy) }, wantError: true},
+		{name: "changed instance", change: func(pv *corev1.PersistentVolume) { pv.Labels[run.LabelInstance] = "other" }, wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			typed := fake.NewSimpleClientset(pv)
+			fresh := pv.DeepCopy()
+			if tt.change != nil {
+				tt.change(fresh)
+			}
+			typed.PrependReactor("get", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, fresh, nil
+			})
+			err := cleanupApps(typed)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("cleanup error = %v, want error = %t", err, tt.wantError)
+			}
+			if !tt.wantDelete {
+				assertNoDeleteActions(t, typed.Actions())
+				return
+			}
+			for _, action := range typed.Actions() {
+				if action.Matches("delete", "persistentvolumes") {
+					request := action.(k8stesting.DeleteAction)
+					pre := request.GetDeleteOptions().Preconditions
+					if request.GetName() != pv.Name || pre == nil || pre.UID == nil || *pre.UID != fresh.UID {
+						t.Fatalf("PV deletion did not target the checked UID of %s", pv.Name)
+					}
+					return
+				}
+			}
+			t.Fatal("no deletion requested for prebound PV without a PVC")
+		})
+	}
 }
 
 func controlledWorkerPod(name string, job *batchv1.Job) *corev1.Pod {
