@@ -680,6 +680,13 @@ Pod, scratch PVC, clone and snapshot in dependency order. Retire the temporary
 record only after cleanup. A consumed record permits cleanup only on replay.
 An unresolved projection preserves the worker and artifacts.
 
+When the first verification attempt needs no continuation, record the
+worker result, then save the resource identities in the source PVC's
+`backup.restic.io/verification-cleanup` annotation before deleting the Job.
+After an interruption, resume the remaining deletions before evaluating
+new work. Remove the annotation only after cleanup finishes. Resuming
+cleanup cannot clear a capacity warning or failure marker.
+
 Read-only inspection Jobs are preflight helpers rather than retained workers.
 They are deleted after their terminal result is consumed. The orchestrator
 waits for inspection completion and continues from the result in the same

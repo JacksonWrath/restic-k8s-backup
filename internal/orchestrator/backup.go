@@ -98,7 +98,7 @@ func (o *Orchestrator) parseBackupState(p *corev1.PersistentVolumeClaim) (backup
 			return s, err
 		}
 		// A failed early test can leave a recent verification timestamp.
-		// Keep testing on eligible backups until a restore succeeds.
+		// Keep testing on eligible backups until verification succeeds.
 		if o.config.VerificationInterval > 0 && (warning.Verified == "" || !run.SameCapacity(warning.Configured, capacity)) {
 			s.verificationDue = true
 		}
