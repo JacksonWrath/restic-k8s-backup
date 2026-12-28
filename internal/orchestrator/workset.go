@@ -22,6 +22,7 @@ type workSetItem struct {
 	state    workSetState
 	followup workSetFollowup
 	retry    bool
+	cleanup  bool
 	heldSlot bool
 }
 
@@ -72,7 +73,8 @@ func (o *Orchestrator) captureWorkSet(ctx context.Context, namespaces []string) 
 		}
 		for i := range pvcs {
 			_, retry := pvcs[i].Annotations[run.AnnotationVerificationRetry]
-			items = append(items, workSetItem{pvc: *pvcs[i].DeepCopy(), state: workSetPending, retry: retry})
+			_, cleanup := pvcs[i].Annotations[run.AnnotationVerificationCleanup]
+			items = append(items, workSetItem{pvc: *pvcs[i].DeepCopy(), state: workSetPending, retry: retry, cleanup: cleanup})
 		}
 	}
 	return items, represented, all
@@ -136,7 +138,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				progressed = true
 				continue
 			}
-			if !item.retry && len(workers) != 0 && workers[0].Terminal && item.followup != workSetTerminalResultRecovery {
+			if !item.retry && !item.cleanup && len(workers) != 0 && workers[0].Terminal && item.followup != workSetTerminalResultRecovery {
 				if err := o.startWorkSetLifecycle(ctx, item, workers[0], nil, completions, running); err != nil {
 					item.state = workSetTerminal
 					all = errors.Join(all, fmt.Errorf("%s: %w", key, err))
@@ -182,14 +184,15 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 		available, blockedRetries := o.workSetAvailable(inv, items)
 		// A live handoff has first claim on the slot it held. A retry found
 		// at startup or recovered from a terminal Job must wait its turn.
-		// Both still obey a reduced worker limit after restart.
+		// Interrupted first-pass cleanup also reserves a slot before ordinary
+		// scheduling, even when its original Job is already gone.
 		for _, heldSlot := range []bool{true, false} {
 			for i := range items {
 				item := &items[i]
 				if available <= 0 {
 					break
 				}
-				if !item.retry || item.state != workSetPending || item.heldSlot != heldSlot {
+				if (!item.retry && !item.cleanup) || item.state != workSetPending || item.heldSlot != heldSlot {
 					continue
 				}
 				workers, inspections := workForPVC(inv, item.pvc.Namespace, item.pvc.Name)
@@ -211,7 +214,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 		}
 		for index := range items {
 			item := &items[index]
-			if item.state != workSetPending || item.retry {
+			if item.state != workSetPending || item.retry || item.cleanup {
 				continue
 			}
 			workers, inspections := workForPVC(inv, item.pvc.Namespace, item.pvc.Name)
@@ -294,7 +297,10 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				if completion.outcome.State == pvcLifecycleRetryRetired {
 					item.retry = false
 				}
-				if completion.outcome.State == pvcLifecycleRetryBlocked {
+				if item.cleanup && completion.outcome.State == pvcLifecycleSucceeded {
+					item.cleanup = false
+					item.state = workSetPending
+				} else if completion.outcome.State == pvcLifecycleRetryBlocked {
 					item.state = workSetRetryBlocked
 				} else if completion.outcome.State == pvcLifecycleRetryPending {
 					// Only a recovered backup can still need this invocation's
@@ -466,6 +472,9 @@ func (o *Orchestrator) refreshWorkSetPVC(ctx context.Context, item *workSetItem)
 	if _, present := fresh.Annotations[run.AnnotationVerificationRetry]; present != item.retry {
 		return nil, fmt.Errorf("verification retry state changed during dispatch")
 	}
+	if raw, present := fresh.Annotations[run.AnnotationVerificationCleanup]; present != item.cleanup || (present && raw != item.pvc.Annotations[run.AnnotationVerificationCleanup]) {
+		return nil, fmt.Errorf("verification cleanup state changed during dispatch")
+	}
 	return fresh, nil
 }
 
@@ -480,6 +489,9 @@ func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetI
 	}
 	plan, existingWorker, staleInspection, err := o.workSetLifecyclePlan(fresh, worker, inspection)
 	if err != nil {
+		if item.cleanup {
+			return o.backupFailure(ctx, fresh, "", err, run.ProblemCleanupFailed)
+		}
 		if worker.Job != nil {
 			if worker.Identity.Operation == run.OperationBackup {
 				return o.backupFailure(ctx, fresh, worker.Identity.RunID, err, run.ProblemWorkerFailed)
@@ -497,7 +509,7 @@ func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetI
 	}
 	item.state = workSetRunning
 	// Only a terminal first worker can enter reconciliation without a slot.
-	item.heldSlot = item.retry || !worker.Terminal
+	item.heldSlot = item.retry || item.cleanup || !worker.Terminal
 	running[key] = true
 	go func() {
 		outcome, lifecycleErr := o.runPVCLifecycle(ctx, fresh, plan)
@@ -507,6 +519,13 @@ func (o *Orchestrator) startWorkSetLifecycle(ctx context.Context, item *workSetI
 }
 
 func (o *Orchestrator) workSetLifecyclePlan(pvc *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, inspection *kube.ManagedInspection) (pvcLifecyclePlan, bool, bool, error) {
+	if raw, ok := pvc.Annotations[run.AnnotationVerificationCleanup]; ok {
+		if observed(pvc, run.AnnotationVerificationRetry) != nil || inspection != nil {
+			return pvcLifecyclePlan{}, false, false, fmt.Errorf("competing work during verification cleanup")
+		}
+		pins, err := o.readVerificationCleanup(pvc, raw, worker)
+		return pvcLifecyclePlan{Cleanup: &pins}, false, false, err
+	}
 	if raw, ok := pvc.Annotations[run.AnnotationVerificationRetry]; ok {
 		if o.config.Mode != config.ModeNormal || inspection != nil {
 			return pvcLifecyclePlan{}, false, false, fmt.Errorf("pending verification retry requires normal backup recovery without competing work")

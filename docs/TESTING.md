@@ -75,7 +75,7 @@ Use focused checks while changing sizing, handoff or classification.
 
 ```sh
 go test ./internal/run ./internal/metrics -run Capacity
-go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|Capacity|Verification|Retry'
+go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|Capacity|Verification|Retry|FirstPassCleanup'
 ```
 
 - Validate positive whole bytes, suffixes, numeric equivalence, overflow
@@ -94,9 +94,18 @@ go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|
   cleanup. Check original identities, changed full IDs after tagging,
   lost evidence, duplicate starts, deadline and worker-slot enforcement.
   A continuation must never repeat backup or recreate a pinned target.
-- Replace the clone or larger claim while the retry waits for its first Pod.
-  Verify that the result stays unconsumed. Stall deletion during preparation
-  and cleanup, then check bounded failure and safe recovery.
+- Replace the clone or scratch claim before either worker's first Pod.
+  Inject a snapshot read error and a conflict on the initial handoff.
+  Check that mismatches retain the original evidence and a valid handoff
+  records the backup, warning and retry together.
+- Inject a conflict while recording the retry result, then start source
+  deletion, replace a volume or change a milestone. Verify that the result stays
+  unconsumed. An unrelated edit must survive a successful retry of the
+  write without another worker.
+- Stall deletion during preparation and cleanup. Start a fresh
+  orchestrator after the first Job disappears. Verify ordered cleanup,
+  bounded waits, refusal of replacements, removal of temporary state
+  and preservation of existing warnings and failure markers.
 - Block retry projection or cleanup and check that exactly one slot stays
   reserved. After recovery, check due, forced and not-due backups for a
   previous retry or successful application restore.

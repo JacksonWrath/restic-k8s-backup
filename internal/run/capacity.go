@@ -15,6 +15,7 @@ const (
 	AnnotationVerificationCapacityWarning = "backup.restic.io/verification-capacity-warning"
 	AnnotationRestoreCapacityProblem      = "backup.restic.io/restore-capacity-problem"
 	AnnotationVerificationRetry           = "backup.restic.io/verification-retry"
+	AnnotationVerificationCleanup         = "backup.restic.io/verification-cleanup"
 
 	RestoreTargetENOSPC          = "restore_target_enospc"
 	RestoreTargetUndersized      = "restore_target_undersized"

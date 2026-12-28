@@ -146,7 +146,7 @@ func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.Pe
 		if err != nil {
 			return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
 		}
-		if _, pending := check.Annotations[run.AnnotationVerificationRetry]; pending ||
+		if observed(check, run.AnnotationVerificationRetry) != nil || observed(check, run.AnnotationVerificationCleanup) != nil ||
 			(replacingIncomplete && check.Annotations[run.AnnotationCurrentRun] != string(current)) {
 			return pvcWorkerAuthorization{}, blockedAuthorizationError(fmt.Errorf("backup changed during inspection, preserving resources"))
 		}
@@ -183,6 +183,7 @@ func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.Pe
 	// request that arrived during inspection belongs to the next invocation.
 	expected := map[string]*string{run.AnnotationCurrentRun: nil, run.AnnotationForceBackup: nil}
 	expected[run.AnnotationVerificationRetry] = nil
+	expected[run.AnnotationVerificationCleanup] = nil
 	expected[run.AnnotationRestoreCapacity] = observed(fresh, run.AnnotationRestoreCapacity)
 	expected[run.AnnotationVerificationCapacityWarning] = observed(fresh, run.AnnotationVerificationCapacityWarning)
 	if replacingIncomplete {

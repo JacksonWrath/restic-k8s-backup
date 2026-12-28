@@ -118,6 +118,10 @@ func (o *Orchestrator) prepareVerification(ctx context.Context, pvc *corev1.Pers
 }
 
 func (o *Orchestrator) validateReference(ctx context.Context, snapshot kube.SnapshotSpec, clone kube.ManagedPVCSpec, v verificationContext) error {
+	source := clone.SourcePVC
+	if source.UID != v.Source || source.DeletionTimestamp != nil {
+		return fmt.Errorf("verification source PVC %s/%s was replaced or is terminating", source.Namespace, source.Name)
+	}
 	if _, err := o.kube.ManagedSnapshotUID(ctx, snapshot, v.Snapshot); err != nil {
 		return err
 	}
@@ -125,7 +129,19 @@ func (o *Orchestrator) validateReference(ctx context.Context, snapshot kube.Snap
 	return err
 }
 
-func (o *Orchestrator) cleanupTerminalWorker(ctx context.Context, p *corev1.PersistentVolumeClaim, worker kube.ManagedWorker) error {
+func (o *Orchestrator) validateFirstVerificationInputs(ctx context.Context, source *corev1.PersistentVolumeClaim, id kube.ManagedIdentity, v verificationContext) error {
+	snapshot, clone, first, err := v.specs(source, id)
+	if err != nil {
+		return err
+	}
+	if err := o.validateReference(ctx, snapshot, clone, v); err != nil {
+		return err
+	}
+	_, err = o.kube.ManagedPVCBinding(ctx, first, v.First)
+	return err
+}
+
+func (o *Orchestrator) cleanupTerminalWorker(ctx context.Context, p *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, result run.Result) error {
 	id := worker.Identity
 	if _, frozen := worker.Job.Spec.Template.Annotations[kube.VerificationContextAnnotation]; !frozen {
 		err := o.kube.DeleteManagedWorker(ctx, p.Namespace, worker.Job.Name, id, o.pollInterval)
@@ -138,35 +154,25 @@ func (o *Orchestrator) cleanupTerminalWorker(ctx context.Context, p *corev1.Pers
 	if err != nil {
 		return err
 	}
-	snapshot, clone, first, err := v.specs(p, id)
+	pins := verificationCleanup{Inputs: v, RunID: id.RunID, CompletedAt: result.BackupCompletedAt, Job: worker.Job.UID, Pod: worker.PodUID}
+	raw, err := json.Marshal(pins)
+	if err != nil || len(raw) > maxCleanupBytes {
+		return fmt.Errorf("cannot encode verification cleanup record")
+	}
+	// The Job holds the only copy of the pins. Save them after projection
+	// and before removing either member of the Job/Pod pair.
+	expected := map[string]*string{run.AnnotationVerificationCleanup: nil, run.AnnotationVerificationRetry: nil}
+	set := map[string]string{run.AnnotationVerificationCleanup: string(raw)}
+	updated, err := o.kube.ValidateAndPatchPVCAnnotations(ctx, p, expected, set, func(current *corev1.PersistentVolumeClaim) error {
+		if err := pins.validate(current); err != nil {
+			return err
+		}
+		return o.validateFirstVerificationInputs(ctx, current, id, v)
+	})
 	if err != nil {
 		return err
 	}
-	// Check the same reference and target before using a successful result
-	// to clear a warning. A replacement bearing the same labels is unsafe.
-	if err = o.validateReference(ctx, snapshot, clone, v); err != nil {
-		return err
-	}
-	if _, err = o.kube.ManagedPVCBinding(ctx, first, v.First); err != nil {
-		return err
-	}
-	pins := verificationRetry{Inputs: v, RunID: id.RunID, FirstJob: worker.Job.UID, Image: o.config.ResticImage, Deadline: o.config.WorkerActiveDeadline}
-	spec, err := pins.workerSpec(p, id, false)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, pins.Deadline)
-	defer cancel()
-	if err = o.kube.DeletePinnedWorker(ctx, spec, worker.Job.UID, worker.PodUID, o.pollInterval); err != nil {
-		return err
-	}
-	if err = o.kube.DeletePinnedPVC(ctx, first, v.First, o.pollInterval); err != nil {
-		return err
-	}
-	if err = o.kube.DeletePinnedPVC(ctx, clone, v.Clone, o.pollInterval); err != nil {
-		return err
-	}
-	return o.kube.DeletePinnedSnapshot(ctx, snapshot, v.Snapshot, o.pollInterval)
+	return o.finishFirstVerificationCleanup(ctx, updated, pins)
 }
 
 func (v verificationContext) specs(pvc *corev1.PersistentVolumeClaim, id kube.ManagedIdentity) (kube.SnapshotSpec, kube.ManagedPVCSpec, kube.ManagedPVCSpec, error) {
@@ -185,6 +191,11 @@ func (v verificationContext) specs(pvc *corev1.PersistentVolumeClaim, id kube.Ma
 // warning. Neither a successful backup alone nor an edit proves recovery.
 func (o *Orchestrator) clearCapacityWarning(ctx context.Context, pvc *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, r run.Result) error {
 	if !r.Verification.Succeeded || pvc.Annotations[run.AnnotationVerificationCapacityWarning] == "" {
+		return nil
+	}
+	// A milestone already present before projection means cleanup was
+	// interrupted, possibly before its pins could be saved.
+	if pvc.Annotations[run.AnnotationLastBackupRun] == string(r.RunID) {
 		return nil
 	}
 	v, err := frozenVerification(worker, pvc)
@@ -208,6 +219,7 @@ func (o *Orchestrator) clearCapacityWarning(ctx context.Context, pvc *corev1.Per
 		run.AnnotationLastVerificationCompletedAt: &r.VerificationCompletedAt,
 		run.AnnotationLastBackupRun:               ptr(string(r.RunID)),
 		run.AnnotationLastBackupCompletedAt:       &r.BackupCompletedAt,
+		run.AnnotationVerificationCleanup:         nil,
 		run.AnnotationCurrentRun:                  nil, run.AnnotationVerificationRetry: nil,
 	}
 	_, err = o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, expected, nil, run.AnnotationVerificationCapacityWarning)

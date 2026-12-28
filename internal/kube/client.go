@@ -163,6 +163,12 @@ var ErrPVCAnnotationPrecondition = errors.New("PVC annotation precondition faile
 // conflict retry reads a fresh resourceVersion and rechecks every selected old
 // value. Preconditions, readback failures, and non-conflict errors are not retried.
 func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, source *corev1.PersistentVolumeClaim, expected map[string]*string, set map[string]string, remove ...string) (*corev1.PersistentVolumeClaim, error) {
+	return c.ValidateAndPatchPVCAnnotations(ctx, source, expected, set, nil, remove...)
+}
+
+// ValidateAndPatchPVCAnnotations also checks any external inputs on every
+// attempt. The patch uses the resourceVersion of the PVC passed to validate.
+func (c *Client) ValidateAndPatchPVCAnnotations(ctx context.Context, source *corev1.PersistentVolumeClaim, expected map[string]*string, set map[string]string, validate func(*corev1.PersistentVolumeClaim) error, remove ...string) (*corev1.PersistentVolumeClaim, error) {
 	namespace, name := source.Namespace, source.Name
 	var updated *corev1.PersistentVolumeClaim
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -183,6 +189,11 @@ func (c *Client) CompareAndPatchPVCAnnotations(ctx context.Context, source *core
 			}
 			if !found || got != *want {
 				return fmt.Errorf("%w: PVC %s/%s annotation %s changed before exact patch", ErrPVCAnnotationPrecondition, namespace, name, key)
+			}
+		}
+		if validate != nil {
+			if err := validate(current); err != nil {
+				return err
 			}
 		}
 		annotations := make(map[string]any, len(set)+len(remove))

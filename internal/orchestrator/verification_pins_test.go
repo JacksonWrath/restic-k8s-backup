@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -11,8 +12,10 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -88,8 +91,12 @@ func TestRetryRejectsChangedInputsBeforeFirstPod(t *testing.T) {
 }
 
 func TestVerificationPinnedDeletionDeadline(t *testing.T) {
+	for _, target := range []string{"verify", "clone"} {
+		t.Run("first-pass-cleanup/"+target, func(t *testing.T) {
+			testFirstPassCleanup(t, target, "stall")
+		})
+	}
 	for _, tc := range []struct{ phase, resource, prefix string }{
-		{"first-pass-cleanup", "persistentvolumeclaims", "verify-data-"},
 		{"retry-preparation", "jobs", "backup-data-"},
 		{"retry-preparation", "pods", "backup-data-"},
 		{"retry-preparation", "persistentvolumeclaims", "verify-data-"},
@@ -99,14 +106,6 @@ func TestVerificationPinnedDeletionDeadline(t *testing.T) {
 			o, c := retryFixture(t, true)
 			o.config.RecordBackupProblems = true
 			o.config.WorkerActiveDeadline = 100 * time.Millisecond
-			if tc.phase == "first-pass-cleanup" {
-				installControlledWorkSetJobs(t, c, func(job *batchv1.Job) (bool, bool, string, error) {
-					if job.Spec.Template.Spec.Containers[0].Args[0] == "backup" {
-						return true, true, backupMessage(job, true), nil
-					}
-					return true, true, absentInspectionMessage(job), nil
-				})
-			}
 			interrupted := errors.New("interrupted before first deletion")
 			restart := tc.phase == "retry-preparation"
 			if restart {
@@ -158,12 +157,6 @@ func TestVerificationPinnedDeletionDeadline(t *testing.T) {
 					t.Fatalf("missing %s after stalled cleanup: %v", prefix, err)
 				}
 			}
-			if tc.phase == "first-pass-cleanup" {
-				if a[run.AnnotationVerificationRetry] != "" || a[run.AnnotationLastVerificationCompletedAt] != backupCompletion {
-					t.Fatalf("unexpected first-pass milestones: %v", a)
-				}
-				return
-			}
 			var r verificationRetry
 			if err := json.Unmarshal([]byte(a[run.AnnotationVerificationRetry]), &r); err != nil {
 				t.Fatal(err)
@@ -193,5 +186,178 @@ func TestVerificationPinnedDeletionDeadline(t *testing.T) {
 				t.Fatal("launched another retry or left a Job after expiration")
 			}
 		})
+	}
+}
+
+func TestFirstPassCleanupRecovery(t *testing.T) {
+	t.Run("persist-pins", func(t *testing.T) {
+		testFirstPassCleanup(t, "record", "transient")
+	})
+	t.Run("pod/transient", func(t *testing.T) {
+		testFirstPassCleanup(t, "pod", "transient")
+	})
+	for _, target := range []string{"verify", "clone"} {
+		for _, obstruction := range []string{"transient", "replacement"} {
+			t.Run(target+"/"+obstruction, func(t *testing.T) {
+				testFirstPassCleanup(t, target, obstruction)
+			})
+		}
+	}
+}
+
+func testFirstPassCleanup(t *testing.T, target, obstruction string) {
+	t.Helper()
+	source := enabledPVC("apps", "data")
+	if target == "clone" || target == "record" {
+		// An interrupted clean verification cannot resolve an older warning.
+		w := run.CapacityWarning{RunID: testRunID(t, "1111111111111111"), Initial: "8Mi", Bound: "8Mi", Retry: "16Mi", SnapshotID: strings.Repeat("a", 64)}
+		raw, err := w.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.Annotations = map[string]string{run.AnnotationVerificationCapacityWarning: raw}
+	}
+	c, dynamic := fake.NewSimpleClientset(source), newDynamicClient()
+	markSnapshotsReady(dynamic)
+	markPVCsBound(c)
+	installControlledWorkSetJobs(t, c, func(job *batchv1.Job) (bool, bool, string, error) {
+		if job.Spec.Template.Spec.Containers[0].Args[0] == "backup" {
+			return true, true, backupMessage(job, true), nil
+		}
+		return true, true, absentInspectionMessage(job), nil
+	})
+	c.PrependReactor("delete", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if strings.HasPrefix(a.(k8stesting.DeleteAction).GetName(), "backup-data-") {
+			obj, err := c.Tracker().Get(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"), source.Namespace, source.Name)
+			if err != nil {
+				return true, nil, err
+			}
+			annotations := obj.(*corev1.PersistentVolumeClaim).Annotations
+			if annotations[run.AnnotationVerificationCleanup] == "" || annotations[run.AnnotationLastVerificationCompletedAt] != backupCompletion {
+				return true, nil, errors.New("deleting worker before persisting cleanup pins and milestones")
+			}
+		}
+		return false, nil, nil
+	})
+	interrupted := errors.New("temporary deletion failure")
+	block := true
+	if target == "record" {
+		c.PrependReactor("patch", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			var patch struct{ Metadata metav1.ObjectMeta }
+			if err := json.Unmarshal(a.(k8stesting.PatchAction).GetPatch(), &patch); err != nil {
+				return true, nil, err
+			}
+			if block && patch.Metadata.Annotations[run.AnnotationVerificationCleanup] != "" {
+				return true, nil, interrupted
+			}
+			return false, nil, nil
+		})
+	}
+	resource, prefix := "persistentvolumeclaims", target+"-data-"
+	if target == "pod" {
+		resource, prefix = "pods", "backup-data-"
+	}
+	c.PrependReactor("delete", resource, func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if !block || !strings.HasPrefix(a.(k8stesting.DeleteAction).GetName(), prefix) {
+			return false, nil, nil
+		}
+		if obstruction == "stall" {
+			return true, nil, nil
+		}
+		return true, nil, interrupted
+	})
+	invoke := func() error {
+		t.Helper()
+		o := testOrchestratorWithDynamic(c, dynamic)
+		o.config.RecordBackupProblems = true
+		o.config.VerificationInterval = 24 * time.Hour
+		o.config.WorkerActiveDeadline = 100 * time.Millisecond
+		o.pollInterval = time.Millisecond
+		o.now = func() time.Time { at, _ := run.ParseMilestoneTime(backupCompletion); return at.Add(time.Minute) }
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		err := runCapturedWorkSet(ctx, o, "apps")
+		if ctx.Err() != nil {
+			t.Fatalf("caller deadline reached during cleanup: %v", err)
+		}
+		return err
+	}
+	want := interrupted
+	if obstruction == "stall" {
+		want = context.DeadlineExceeded
+	}
+	if err := invoke(); !errors.Is(err, want) {
+		t.Fatalf("expected cleanup interruption, got %v", err)
+	}
+	p := pvcForTest(t, c)
+	a := p.Annotations
+	id := fullRunID(t, a[run.AnnotationLastBackupRun])
+	assertProblems(t, p, id, run.ProblemCleanupFailed)
+	if a[run.AnnotationLastBackupCompletedAt] != backupCompletion || a[run.AnnotationLastVerificationCompletedAt] != backupCompletion ||
+		a[run.AnnotationLastPruneCompletedAt] != backupCompletion || a[run.AnnotationCurrentRun] != "" || a[run.AnnotationVerificationRetry] != "" ||
+		a[run.AnnotationVerificationCapacityWarning] != source.Annotations[run.AnnotationVerificationCapacityWarning] || (a[run.AnnotationVerificationCleanup] == "") != (target == "record") {
+		t.Fatalf("unexpected first-pass milestones or cleanup state: %v", a)
+	}
+	claims := c.CoreV1().PersistentVolumeClaims(p.Namespace)
+	assertRemaining := func(finished bool) {
+		t.Helper()
+		check := func(name string, present bool, err error) {
+			t.Helper()
+			if (present && err != nil) || (!present && !apierrors.IsNotFound(err)) {
+				t.Fatalf("expected %s present=%t: %v", name, present, err)
+			}
+		}
+		jobName := resourceName("backup", p.Name, id)
+		_, err := c.BatchV1().Jobs(p.Namespace).Get(t.Context(), jobName, metav1.GetOptions{})
+		check("Job", !finished && target == "record", err)
+		_, err = c.CoreV1().Pods(p.Namespace).Get(t.Context(), jobName+"-pod", metav1.GetOptions{})
+		check("Pod", !finished && (target == "pod" || target == "record"), err)
+		for _, prefix := range []string{"verify", "clone"} {
+			_, err := claims.Get(t.Context(), resourceName(prefix, p.Name, id), metav1.GetOptions{})
+			check(prefix, !finished && (prefix == "clone" || target != "clone"), err)
+		}
+		_, err = dynamic.Tracker().Get(testSnapshotGVR, p.Namespace, resourceName("snapshot", p.Name, id))
+		check("snapshot", !finished, err)
+	}
+	assertRemaining(false)
+	c.ClearActions()
+	if obstruction == "stall" {
+		if err := invoke(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("restarted cleanup did not wait for deletion: %v", err)
+		}
+		assertRemaining(false)
+	}
+	block = false
+	if obstruction == "replacement" {
+		claim, err := claims.Get(t.Context(), resourceName(target, p.Name, id), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim.UID = "replacement"
+		if _, err = claims.Update(t.Context(), claim, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		a[run.AnnotationForceBackup] = "true"
+		if _, err = claims.Update(t.Context(), p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if err = invoke(); err == nil {
+			t.Fatal("accepted a replacement during cleanup")
+		}
+		assertRemaining(false)
+	} else {
+		if err := invoke(); err != nil {
+			t.Fatal(err)
+		}
+		assertRemaining(true)
+		delete(a, run.AnnotationVerificationCleanup)
+	}
+	if after := pvcForTest(t, c).Annotations; !maps.Equal(a, after) {
+		t.Fatalf("unexpected changes during cleanup replay: got %v, want %v", after, a)
+	}
+	for _, action := range c.Actions() {
+		if action.GetVerb() == "create" || (obstruction == "replacement" && action.GetVerb() == "delete") {
+			t.Fatalf("unexpected %s %s during cleanup replay", action.GetVerb(), action.GetResource().Resource)
+		}
 	}
 }

@@ -76,9 +76,15 @@ func (o *Orchestrator) beginVerificationRetry(ctx context.Context, pvc *corev1.P
 	}
 	expected := backupPreconditions(pvc.Annotations)
 	expected[run.AnnotationVerificationRetry] = nil
+	expected[run.AnnotationVerificationCleanup] = nil
 	expected[run.AnnotationVerificationCapacityWarning] = observed(pvc, run.AnnotationVerificationCapacityWarning)
 	set := map[string]string{run.AnnotationLastBackupRun: string(r.RunID), run.AnnotationLastBackupCompletedAt: r.CompletedAt, run.AnnotationVerificationRetry: raw, run.AnnotationVerificationCapacityWarning: warning}
-	if _, err = o.kube.CompareAndPatchPVCAnnotations(ctx, pvc, expected, set, run.AnnotationCurrentRun); err != nil {
+	// The Pod mounts claims by name. A replacement could have appeared
+	// between freezing the Job's inputs and observing its failed result.
+	validate := func(current *corev1.PersistentVolumeClaim) error {
+		return o.validateFirstVerificationInputs(ctx, current, worker.Identity, v)
+	}
+	if _, err = o.kube.ValidateAndPatchPVCAnnotations(ctx, pvc, expected, set, validate, run.AnnotationCurrentRun); err != nil {
 		return o.backupFailure(ctx, pvc, r.RunID, err, run.ProblemMilestoneRecordingFailed)
 	}
 	o.logger.Warn("backup milestone recorded, verification needs additional capacity", "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", r.RunID, "snapshot_id", r.SnapshotID, "requested", w.Initial, "bound", w.Bound, "retry_request", w.Retry)
@@ -183,6 +189,7 @@ func (r verificationRetry) workerSpec(pvc *corev1.PersistentVolumeClaim, id kube
 
 func retryPreconditions(p *corev1.PersistentVolumeClaim) map[string]*string {
 	expected := backupPreconditions(p.Annotations)
+	expected[run.AnnotationVerificationCleanup] = nil
 	expected[run.AnnotationVerificationRetry] = observed(p, run.AnnotationVerificationRetry)
 	expected[run.AnnotationVerificationCapacityWarning] = observed(p, run.AnnotationVerificationCapacityWarning)
 	return expected
@@ -190,7 +197,7 @@ func retryPreconditions(p *corev1.PersistentVolumeClaim) map[string]*string {
 
 // Keep the Job and input volumes through all result and milestone writes.
 // A failed compare-and-patch is resumed by rereading the durable pins.
-func (o *Orchestrator) saveRetry(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, result run.Result, problems ...run.ProblemReason) (*corev1.PersistentVolumeClaim, error) {
+func (o *Orchestrator) saveRetry(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, result run.Result, validate func(*corev1.PersistentVolumeClaim) error, problems ...run.ProblemReason) (*corev1.PersistentVolumeClaim, error) {
 	raw, err := r.encode()
 	if err != nil {
 		return nil, err
@@ -228,7 +235,7 @@ func (o *Orchestrator) saveRetry(ctx context.Context, p *corev1.PersistentVolume
 			return nil, err
 		}
 	}
-	updated, err := o.kube.CompareAndPatchPVCAnnotations(ctx, p, expected, set)
+	updated, err := o.kube.ValidateAndPatchPVCAnnotations(ctx, p, expected, set, validate)
 	if err != nil {
 		return nil, o.backupFailure(ctx, p, r.RunID, err, run.ProblemMilestoneRecordingFailed)
 	}
@@ -260,7 +267,7 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 	}
 	stopRetry := func(cause error, reason run.ProblemReason) error {
 		r.Resolved = true
-		updated, e := o.saveRetry(ctx, p, r, run.Result{}, reason)
+		updated, e := o.saveRetry(ctx, p, r, run.Result{}, nil, reason)
 		if e != nil {
 			return errors.Join(cause, e)
 		}
@@ -311,7 +318,7 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 				}
 				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
 			}
-			p, err = o.saveRetry(ctx, p, r, run.Result{})
+			p, err = o.saveRetry(ctx, p, r, run.Result{}, nil)
 			if err != nil {
 				return err
 			}
@@ -330,7 +337,7 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 			return fmt.Errorf("retry PVC is not a fresh larger volume")
 		}
 		r.Target = binding
-		p, err = o.saveRetry(ctx, p, r, run.Result{})
+		p, err = o.saveRetry(ctx, p, r, run.Result{}, nil)
 		if err != nil {
 			return err
 		}
@@ -359,7 +366,7 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 				return fmt.Errorf("retry Job has no UID")
 			}
 		}
-		p, err = o.saveRetry(ctx, p, r, run.Result{})
+		p, err = o.saveRetry(ctx, p, r, run.Result{}, nil)
 		if err != nil {
 			return err
 		}
@@ -376,22 +383,28 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 	return o.recordRetryResult(ctx, p, r, worker, extra)
 }
 
-func (o *Orchestrator) refreshRetryInputs(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, extra kube.ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error) {
+func (o *Orchestrator) validateRetryInputs(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, extra kube.ManagedPVCSpec) error {
 	snapshot, clone, _, err := r.Inputs.specs(p, extra.Identity)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err = o.validateReference(ctx, snapshot, clone, r.Inputs); err != nil {
-		return nil, err
+		return err
 	}
-	if _, err = o.kube.ManagedPVCBinding(ctx, extra, r.Target); err != nil {
+	extra.SourcePVC = p
+	_, err = o.kube.ManagedPVCBinding(ctx, extra, r.Target)
+	return err
+}
+
+func (o *Orchestrator) refreshRetryInputs(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, extra kube.ManagedPVCSpec) (*corev1.PersistentVolumeClaim, error) {
+	if err := o.validateRetryInputs(ctx, p, r, extra); err != nil {
 		return nil, err
 	}
 	fresh, err := o.kube.RefreshPVC(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	if fresh.DeletionTimestamp != nil || !sameBackupBaseline(fresh.Annotations, p.Annotations) ||
+	if fresh.DeletionTimestamp != nil || observed(fresh, run.AnnotationVerificationCleanup) != nil || !sameBackupBaseline(fresh.Annotations, p.Annotations) ||
 		fresh.Annotations[run.AnnotationVerificationRetry] != p.Annotations[run.AnnotationVerificationRetry] ||
 		fresh.Annotations[run.AnnotationVerificationCapacityWarning] != p.Annotations[run.AnnotationVerificationCapacityWarning] {
 		return nil, fmt.Errorf("verification handoff changed")
@@ -427,14 +440,13 @@ func (o *Orchestrator) recordRetryResult(ctx context.Context, p *corev1.Persiste
 			problems = nil
 		}
 	}
-	// The Job names its claims, so even an exact terminal result cannot
-	// prove that the original clone and target survived the wait. Keep the
-	// pre-wait milestone preconditions for the conditional patch.
-	if _, checkErr := o.refreshRetryInputs(ctx, p, r, extra); checkErr != nil {
-		return checkErr
+	// Keep the pre-wait milestone preconditions, but recheck the actual
+	// volumes on every attempt, including after a source patch conflict.
+	validate := func(current *corev1.PersistentVolumeClaim) error {
+		return o.validateRetryInputs(ctx, current, r, extra)
 	}
 	r.Resolved = true
-	updated, writeErr := o.saveRetry(ctx, p, r, evidence.Result, problems...)
+	updated, writeErr := o.saveRetry(ctx, p, r, evidence.Result, validate, problems...)
 	if writeErr != nil {
 		return errors.Join(err, writeErr)
 	}

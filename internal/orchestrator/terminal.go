@@ -102,7 +102,7 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			all = errors.Join(all, fmt.Errorf("record terminal %s worker %s: %w", worker.Identity.Operation, worker.Job.Name, err))
 			continue
 		}
-		err = o.cleanupTerminalWorker(ctx, pvc, worker)
+		err = o.cleanupTerminalWorker(ctx, pvc, worker, result)
 		if err != nil {
 			blocked = true
 			if result.Operation == run.OperationBackup {
@@ -200,8 +200,8 @@ func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.P
 			return err
 		}
 		a := fresh.Annotations
-		if _, pending := a[run.AnnotationVerificationRetry]; pending {
-			return fmt.Errorf("PVC %s/%s has a verification handoff, cannot project ordinary backup milestones", pvc.Namespace, pvc.Name)
+		if observed(fresh, run.AnnotationVerificationRetry) != nil || observed(fresh, run.AnnotationVerificationCleanup) != nil {
+			return fmt.Errorf("PVC %s/%s has pending verification work, cannot project ordinary backup milestones", pvc.Namespace, pvc.Name)
 		}
 		current, hasCurrent := a[run.AnnotationCurrentRun]
 		sameRun := a[run.AnnotationLastBackupRun] == string(id)
@@ -228,6 +228,7 @@ func (o *Orchestrator) recordBackupMilestones(ctx context.Context, pvc *corev1.P
 		}
 		expected := backupPreconditions(a)
 		expected[run.AnnotationVerificationRetry] = nil
+		expected[run.AnnotationVerificationCleanup] = nil
 		if len(problems) > 0 && o.tracksProblems(fresh) {
 			marker, err := mergeProblems(a, id, problems)
 			if err != nil {

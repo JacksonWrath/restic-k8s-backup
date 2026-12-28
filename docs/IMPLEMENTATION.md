@@ -86,12 +86,13 @@ The supported PVC annotations are:
 | `backup.restic.io/restore-allow-non-empty=true` | One-shot authorization to restore to a non-empty target in restore-only mode. |
 
 The orchestrator owns the optional [`backup.restic.io/backup-problems`](#backup-health-exporter)
-annotation and three capacity annotations. Keep these out of declarative PVC
-overrides. All use the `backup.restic.io/` prefix.
+annotation and the following verification and recovery annotations. Keep
+these out of declarative PVC overrides. All use the `backup.restic.io/` prefix.
 
 | State | Lifetime |
 | --- | --- |
 | `verification-retry` | Temporary handoff through cleanup. Never edit or use it to restart work. |
+| `verification-cleanup` | Temporary first-attempt resource identities, removed after the last deletion is confirmed. |
 | `verification-capacity-warning` | Initial shortfall, including any proved larger success, until a later backup verifies on its first attempt and finishes all required work and cleanup. |
 | `restore-capacity-problem` | Confirmed application target shortfall until a successful explicit restore. |
 
@@ -229,9 +230,13 @@ backup. A zero verification interval disables testing. A running backup uses
 its original decision and cannot clear a warning against a changed policy.
 
 If the first verification restore demonstrably runs out of target blocks,
-the orchestrator records the backup and warning. It removes the first Job,
-Pod and scratch claim and retains the snapshot, read-only clone and worker
-slot. The single `verify-retry` Job restores the same complete ID on a fresh
+the orchestrator checks the source, snapshot, clone and scratch claim
+against the failed Job's recorded identities. A mismatch or read error
+leaves `current-run` and the worker evidence in place. When the checks
+pass, one update records the backup, warning and retry and clears
+`current-run`. The orchestrator removes the first Job, Pod and scratch
+claim and retains the snapshot, read-only clone and worker slot.
+The single `verify-retry` Job restores the same complete ID on a fresh
 larger claim and compares against the same clone. It never backs up again.
 The larger request adds the greater of one fifth rounded up or 8 MiB to
 the larger of the first request and actual bound capacity, then rounds up
@@ -247,9 +252,10 @@ provisioning the larger claim. It runs from the handoff and does not restart
 on the next invocation. The retry Job has its own active deadline.
 
 Before accepting the retry result, the orchestrator rechecks the source,
-snapshot, clone, larger claim and handoff. A mismatch preserves the
-unresolved warning and worker evidence. The retry holds one worker slot
-through projection and cleanup. A blocked retry leaves other slots
+snapshot, clone, larger claim, handoff and affected milestones. After a
+write conflict it repeats these checks against the new source version.
+A mismatch preserves the unresolved warning and worker evidence. The retry
+holds one slot through projection and cleanup. A blocked retry leaves other slots
 available. Each cleanup pass for pinned verification resources is bounded
 by the worker deadline. A timeout does not prove deletion.
 
@@ -257,6 +263,14 @@ Resolve pending work before switching to restore-only mode or upgrading the
 image. Never delete the record, scratch volume or clone to force a new
 attempt. A consumed record can finish cleanup only. Preserve ambiguous
 evidence and inspect the parent log before proceeding.
+
+For a first attempt that needs no continuation, the orchestrator saves
+`verification-cleanup` after recording the result and before deleting the
+Job. If cleanup stops, the next invocation checks the remaining Job, Pod,
+scratch claim, clone and snapshot in that order before deciding whether
+new work is due. A same-name replacement blocks cleanup. Leave the record
+intact and inspect the parent log. Finishing interrupted cleanup runs no
+Restic commands and clears neither a capacity warning nor a failure marker.
 
 | Verification outcome | Backup and verification | Maintenance and status |
 | --- | --- | --- |

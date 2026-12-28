@@ -70,6 +70,7 @@ type pvcWorkerAuthorization struct {
 // inspection results, one-shot annotation timing, and resource construction.
 // A reattached worker is mutually exclusive with an inspection reservation.
 type pvcLifecyclePlan struct {
+	Cleanup          *verificationCleanup
 	Retry            *verificationRetry
 	Inspection       *pvcInspectionReservation
 	ReattachedWorker *kube.ManagedWorker
@@ -84,6 +85,12 @@ type pvcLifecyclePlan struct {
 func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.PersistentVolumeClaim, plan pvcLifecyclePlan) (pvcLifecycleOutcome, error) {
 	if pvc == nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC is required")
+	}
+	if plan.Cleanup != nil {
+		if err := o.finishFirstVerificationCleanup(ctx, pvc, *plan.Cleanup); err != nil {
+			return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, o.backupFailure(ctx, pvc, plan.Cleanup.RunID, err, run.ProblemCleanupFailed)
+		}
+		return pvcLifecycleOutcome{State: pvcLifecycleSucceeded}, nil
 	}
 	if plan.Retry != nil {
 		err := o.continueVerification(ctx, pvc, *plan.Retry)
