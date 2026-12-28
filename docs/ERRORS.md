@@ -32,6 +32,12 @@ only recognized target write failures and a matching final error, plus zero
 available blocks with free inodes on the destination. A progress summary
 reporting all files restored does not prove success.
 
+The orchestrator also checks the worker container's termination status.
+The worker must exit with code 1 and no signal, with matching failed Job
+and Pod evidence. An unexpected exit such as 137 or 143, an OOM kill or
+a deadline failure contradicts a reported shortfall. Inspect the Job
+conditions and container status before drawing conclusions about capacity.
+
 - **Verification.** The first failure preserves the completed backup. The
   orchestrator can restore that same full ID once more into a fresh, larger
   temporary claim. Until larger success is proved, this reason stays on the

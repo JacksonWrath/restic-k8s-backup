@@ -40,6 +40,12 @@ func verificationWorker(t *testing.T, retry bool) (WorkerSpec, *batchv1.Job, *co
 		spec.Env = append(spec.Env, waitWorkerSpec(t).Env[3:]...)
 		envNamed(spec.Env, "RESTIC_WORKER_VERIFY").Value = "true"
 	}
+	job, pod := failedCapacityWorker(t, spec, result)
+	return spec, job, pod
+}
+
+func failedCapacityWorker(t *testing.T, spec WorkerSpec, result run.Result) (*batchv1.Job, *corev1.Pod) {
+	t.Helper()
 	job := waitJob(t, func() (*batchv1.Job, error) { return BuildWorkerJob(spec) })
 	job.Status.Failed = 1
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonBackoffLimitExceeded}}
@@ -50,7 +56,7 @@ func verificationWorker(t *testing.T, retry bool) (WorkerSpec, *batchv1.Job, *co
 		t.Fatal(err)
 	}
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: WorkerContainerName, State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: string(encoded), Reason: "Error", ExitCode: 1}}}}
-	return spec, job, pod
+	return job, pod
 }
 
 func TestReattachedVerificationContextRequiresInitialVerificationWorker(t *testing.T) {
@@ -132,9 +138,32 @@ func TestVerifyRetryInventoryAndExactContract(t *testing.T) {
 }
 
 func TestCapacityFailureNeedsMatchingJobPodAndExit(t *testing.T) {
-	spec, job, pod := verificationWorker(t, false)
+	for _, retry := range []bool{false, true} {
+		spec, job, pod := verificationWorker(t, retry)
+		t.Run(spec.Args[0], func(t *testing.T) { checkCapacityFailureStatus(t, spec, job, pod) })
+	}
+	t.Run("restore", func(t *testing.T) {
+		spec := waitWorkerSpec(t)
+		spec.Identity = testIdentity(t, run.OperationRestore)
+		spec.Args = []string{"restore"}
+		spec.ClonePVCName = ""
+		spec.TargetPVCName, spec.TargetPVCUID = spec.Identity.SourcePVC, "target-uid"
+		spec.Env = append(spec.Env[:2:2],
+			corev1.EnvVar{Name: "RESTIC_WORKER_SNAPSHOT", Value: strings.Repeat("a", run.FullSnapshotIDLength)},
+			corev1.EnvVar{Name: "RESTIC_WORKER_ALLOW_NON_EMPTY", Value: "false"},
+		)
+		job, pod := failedCapacityWorker(t, spec, run.Result{
+			Version: run.ResultVersion, RunID: spec.Identity.RunID, Operation: run.OperationRestore,
+			Restore: run.ComponentResult{Attempted: true}, ErrorCode: run.RestoreTargetENOSPC, Error: "restore target exhausted",
+		})
+		checkCapacityFailureStatus(t, spec, job, pod)
+	})
+}
+
+func checkCapacityFailureStatus(t *testing.T, spec WorkerSpec, job *batchv1.Job, pod *corev1.Pod) {
+	t.Helper()
 	for name, change := range map[string]func(*batchv1.Job, *corev1.Pod){
-		"confirmed":           func(*batchv1.Job, *corev1.Pod) {},
+		"confirmed exit 1":    nil,
 		"failed count only":   func(j *batchv1.Job, _ *corev1.Pod) { j.Status.Conditions = nil },
 		"deadline":            func(j *batchv1.Job, _ *corev1.Pod) { j.Status.Conditions[0].Reason = batchv1.JobReasonDeadlineExceeded },
 		"succeeded":           func(j *batchv1.Job, _ *corev1.Pod) { j.Status = batchv1.JobStatus{Succeeded: 1} },
@@ -143,6 +172,9 @@ func TestCapacityFailureNeedsMatchingJobPodAndExit(t *testing.T) {
 		"pod succeeded":       func(_ *batchv1.Job, p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded },
 		"evicted":             func(_ *batchv1.Job, p *corev1.Pod) { p.Status.Reason = "Evicted" },
 		"zero exit":           func(_ *batchv1.Job, p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.ExitCode = 0 },
+		"exit 2":              func(_ *batchv1.Job, p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.ExitCode = 2 },
+		"exit 137":            func(_ *batchv1.Job, p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.ExitCode = 137 },
+		"exit 143":            func(_ *batchv1.Job, p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.ExitCode = 143 },
 		"signal":              func(_ *batchv1.Job, p *corev1.Pod) { p.Status.ContainerStatuses[0].State.Terminated.Signal = 9 },
 		"OOM": func(_ *batchv1.Job, p *corev1.Pod) {
 			p.Status.ContainerStatuses[0].State.Terminated.Reason = "OOMKilled"
@@ -150,12 +182,14 @@ func TestCapacityFailureNeedsMatchingJobPodAndExit(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			j, p := job.DeepCopy(), pod.DeepCopy()
-			change(j, p)
+			if change != nil {
+				change(j, p)
+			}
 			_, succeeded := managedJobCompletion(j.Status)
 			worker := ManagedWorker{Job: j, PodUID: p.UID, Identity: spec.Identity, Terminal: true, Succeeded: succeeded}
 			client := NewClient(fake.NewSimpleClientset(j, p), nil)
 			got, err := client.WorkerResult(context.Background(), worker)
-			if err != nil || got.ContradictoryStatus != (name != "confirmed") || got.ErrorCode != run.RestoreTargetENOSPC {
+			if err != nil || got.ContradictoryStatus != (change != nil) || got.ErrorCode != run.RestoreTargetENOSPC {
 				t.Fatalf("worker result = %+v, %v", got, err)
 			}
 			worker.PodUID = "other"

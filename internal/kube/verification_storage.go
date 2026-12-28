@@ -78,6 +78,33 @@ func validateManagedPVCSpec(actual, expected *corev1.PersistentVolumeClaim, iden
 	return nil
 }
 
+// LookupManagedPVC checks a claim even after preparation expires. A volume
+// can be assigned before binding completes. Expose its name for collision
+// checks, but report capacity only for a confirmed binding.
+func (c *Client) LookupManagedPVC(ctx context.Context, spec ManagedPVCSpec) (PVCBinding, error) {
+	expected, err := BuildManagedPVC(spec)
+	if err != nil {
+		return PVCBinding{}, err
+	}
+	pvc, err := c.GetPVC(ctx, expected.Namespace, expected.Name)
+	if apierrors.IsNotFound(err) {
+		return PVCBinding{}, nil
+	}
+	if err != nil {
+		return PVCBinding{}, fmt.Errorf("get managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
+	}
+	if pvc.DeletionTimestamp != nil || pvc.UID == "" || pvc.Name != expected.Name || pvc.Namespace != expected.Namespace {
+		return PVCBinding{}, fmt.Errorf("managed PVC %s/%s is terminating or has inconsistent identity", expected.Namespace, expected.Name)
+	}
+	if err := validateManagedPVCSpec(pvc, expected, spec.Identity); err != nil {
+		return PVCBinding{}, err
+	}
+	if pvc.Status.Phase == corev1.ClaimBound {
+		return checkPVCBinding(pvc, PVCBinding{})
+	}
+	return PVCBinding{UID: pvc.UID, VolumeName: pvc.Spec.VolumeName}, nil
+}
+
 // EnsureManagedPVC is only for the unpinned creation phase. A lost create
 // response can be reconciled against the same deterministic specification.
 func (c *Client) EnsureManagedPVC(ctx context.Context, spec ManagedPVCSpec) (types.UID, error) {

@@ -25,7 +25,7 @@ const (
 	pvcLifecycleRecoveryRequired
 	pvcLifecycleNoop
 	pvcLifecycleRetryPending
-	pvcLifecycleRetryBlocked
+	pvcLifecycleVerificationBlocked
 	pvcLifecycleRetryRetired
 )
 
@@ -88,7 +88,7 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 	}
 	if plan.Cleanup != nil {
 		if err := o.finishFirstVerificationCleanup(ctx, pvc, *plan.Cleanup); err != nil {
-			return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, o.backupFailure(ctx, pvc, plan.Cleanup.RunID, err, run.ProblemCleanupFailed)
+			return pvcLifecycleOutcome{State: pvcLifecycleVerificationBlocked}, o.backupFailure(ctx, pvc, plan.Cleanup.RunID, err, run.ProblemCleanupFailed)
 		}
 		return pvcLifecycleOutcome{State: pvcLifecycleSucceeded}, nil
 	}
@@ -99,7 +99,7 @@ func (o *Orchestrator) runPVCLifecycle(ctx context.Context, pvc *corev1.Persiste
 			// The slot is free, but the initial shortfall still fails this invocation.
 			return pvcLifecycleOutcome{State: pvcLifecycleRetryRetired}, err
 		}
-		return pvcLifecycleOutcome{State: pvcLifecycleRetryBlocked}, err
+		return pvcLifecycleOutcome{State: pvcLifecycleVerificationBlocked}, err
 	}
 	if plan.Inspection != nil && plan.ReattachedWorker != nil {
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked}, fmt.Errorf("PVC lifecycle cannot have both inspection and reattached worker")
@@ -224,9 +224,9 @@ func (o *Orchestrator) finishPVCLifecycleWorker(ctx context.Context, pvc *corev1
 		return pvcLifecycleOutcome{State: pvcLifecycleBlocked, Worker: &worker.Identity}, err
 	}
 	reconciliation, err := o.reconcileTerminalWorkers(ctx, fresh, []kube.ManagedWorker{worker})
-	if reconciliation.retry {
+	if reconciliation.verificationPending {
 		if reconciliation.blocked {
-			return pvcLifecycleOutcome{State: pvcLifecycleRetryBlocked, Worker: &worker.Identity}, err
+			return pvcLifecycleOutcome{State: pvcLifecycleVerificationBlocked, Worker: &worker.Identity}, err
 		}
 		return pvcLifecycleOutcome{State: pvcLifecycleRetryPending, Worker: &worker.Identity}, nil
 	}

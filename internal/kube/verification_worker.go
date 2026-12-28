@@ -5,10 +5,54 @@ import (
 	"fmt"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+// LookupRetryWorker recovers an interrupted UID write. An inventory hit
+// pins the observed identity even if the Job disappears before the wait.
+// A miss requires checking the name and surviving Pods without selectors.
+func (c *Client) LookupRetryWorker(ctx context.Context, spec WorkerSpec, job *batchv1.Job) (types.UID, error) {
+	expected, err := BuildWorkerJob(spec)
+	if err != nil {
+		return "", err
+	}
+	if job == nil {
+		job, err = c.typed.BatchV1().Jobs(spec.Namespace).Get(ctx, spec.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, err := c.pinnedWorkerPod(ctx, expected, "")
+			return "", err
+		}
+		if err != nil {
+			return "", fmt.Errorf("get retry Job %s/%s: %w", spec.Namespace, spec.Name, err)
+		}
+	}
+	if job.UID == "" || job.Namespace != spec.Namespace || job.Name != spec.Name {
+		return "", fmt.Errorf("retry Job %s/%s has inconsistent identity", spec.Namespace, spec.Name)
+	}
+	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
+		return "", err
+	}
+	if err := validateWorkerJobCompatibility(job, expected); err != nil {
+		return "", err
+	}
+	return job.UID, nil
+}
+
+// RetryWorkerResult checks for surviving Pods outside the Job selector
+// before projecting a result. Cleanup would detect them too late.
+func (c *Client) RetryWorkerResult(ctx context.Context, worker ManagedWorker) (TerminalResult, error) {
+	pod, err := c.pinnedWorkerPod(ctx, worker.Job, worker.PodUID)
+	if err != nil {
+		return TerminalResult{}, err
+	}
+	if pod == nil || worker.PodUID == "" || pod.UID != worker.PodUID {
+		return TerminalResult{}, fmt.Errorf("retry Pod for Job %s/%s disappeared or changed", worker.Job.Namespace, worker.Job.Name)
+	}
+	return c.WorkerResult(ctx, worker)
+}
 
 // DeletePinnedWorker can resume after either member of the pair disappeared.
 // Even a surviving Pod must still show its exact controlling Job UID. Waiting

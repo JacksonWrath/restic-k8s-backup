@@ -90,10 +90,18 @@ go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|
   Check redaction of multiline passwords in plain and JSON diagnostics
   without altering the worker environment or classification.
   Exercise the pinned binary before changing the classifier.
+- Pair a valid exhaustion result with worker exit 1, then vary the exit,
+  signal, OOM status and Job deadline. Check the initial backup, continuation
+  and explicit restore. Contradictory status must prevent retry dispatch.
 - Inject interruptions at projection, claim replacement, Job creation and
   cleanup. Check original identities, changed full IDs after tagging,
   lost evidence, duplicate starts, deadline and worker-slot enforcement.
   A continuation must never repeat backup or recreate a pinned target.
+- Interrupt the UID patch after creating the larger claim or retry Job.
+  Restart before and after the preparation deadline. Check compatible
+  reattachment, orphan Pods, lost management labels and denied reads.
+  Distinguish a refused initial create from failure to observe existing
+  work. Check that every surviving claim remains tracked.
 - Replace the clone or scratch claim before either worker's first Pod.
   Inject a snapshot read error and a conflict on the initial handoff.
   Check that mismatches retain the original evidence and a valid handoff
@@ -106,9 +114,12 @@ go test ./internal/restic ./internal/kube ./internal/orchestrator -run 'Restore|
   orchestrator after the first Job disappears. Verify ordered cleanup,
   bounded waits, refusal of replacements, removal of temporary state
   and preservation of existing warnings and failure markers.
-- Block retry projection or cleanup and check that exactly one slot stays
-  reserved. After recovery, check due, forced and not-due backups for a
-  previous retry or successful application restore.
+- Block retry projection or first-attempt cleanup on restart. Inject
+  conflicting inspections, including an active-to-terminal transition.
+  Check that one slot stays reserved and a second slot remains usable.
+  After recovery, check ordered cleanup, slot release and a single due
+  check. Cover forced and not-due backups after a retry or successful
+  application restore.
 - Check preflight refusal before consent, incomplete resize, explicit
   recovery after partial writes and no automatic restore replacement.
   Keep confirmed target problems independent of verification warnings.

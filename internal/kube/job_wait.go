@@ -334,18 +334,19 @@ func managedJobDeadline(job *batchv1.Job) (time.Time, error) {
 // safe zero-Pod state needed by the bounded waiters. Existing direct
 // observation remains strict through exactWorkerPod.
 func (c *Client) exactWorkerPodOrNone(ctx context.Context, job *batchv1.Job) (*corev1.Pod, error) {
+	if job.UID == "" {
+		return nil, fmt.Errorf("worker Job %s/%s has no UID", job.Namespace, job.Name)
+	}
 	return c.findWorkerPod(ctx, job, "", metav1.ListOptions{LabelSelector: "job-name=" + job.Name})
 }
 
 func (c *Client) pinnedWorkerPod(ctx context.Context, job *batchv1.Job, podUID types.UID) (*corev1.Pod, error) {
-	// A missing or changed label must not hide a still-present pinned Pod.
+	// A missing or changed label must not hide a still-present Pod. When
+	// the Job UID was never saved, any related Pod is ambiguous evidence.
 	return c.findWorkerPod(ctx, job, podUID, metav1.ListOptions{})
 }
 
 func (c *Client) findWorkerPod(ctx context.Context, job *batchv1.Job, podUID types.UID, opts metav1.ListOptions) (*corev1.Pod, error) {
-	if job.UID == "" {
-		return nil, fmt.Errorf("worker Job %s/%s has no UID", job.Namespace, job.Name)
-	}
 	pods, err := c.typed.CoreV1().Pods(job.Namespace).List(ctx, opts)
 	if err != nil {
 		return nil, fmt.Errorf("list Pods for worker Job %s/%s: %w", job.Namespace, job.Name, err)
@@ -356,11 +357,12 @@ func (c *Client) findWorkerPod(ctx context.Context, job *batchv1.Job, podUID typ
 		controller := metav1.GetControllerOf(pod)
 		sameRun := job.Labels[run.LabelRunID] != "" && pod.Labels[run.LabelRunID] == job.Labels[run.LabelRunID] &&
 			pod.Labels[run.LabelInstance] == job.Labels[run.LabelInstance] && pod.Labels[run.LabelSourcePVC] == job.Labels[run.LabelSourcePVC]
-		if !sameRun && pod.Labels["job-name"] != job.Name && pod.Labels[batchv1.JobNameLabel] != job.Name &&
-			(podUID == "" || pod.UID != podUID) && (controller == nil || controller.UID != job.UID) {
+		relatedOwner := controller != nil && (controller.Kind == "Job" && controller.Name == job.Name || job.UID != "" && controller.UID == job.UID)
+		if !sameRun && !relatedOwner && pod.Labels["job-name"] != job.Name && pod.Labels[batchv1.JobNameLabel] != job.Name &&
+			(podUID == "" || pod.UID != podUID) {
 			continue
 		}
-		if controller == nil || controller.Kind != "Job" || controller.Name != job.Name || controller.UID != job.UID {
+		if job.UID == "" || controller == nil || controller.Kind != "Job" || controller.Name != job.Name || controller.UID != job.UID {
 			return nil, fmt.Errorf("Pod %s/%s selected for worker Job %s has an uncertain controller", pod.Namespace, pod.Name, job.Name)
 		}
 		matched = append(matched, pod)

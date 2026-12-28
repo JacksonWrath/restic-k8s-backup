@@ -11,8 +11,8 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -33,7 +33,7 @@ type verificationRetry struct {
 	Job          types.UID           `json:"job,omitempty"`
 	Pod          types.UID           `json:"pod,omitempty"`
 	Resolved     bool                `json:"resolved,omitempty"`
-	observedJob  types.UID
+	observedJob  *batchv1.Job
 }
 
 func (r verificationRetry) encode() (string, error) {
@@ -144,7 +144,7 @@ func (o *Orchestrator) readVerificationRetry(pvc *corev1.PersistentVolumeClaim, 
 			if r.Target.Bytes <= 0 || (r.Job != "" && worker.Job.UID != r.Job) || worker.Job.UID == "" || (r.Resolved && (r.Job == "" || !worker.Terminal)) {
 				return r, fmt.Errorf("unexpected retry Job")
 			}
-			r.observedJob = worker.Job.UID
+			r.observedJob = worker.Job
 		default:
 			return r, fmt.Errorf("unknown Job during verification retry")
 		}
@@ -277,19 +277,19 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 		remaining := r.PrepareUntil.Sub(o.now())
 		prep, cancel := context.WithTimeout(ctx, remaining)
 		defer cancel()
+		reconcile := prep
+		if remaining <= 0 {
+			// An expired handoff may still have a first Job, Pod or
+			// either scratch claim. Only reconciliation gets a fresh timeout.
+			var stop context.CancelFunc
+			reconcile, stop = context.WithTimeout(ctx, r.Deadline)
+			defer stop()
+		}
 		if r.Target.UID == "" {
-			deletion := prep
-			if remaining <= 0 {
-				// An expired handoff may still have a first Job, Pod or
-				// scratch claim. Only their cleanup gets a fresh timeout.
-				var stop context.CancelFunc
-				deletion, stop = context.WithTimeout(ctx, r.Deadline)
-				defer stop()
-			}
-			if err = o.kube.DeletePinnedWorker(deletion, initial, r.FirstJob, r.FirstPod, o.pollInterval); err != nil {
+			if err = o.kube.DeletePinnedWorker(reconcile, initial, r.FirstJob, r.FirstPod, o.pollInterval); err != nil {
 				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemCleanupFailed)
 			}
-			if err = o.kube.DeletePinnedPVC(deletion, first, r.Inputs.First, o.pollInterval); err != nil {
+			if err = o.kube.DeletePinnedPVC(reconcile, first, r.Inputs.First, o.pollInterval); err != nil {
 				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemCleanupFailed)
 			}
 		}
@@ -299,39 +299,46 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 		if capacityErr != nil {
 			return stopRetry(capacityErr, run.ProblemVerificationVolumeFailed)
 		}
-		if r.Target.UID == "" {
+		binding, err := o.kube.LookupManagedPVC(reconcile, extra)
+		if err != nil {
+			return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
+		}
+		if r.Target.UID != "" && r.Target.UID != binding.UID {
+			return o.backupFailure(ctx, p, r.RunID, fmt.Errorf("pinned retry PVC disappeared or was replaced"), run.ProblemVerificationVolumeFailed)
+		}
+		if binding.UID == "" {
 			if prep.Err() != nil {
-				// The claim create may have succeeded before the UID patch
-				// was interrupted. Cleanup still checks the complete spec.
-				claim, getErr := o.kube.GetPVC(ctx, p.Namespace, extra.Name)
-				if getErr == nil {
-					r.Target.UID = claim.UID
-				} else if !kube.IsNotFound(getErr) {
-					return getErr
-				}
 				return stopRetry(prep.Err(), run.ProblemVerificationVolumeFailed)
 			}
-			r.Target.UID, err = o.kube.EnsureManagedPVC(prep, extra)
+			binding.UID, err = o.kube.EnsureManagedPVC(prep, extra)
 			if err != nil {
-				if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
+				if kube.IsCreateRefused(err) {
 					return stopRetry(err, run.ProblemVerificationVolumeFailed)
 				}
 				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
 			}
-			p, err = o.saveRetry(ctx, p, r, run.Result{}, nil)
+		}
+		if binding.Bytes == 0 {
+			if binding.VolumeName == r.Inputs.First.VolumeName || binding.VolumeName == r.Inputs.Clone.VolumeName {
+				return fmt.Errorf("retry PVC was assigned an existing input volume")
+			}
+			if r.Target.UID == "" {
+				r.Target.UID = binding.UID
+				p, err = o.saveRetry(ctx, p, r, run.Result{}, nil)
+				if err != nil {
+					return err
+				}
+			}
+			if err = o.kube.WaitForManagedPVCBound(prep, p.Namespace, extra.Name, id, o.pollInterval); err != nil {
+				if ctx.Err() == nil && errors.Is(prep.Err(), context.DeadlineExceeded) {
+					return stopRetry(err, run.ProblemVerificationVolumeFailed)
+				}
+				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
+			}
+			binding, err = o.kube.ManagedPVCBinding(prep, extra, r.Target)
 			if err != nil {
-				return err
+				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
 			}
-		}
-		if err = o.kube.WaitForManagedPVCBound(prep, p.Namespace, extra.Name, id, o.pollInterval); err != nil {
-			if ctx.Err() == nil && errors.Is(prep.Err(), context.DeadlineExceeded) {
-				return stopRetry(err, run.ProblemVerificationVolumeFailed)
-			}
-			return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
-		}
-		binding, err := o.kube.ManagedPVCBinding(prep, extra, r.Target)
-		if err != nil {
-			return o.backupFailure(ctx, p, r.RunID, err, run.ProblemVerificationVolumeFailed)
 		}
 		if binding.Bytes <= r.Inputs.First.Bytes || binding.VolumeName == r.Inputs.First.VolumeName || binding.VolumeName == r.Inputs.Clone.VolumeName {
 			return fmt.Errorf("retry PVC is not a fresh larger volume")
@@ -347,7 +354,10 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 		return err
 	}
 	if r.Job == "" {
-		r.Job = r.observedJob
+		r.Job, err = o.kube.LookupRetryWorker(ctx, spec, r.observedJob)
+		if err != nil {
+			return o.backupFailure(ctx, p, r.RunID, err, run.ProblemWorkerFailed)
+		}
 		if r.Job == "" {
 			if !o.now().Before(r.PrepareUntil) {
 				return stopRetry(context.DeadlineExceeded, run.ProblemVerificationVolumeFailed)
@@ -356,7 +366,7 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 			// also exclusively claims an untouched directory on the pinned volume.
 			job, err := o.kube.CreateWorker(ctx, spec)
 			if err != nil {
-				if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
+				if kube.IsCreateRefused(err) {
 					return stopRetry(err, run.ProblemWorkerFailed)
 				}
 				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemWorkerFailed)
@@ -416,7 +426,7 @@ func (o *Orchestrator) refreshRetryInputs(ctx context.Context, p *corev1.Persist
 }
 
 func (o *Orchestrator) recordRetryResult(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry, worker kube.ManagedWorker, extra kube.ManagedPVCSpec) error {
-	evidence, err := o.kube.WorkerResult(ctx, worker)
+	evidence, err := o.kube.RetryWorkerResult(ctx, worker)
 	var problems []run.ProblemReason
 	if err != nil {
 		if !errors.Is(err, kube.ErrUnreadableWorkerResult) {

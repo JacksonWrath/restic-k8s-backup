@@ -32,7 +32,7 @@ const (
 	workSetPending workSetState = iota
 	workSetRunning
 	workSetTerminal
-	workSetRetryBlocked
+	workSetVerificationBlocked
 )
 
 type workSetFollowup uint8
@@ -133,7 +133,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 			key := workSetKey(item.pvc.Namespace, item.pvc.Name)
 			workers, inspections := workForPVC(inv, item.pvc.Namespace, item.pvc.Name)
 			if err := validatePVCWorkMultiplicity(workers, inspections); err != nil {
-				item.state = workSetTerminal
+				item.state = o.failedStartState(item)
 				all = errors.Join(all, fmt.Errorf("%s: %w", key, err))
 				progressed = true
 				continue
@@ -160,7 +160,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 			}
 			workers, inspections := workForPVC(inv, item.pvc.Namespace, item.pvc.Name)
 			if len(workers) == 1 && !workers[0].Terminal {
-				if err := o.startWorkSetLifecycle(ctx, item, workers[0], nil, completions, running); err != nil {
+				if err := o.startWorkSetLifecycle(ctx, item, workers[0], inspectionPointer(inspections), completions, running); err != nil {
 					item.state = o.failedStartState(item)
 					all = errors.Join(all, fmt.Errorf("%s: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), err))
 				} else {
@@ -170,7 +170,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 			}
 			if len(inspections) == 1 && !inspections[0].Terminal {
 				if err := o.startWorkSetLifecycle(ctx, item, kube.ManagedWorker{}, &inspections[0], completions, running); err != nil {
-					item.state = workSetTerminal
+					item.state = o.failedStartState(item)
 					all = errors.Join(all, fmt.Errorf("%s: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), err))
 				} else {
 					progressed = true
@@ -181,7 +181,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 			continue
 		}
 
-		available, blockedRetries := o.workSetAvailable(inv, items)
+		available, blocked := o.workSetAvailable(inv, items)
 		// A live handoff has first claim on the slot it held. A retry found
 		// at startup or recovered from a terminal Job must wait its turn.
 		// Interrupted first-pass cleanup also reserves a slot before ordinary
@@ -202,7 +202,7 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				}
 				if err := o.startWorkSetLifecycle(ctx, item, worker, inspectionPointer(inspections), completions, running); err != nil {
 					item.state = o.failedStartState(item)
-					if item.state == workSetRetryBlocked {
+					if item.state == workSetVerificationBlocked {
 						available--
 					}
 					all = errors.Join(all, fmt.Errorf("%s: %w", workSetKey(item.pvc.Namespace, item.pvc.Name), err))
@@ -271,8 +271,8 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 		}
 
 		if len(running) == 0 {
-			if blockedRetries > 0 && blockedRetries >= o.config.MaxWorkers {
-				return errors.Join(all, fmt.Errorf("unresolved verification retries hold all worker slots"))
+			if blocked > 0 && blocked >= o.config.MaxWorkers {
+				return errors.Join(all, fmt.Errorf("unresolved verification work holds all worker slots"))
 			}
 			// Pending work can be blocked only by inventory-only active work or a
 			// reduced limit. Poll rather than returning and making a later Cron wake
@@ -300,8 +300,8 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 				if item.cleanup && completion.outcome.State == pvcLifecycleSucceeded {
 					item.cleanup = false
 					item.state = workSetPending
-				} else if completion.outcome.State == pvcLifecycleRetryBlocked {
-					item.state = workSetRetryBlocked
+				} else if completion.outcome.State == pvcLifecycleVerificationBlocked {
+					item.state = workSetVerificationBlocked
 				} else if completion.outcome.State == pvcLifecycleRetryPending {
 					// Only a recovered backup can still need this invocation's
 					// due check after its verification handoff retires.
@@ -334,10 +334,10 @@ func (o *Orchestrator) runWorkSet(ctx context.Context, namespaces []string, item
 }
 
 func (o *Orchestrator) failedStartState(item *workSetItem) workSetState {
-	// A failed recovery read leaves the handoff unresolved even if the
-	// retry Job becomes terminal before the next inventory.
-	if item.retry && o.config.Mode == config.ModeNormal {
-		return workSetRetryBlocked
+	// A failed recovery read or conflicting inventory leaves the reservation
+	// unresolved even if the last active Job finishes before the next inventory.
+	if item.cleanup || (item.retry && o.config.Mode == config.ModeNormal) {
+		return workSetVerificationBlocked
 	}
 	return workSetTerminal
 }
@@ -357,7 +357,7 @@ func (c workSetCompletion) canReevaluateBackup() bool {
 
 func workSetComplete(items []workSetItem) bool {
 	for index := range items {
-		if items[index].state != workSetTerminal && items[index].state != workSetRetryBlocked {
+		if items[index].state != workSetTerminal && items[index].state != workSetVerificationBlocked {
 			return false
 		}
 	}
@@ -409,12 +409,12 @@ func inspectionPointer(items []kube.ManagedInspection) *kube.ManagedInspection {
 	return &items[0]
 }
 
-func (o *Orchestrator) workSetAvailable(inv *inventory, items []workSetItem) (available, blockedRetries int) {
+func (o *Orchestrator) workSetAvailable(inv *inventory, items []workSetItem) (available, blocked int) {
 	available = o.config.MaxWorkers - inv.active
 	for index := range items {
 		item := &items[index]
-		if item.state == workSetRetryBlocked {
-			blockedRetries++
+		if item.state == workSetVerificationBlocked {
+			blocked++
 		} else if item.state != workSetRunning {
 			continue
 		}
@@ -422,7 +422,7 @@ func (o *Orchestrator) workSetAvailable(inv *inventory, items []workSetItem) (av
 			available--
 		}
 	}
-	return available, blockedRetries
+	return available, blocked
 }
 
 func (o *Orchestrator) waitForWorkSetPoll(ctx context.Context) error {

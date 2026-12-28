@@ -483,15 +483,15 @@ func terminatedWorkerStatus(pod *corev1.Pod) (*corev1.ContainerStatus, error) {
 	return found, nil
 }
 
-// Capacity evidence can authorize another writer. A failed count alone does
-// not prove the controller has finished, or distinguish a deadline failure.
+// Capacity evidence can authorize another writer. The worker CLI exits 1
+// when it reports an error. A failed Pod count alone cannot rule out a deadline.
 func confirmedWorkerFailure(job *batchv1.Job, pod *corev1.Pod, status *corev1.ContainerStatus) bool {
 	exit := status.State.Terminated
 	if job.DeletionTimestamp != nil || job.Status.Active != 0 || job.Status.Succeeded != 0 || job.Status.Failed > 1 ||
 		(job.Status.Terminating != nil && *job.Status.Terminating > 0) ||
 		pod.UID == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodFailed || pod.Status.Reason != "" ||
 		status.RestartCount != 0 || status.State.Waiting != nil || status.State.Running != nil ||
-		exit.ExitCode <= 0 || exit.Signal != 0 || (exit.Reason != "" && exit.Reason != "Error") {
+		exit.ExitCode != 1 || exit.Signal != 0 || (exit.Reason != "" && exit.Reason != "Error") {
 		return false
 	}
 	failed := false
@@ -630,6 +630,17 @@ func workerVolumes(spec WorkerSpec, nfsClaim string) ([]corev1.Volume, []corev1.
 	return volumes, mounts
 }
 
+// A denied GET after AlreadyExists leaves the object unobserved. Only a
+// refusal of the create request itself can conclude preparation failed.
+type createError struct{ error }
+
+func (e *createError) Unwrap() error { return e.error }
+
+func IsCreateRefused(err error) bool {
+	var create *createError
+	return errors.As(err, &create) && (apierrors.IsForbidden(create) || apierrors.IsInvalid(create) || apierrors.IsBadRequest(create))
+}
+
 func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Job, error) {
 	if spec.JobUID != "" {
 		return nil, fmt.Errorf("cannot create a worker with a pinned Job UID")
@@ -644,7 +655,7 @@ func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Jo
 		return created, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("create worker Job %s/%s: %w", spec.Namespace, spec.Name, err)
+		return nil, &createError{fmt.Errorf("create worker Job %s/%s: %w", spec.Namespace, spec.Name, err)}
 	}
 	existing, err := jobs.Get(ctx, spec.Name, metav1.GetOptions{})
 	if err != nil {
@@ -853,7 +864,7 @@ func (c *Client) createManagedPVC(ctx context.Context, expected *corev1.Persiste
 			return nil, fmt.Errorf("get existing managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
 		}
 	} else if err != nil {
-		return nil, fmt.Errorf("create managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)
+		return nil, &createError{fmt.Errorf("create managed PVC %s/%s: %w", expected.Namespace, expected.Name, err)}
 	}
 	if pvc.DeletionTimestamp != nil {
 		return nil, fmt.Errorf("managed PVC %s/%s is terminating", expected.Namespace, expected.Name)

@@ -23,9 +23,9 @@ const (
 // milestones could not be recorded. Only unreadable results are eligible for
 // the exact current-run inspection fallback.
 type terminalReconciliation struct {
-	retry     bool
-	evidence  terminalEvidence
-	uncertain []kube.ManagedIdentity
+	verificationPending bool
+	evidence            terminalEvidence
+	uncertain           []kube.ManagedIdentity
 	// Observation, projection and cleanup failures all block replacement.
 	blocked bool
 }
@@ -67,19 +67,20 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 			return terminalReconciliation{blocked: true}, fmt.Errorf("restore result does not match the authorized snapshot for Job %s", worker.Job.Name)
 		}
 		if result.ErrorCode != "" {
-			o.logger.Error("restore target exhausted", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID, "code", result.ErrorCode, "error", result.Error)
 			if evidence.ContradictoryStatus || worker.Succeeded {
 				err := fmt.Errorf("contradictory worker status for %s", result.ErrorCode)
 				if result.Operation == run.OperationBackup {
 					err = o.backupFailure(ctx, pvc, result.RunID, err, run.ProblemWorkerResultFailed)
+					return terminalReconciliation{verificationPending: true, blocked: true}, err
 				}
 				return terminalReconciliation{blocked: true}, err
 			}
+			o.logger.Error("restore target exhausted", "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID, "code", result.ErrorCode, "error", result.Error)
 			if result.Operation == run.OperationBackup {
 				if err := o.beginVerificationRetry(ctx, pvc, worker, result); err != nil {
-					return terminalReconciliation{retry: true, blocked: true}, err
+					return terminalReconciliation{verificationPending: true, blocked: true}, err
 				}
-				return terminalReconciliation{evidence: terminalEvidenceKnown, retry: true}, nil
+				return terminalReconciliation{evidence: terminalEvidenceKnown, verificationPending: true}, nil
 			}
 			if err := o.restoreProblem(ctx, pvc, result.ErrorCode); err != nil {
 				return terminalReconciliation{blocked: true}, err
@@ -109,6 +110,11 @@ func (o *Orchestrator) reconcileTerminalWorkers(ctx context.Context, pvc *corev1
 				err = o.backupFailure(ctx, pvc, result.RunID, err, run.ProblemCleanupFailed)
 			}
 			all = errors.Join(all, fmt.Errorf("cleanup terminal %s worker %s: %w", result.Operation, worker.Job.Name, err))
+			// Pinned cleanup can outlive the Job. Keep its reservation even
+			// when inventory can no longer see the worker.
+			if _, pinned := worker.Job.Spec.Template.Annotations[kube.VerificationContextAnnotation]; result.Operation == run.OperationBackup && pinned {
+				return terminalReconciliation{evidence: terminalEvidenceKnown, verificationPending: true, blocked: true}, all
+			}
 			continue
 		}
 		o.logger.Info("worker resources cleaned", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "operation", result.Operation, "run_id", result.RunID)

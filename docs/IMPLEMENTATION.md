@@ -251,13 +251,23 @@ deadline covers removal of the first Job, Pod and scratch claim as well as
 provisioning the larger claim. It runs from the handoff and does not restart
 on the next invocation. The retry Job has its own active deadline.
 
+An interruption can leave a larger claim or retry Job in Kubernetes before
+the handoff records its UID. Recovery validates the resource's ownership and
+configuration before recording that UID. It can reattach a compatible Job
+even after preparation expires. A refused first create ends the retry and
+leaves the warning in place.
+
+If a lookup fails, ownership is unclear or a Pod survives its Job, preserve
+the handoff and storage. Check API access, management labels and Pod owner
+references before running again. If a pinned Job and its Pod are both gone,
+the retry ends without proof of verification. No replacement Job runs.
+
 Before accepting the retry result, the orchestrator rechecks the source,
 snapshot, clone, larger claim, handoff and affected milestones. After a
 write conflict it repeats these checks against the new source version.
-A mismatch preserves the unresolved warning and worker evidence. The retry
-holds one slot through projection and cleanup. A blocked retry leaves other slots
-available. Each cleanup pass for pinned verification resources is bounded
-by the worker deadline. A timeout does not prove deletion.
+A mismatch preserves the unresolved warning and worker evidence. Each
+cleanup pass for pinned verification resources is bounded by the worker
+deadline. A timeout does not prove deletion.
 
 Resolve pending work before switching to restore-only mode or upgrading the
 image. Never delete the record, scratch volume or clone to force a new
@@ -271,6 +281,12 @@ scratch claim, clone and snapshot in that order before deciding whether
 new work is due. A same-name replacement blocks cleanup. Leave the record
 intact and inspect the parent log. Finishing interrupted cleanup runs no
 Restic commands and clears neither a capacity warning nor a failure marker.
+
+Blocked verification recovery holds one worker slot per affected PVC, even
+after the last Job becomes terminal. This includes interrupted first-attempt
+cleanup and conflicting inspections. Other PVCs can use the remaining slots.
+If blocked recoveries occupy every slot, the invocation reports failure and
+leaves pending work for a later invocation.
 
 | Verification outcome | Backup and verification | Maintenance and status |
 | --- | --- | --- |

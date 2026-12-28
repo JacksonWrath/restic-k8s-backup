@@ -40,7 +40,12 @@ func interruptedLiveRetry(t *testing.T, ctx context.Context) (*Orchestrator, *fa
 	interrupted := errors.New("interrupted while observing retry")
 	stopped := false
 	c.PrependReactor("get", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		if !stopped && strings.HasPrefix(a.(k8stesting.GetAction).GetName(), "verify-retry-") {
+		name := a.(k8stesting.GetAction).GetName()
+		if !stopped && strings.HasPrefix(name, "verify-retry-") {
+			// A lookup before dispatch must still see the absent Job.
+			if _, err := c.Tracker().Get(a.GetResource(), a.GetNamespace(), name); err != nil {
+				return true, nil, err
+			}
 			stopped = true
 			return true, nil, interrupted
 		}
