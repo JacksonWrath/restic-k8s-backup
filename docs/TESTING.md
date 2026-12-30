@@ -54,7 +54,14 @@ paths. Socket binding must be allowed in the test's temporary directory.
   parent Job log after worker cleanup. The PVC receives no diagnostic text.
 - Cancellation preserves active work for the next invocation.
 - An unresolved result or failed milestone update preserves the evidence
-  and prevents a successful orchestrator exit.
+  and its worker slot. With one slot, a malformed inspection blocks
+  dispatch for the remaining PVCs. With two slots, an independent PVC can
+  still run.
+- A retained backup in restore-only mode requires a fresh inspection and
+  restore. A retained restore of a different ID records the proved
+  milestone, leaves the pending request and consent intact, and starts
+  no writer. Newest selection is compared read-only, including after
+  interruption.
 
 Focused conflict regression checks:
 

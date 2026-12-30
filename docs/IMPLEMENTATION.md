@@ -127,11 +127,10 @@ operation label. Names alone never establish ownership.
 ## Normal backup workflow
 
 The Cron schedule determines when the orchestrator checks for work. Each
-invocation discovers enabled PVCs once and accounts for active Jobs. A
-safely resolved failure on one PVC lets the others continue. The orchestrator
-rereads each queued PVC before dispatch, so a force request or restore
-selection added after discovery can affect the current invocation. Set
-requests before starting the Job.
+invocation discovers enabled PVCs and their requests once and accounts for
+active Jobs. Set requests before starting the Job. The orchestrator rechecks
+the live PVC before dispatch and leaves later requests for the next
+invocation. A safely resolved failure on one PVC lets the others continue.
 
 A backup is due when there is no prior successful backup, the full
 `--backup-interval` has elapsed since the snapshot time, or the PVC has a
@@ -211,9 +210,11 @@ Job and Pod are deleted. The orchestrator waits for the Pod object to disappear
 before deleting temporary snapshots and PVCs, then reuses the released slot
 for another PVC in the work set. It exits only after the entire work set has
 been processed: each PVC is either a conclusive no-op or has reached safely
-resolved terminal projection and cleanup. Workers with unresolved results or
-unrecorded successful milestones are left intact for a later invocation or
-operator inspection and make the invocation fail.
+resolved terminal projection and cleanup. Uncertain Job identity, unreadable
+results, or failed milestone writes preserve the available evidence and
+hold a slot for the remainder of the invocation. Other PVCs can use the
+remaining slots. If unresolved work holds all slots, the invocation reports
+the queued PVCs and exits unsuccessfully.
 
 ### Recovery sizing
 
@@ -402,15 +403,21 @@ and use a single explicit Job.
    baseline. Return to normal mode before resuming scheduled backups and
    workloads.
 
-New Restore Jobs record the target PVC UID on the Pod template. A retained
-Job for a different UID blocks recovery even if the PVC name matches. Jobs
-created before this safeguard lack that check. Always resolve retained Jobs
-before replacing a target. Keep other writers stopped throughout recovery.
+Restore Jobs record the target PVC UID on the Pod template. Recovery
+requires that pin to match the current PVC. Resolve retained Jobs before
+replacing a target. Keep other writers stopped throughout recovery.
 
-A successful restore result clears the actual restore capacity problem
-alongside the baseline update. It clears a matching snapshot override after
-readback. A changed override is preserved. The `restore-capacity` setting
-remains in place.
+After recovering a backup, restore-only mode performs a fresh restore
+inspection and preflight. After recovering a restore, it records the exact
+restored snapshot and checks whether it fulfills the captured request. An
+implicit newest request uses a fresh read-only comparison, with the prior
+Restore Job retained until inspection finishes. A different snapshot or
+renewed overwrite consent leaves the request pending and reports a failure
+for the claim.
+
+A successful restore clears the restore capacity problem alongside the
+baseline update. It clears the matching snapshot override after readback
+when the selection still belongs to the completed request.
 
 A failed restore may leave partial data. Even when reconciling a previous
 failed Job, the orchestrator never launches an automatic replacement.

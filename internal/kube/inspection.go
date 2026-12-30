@@ -13,6 +13,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type ManagedInspection struct {
@@ -56,6 +57,8 @@ func hasInspectionShape(job *batchv1.Job) (bool, error) {
 // InspectionJobSpec deliberately has no source, clone, verification, or
 // restore-target claim field. Its NFS mount is always read-only.
 type InspectionJobSpec struct {
+	JobUID               types.UID
+	PodUID               types.UID
 	Name                 string
 	Namespace            string
 	Identity             ManagedIdentity
@@ -169,7 +172,7 @@ func (c *Client) CreateInspectionJob(ctx context.Context, spec InspectionJobSpec
 		return created, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
-		return nil, fmt.Errorf("create inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
+		return nil, &createError{fmt.Errorf("create inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)}
 	}
 	existing, err := jobs.Get(ctx, spec.Name, metav1.GetOptions{})
 	if err != nil {
@@ -196,6 +199,9 @@ func (c *Client) ObserveInspectionJob(ctx context.Context, spec InspectionJobSpe
 	if err != nil {
 		return ManagedInspection{}, nil, fmt.Errorf("get inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
+	if spec.JobUID != "" && job.UID != spec.JobUID {
+		return ManagedInspection{}, nil, fmt.Errorf("inspection Job %s/%s was replaced", spec.Namespace, spec.Name)
+	}
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return ManagedInspection{}, nil, fmt.Errorf("validate inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
@@ -205,6 +211,9 @@ func (c *Client) ObserveInspectionJob(ctx context.Context, spec InspectionJobSpe
 	pod, err := c.exactWorkerPod(ctx, job)
 	if err != nil {
 		return ManagedInspection{}, nil, err
+	}
+	if spec.PodUID != "" && pod.UID != spec.PodUID {
+		return ManagedInspection{}, nil, fmt.Errorf("inspection Pod %s/%s was replaced", pod.Namespace, pod.Name)
 	}
 	terminal, succeeded := managedJobCompletion(job.Status)
 	return ManagedInspection{Job: job.DeepCopy(), Identity: spec.Identity, Terminal: terminal, Succeeded: succeeded}, pod, nil
@@ -248,6 +257,9 @@ func (c *Client) DeleteInspectionJob(ctx context.Context, spec InspectionJobSpec
 	if err != nil {
 		return fmt.Errorf("get inspection Job %s/%s before deletion: %w", spec.Namespace, spec.Name, err)
 	}
+	if spec.JobUID != "" && job.UID != spec.JobUID {
+		return fmt.Errorf("inspection Job %s/%s was replaced", spec.Namespace, spec.Name)
+	}
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return fmt.Errorf("refuse to delete inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
@@ -257,6 +269,9 @@ func (c *Client) DeleteInspectionJob(ctx context.Context, spec InspectionJobSpec
 	pod, err := c.exactWorkerPod(ctx, job)
 	if err != nil {
 		return fmt.Errorf("preflight Pod for inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
+	}
+	if spec.PodUID != "" && pod.UID != spec.PodUID {
+		return fmt.Errorf("inspection Pod %s/%s was replaced", pod.Namespace, pod.Name)
 	}
 	if err := validateManagedObject(pod, spec.Identity.Instance, &spec.Identity); err != nil {
 		return fmt.Errorf("refuse to delete inspection Pod %s/%s: %w", spec.Namespace, pod.Name, err)

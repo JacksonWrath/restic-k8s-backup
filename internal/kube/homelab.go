@@ -669,10 +669,41 @@ func (c *Client) CreateWorker(ctx context.Context, spec WorkerSpec) (*batchv1.Jo
 	return existing, nil
 }
 
+// AssertWorkerAbsent guards recovery that has no observed Job result to
+// consume. A worker that appeared after inventory must survive for recovery.
+func (c *Client) AssertWorkerAbsent(ctx context.Context, namespace, name string, identity ManagedIdentity) error {
+	metadata, err := identity.metadata()
+	if err != nil {
+		return err
+	}
+	_, err = c.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		if err != nil {
+			return fmt.Errorf("check worker Job %s/%s before recovery cleanup: %w", namespace, name, err)
+		}
+		return fmt.Errorf("worker Job %s/%s appeared during recovery", namespace, name)
+	}
+	expected := &batchv1.Job{ObjectMeta: metadata.objectMeta(name, namespace)}
+	_, err = c.pinnedWorkerPod(ctx, expected, "")
+	return err
+}
+
 // DeleteManagedWorker checks both identities before deleting the Job and
 // its Pod. Deleting the Job first prevents the controller from replacing
 // the Pod. Cleanup of mounted claims must wait for the Pod to disappear.
 func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string, identity ManagedIdentity, interval time.Duration) error {
+	return c.deleteManagedWorker(ctx, namespace, name, identity, "", "", interval)
+}
+
+// DeleteObservedWorker only cleans the Job and Pod that supplied a result.
+func (c *Client) DeleteObservedWorker(ctx context.Context, worker ManagedWorker, interval time.Duration) error {
+	if worker.Job == nil || worker.Job.UID == "" || !worker.Terminal {
+		return fmt.Errorf("cleanup requires an exact terminal worker")
+	}
+	return c.deleteManagedWorker(ctx, worker.Job.Namespace, worker.Job.Name, worker.Identity, worker.Job.UID, worker.PodUID, interval)
+}
+
+func (c *Client) deleteManagedWorker(ctx context.Context, namespace, name string, identity ManagedIdentity, expectedJob, expectedPod types.UID, interval time.Duration) error {
 	if interval <= 0 {
 		return fmt.Errorf("managed worker deletion wait interval must be positive")
 	}
@@ -687,12 +718,18 @@ func (c *Client) DeleteManagedWorker(ctx context.Context, namespace, name string
 	if err != nil {
 		return fmt.Errorf("get managed worker Job %s/%s before deletion: %w", namespace, name, err)
 	}
+	if expectedJob != "" && job.UID != expectedJob {
+		return fmt.Errorf("managed worker Job %s/%s was replaced before cleanup", namespace, name)
+	}
 	if err := validateManagedObject(job, identity.Instance, &identity); err != nil {
 		return fmt.Errorf("refuse to delete managed worker Job %s/%s: %w", namespace, name, err)
 	}
 	pod, err := c.exactWorkerPod(ctx, job)
 	if err != nil {
 		return fmt.Errorf("preflight Pod for managed worker Job %s/%s: %w", namespace, name, err)
+	}
+	if expectedPod != "" && pod.UID != expectedPod {
+		return fmt.Errorf("managed worker Pod %s/%s was replaced before cleanup", namespace, pod.Name)
 	}
 	if err := validateManagedObject(pod, identity.Instance, &identity); err != nil {
 		return fmt.Errorf("refuse to delete managed worker Pod %s/%s: %w", namespace, pod.Name, err)

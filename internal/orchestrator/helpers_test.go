@@ -195,3 +195,19 @@ func fullRunID(t *testing.T, value string) run.ID {
 	}
 	return id
 }
+
+func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) error {
+	spec, err := o.prepareBackupWorker(ctx, pvc, id, init, state)
+	if err != nil {
+		return err
+	}
+	if _, err := o.kube.CreateWorker(ctx, spec); err != nil {
+		reasons := []run.ProblemReason{run.ProblemWorkerFailed}
+		cleanupErr := o.cleanupBackupArtifacts(ctx, pvc.Namespace, spec.Identity)
+		if cleanupErr != nil {
+			reasons = append(reasons, run.ProblemCleanupFailed)
+		}
+		return o.backupFailure(ctx, pvc, id, errors.Join(err, cleanupErr), reasons...)
+	}
+	return nil
+}

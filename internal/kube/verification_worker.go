@@ -11,10 +11,20 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+// LookupWorker checks for the exact Job and related Pods after an uncertain
+// create response. It does not issue another create or remove any evidence.
+func (c *Client) LookupWorker(ctx context.Context, spec WorkerSpec) (types.UID, error) {
+	return c.lookupWorker(ctx, spec, nil)
+}
+
 // LookupRetryWorker recovers an interrupted UID write. An inventory hit
 // pins the observed identity even if the Job disappears before the wait.
 // A miss requires checking the name and surviving Pods without selectors.
 func (c *Client) LookupRetryWorker(ctx context.Context, spec WorkerSpec, job *batchv1.Job) (types.UID, error) {
+	return c.lookupWorker(ctx, spec, job)
+}
+
+func (c *Client) lookupWorker(ctx context.Context, spec WorkerSpec, job *batchv1.Job) (types.UID, error) {
 	expected, err := BuildWorkerJob(spec)
 	if err != nil {
 		return "", err
@@ -26,11 +36,11 @@ func (c *Client) LookupRetryWorker(ctx context.Context, spec WorkerSpec, job *ba
 			return "", err
 		}
 		if err != nil {
-			return "", fmt.Errorf("get retry Job %s/%s: %w", spec.Namespace, spec.Name, err)
+			return "", fmt.Errorf("get worker Job %s/%s: %w", spec.Namespace, spec.Name, err)
 		}
 	}
 	if job.UID == "" || job.Namespace != spec.Namespace || job.Name != spec.Name {
-		return "", fmt.Errorf("retry Job %s/%s has inconsistent identity", spec.Namespace, spec.Name)
+		return "", fmt.Errorf("worker Job %s/%s has inconsistent identity", spec.Namespace, spec.Name)
 	}
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return "", err

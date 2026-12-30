@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/repository"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -112,100 +114,6 @@ func dueTime(value string, interval time.Duration, now func() time.Time) bool {
 	return !now().UTC().Before(at.Add(interval))
 }
 
-// authorizeBackupWorker resolves any interrupted run before checking whether
-// another backup is due. A recovered snapshot may satisfy the backup interval.
-func (o *Orchestrator) authorizeBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result repository.InspectionResult, canCreate bool) (pvcWorkerAuthorization, error) {
-	inspected, err := o.parseBackupState(pvc)
-	if err != nil {
-		return pvcWorkerAuthorization{}, o.backupFailure(ctx, pvc, "", err, run.ProblemPVCValidationFailed)
-	}
-	// An unreadable inspection is never evidence that current work is
-	// incomplete. Preserve the worker and artifacts for exact later recovery.
-	if result.Status == repository.InspectionRepositoryError {
-		err := o.backupFailure(ctx, pvc, inspected.current, fmt.Errorf("repository inspection: %s", result.Error), run.ProblemRepositoryInspectionFailed)
-		if inspected.current != "" {
-			err = blockedAuthorizationError(err)
-		}
-		return pvcWorkerAuthorization{}, err
-	}
-	current, replacingIncomplete := inspected.current, false
-	if current != "" {
-		identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: current, SourcePVC: pvc.Name, Operation: run.OperationBackup}
-		if result.CurrentRun != nil && result.CurrentRun.Found && result.CurrentRun.Snapshot.BackupComplete {
-			if err := o.recordBackupMilestones(ctx, pvc, current, result.CurrentRun.Snapshot.Time, nil); err != nil {
-				return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
-			}
-			o.logger.Info("backup PVC milestone recovered", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", current, "snapshot_id", result.CurrentRun.Snapshot.ID, "completed_at", result.CurrentRun.Snapshot.Time)
-		} else {
-			replacingIncomplete = true
-		}
-		// Even an inspection of an incomplete run may have gone stale while
-		// another consumer recorded a verification handoff.
-		check, err := o.kube.RefreshPVC(ctx, pvc)
-		if err != nil {
-			return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
-		}
-		if observed(check, run.AnnotationVerificationRetry) != nil || observed(check, run.AnnotationVerificationCleanup) != nil ||
-			(replacingIncomplete && check.Annotations[run.AnnotationCurrentRun] != string(current)) {
-			return pvcWorkerAuthorization{}, blockedAuthorizationError(fmt.Errorf("backup changed during inspection, preserving resources"))
-		}
-		if err := o.cleanupResolvedBackupRun(ctx, pvc.Namespace, identity); err != nil {
-			return pvcWorkerAuthorization{}, blockedAuthorizationError(o.backupFailure(ctx, pvc, current, err, run.ProblemCleanupFailed))
-		}
-	}
-	fresh, err := o.kube.RefreshPVC(ctx, pvc)
-	if err != nil {
-		return pvcWorkerAuthorization{}, err
-	}
-	state, err := o.parseBackupState(fresh)
-	if err != nil {
-		return pvcWorkerAuthorization{}, o.backupFailure(ctx, fresh, "", err, run.ProblemPVCValidationFailed)
-	}
-	// A restore establishes the local repository baseline but is not a backup
-	// milestone.  The first normal backup after restore is therefore due; only
-	// a recorded backup completion can defer the backup interval.
-	if !(state.force || !state.hasBackup || !o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval))) && !replacingIncomplete {
-		return pvcWorkerAuthorization{}, nil
-	}
-	init, err := validateBackupBaseline(result, state, replacingIncomplete)
-	if err != nil {
-		return pvcWorkerAuthorization{}, o.backupFailure(ctx, fresh, "", err, run.ProblemBaselineCheckFailed)
-	}
-	if !canCreate {
-		return pvcWorkerAuthorization{}, nil
-	}
-	id, err := o.ids.New()
-	if err != nil {
-		return pvcWorkerAuthorization{}, o.backupFailure(ctx, fresh, "", err, run.ProblemWorkerFailed)
-	}
-	// Only the inspected incomplete run may be replaced. A new run or force
-	// request that arrived during inspection belongs to the next invocation.
-	expected := map[string]*string{run.AnnotationCurrentRun: nil, run.AnnotationForceBackup: nil}
-	expected[run.AnnotationVerificationRetry] = nil
-	expected[run.AnnotationVerificationCleanup] = nil
-	expected[run.AnnotationRestoreCapacity] = observed(fresh, run.AnnotationRestoreCapacity)
-	expected[run.AnnotationVerificationCapacityWarning] = observed(fresh, run.AnnotationVerificationCapacityWarning)
-	if replacingIncomplete {
-		expected[run.AnnotationCurrentRun] = ptr(string(current))
-	}
-	if inspected.force {
-		expected[run.AnnotationForceBackup] = ptr("true")
-	}
-	accepted, err := o.kube.CompareAndPatchPVCAnnotations(ctx, fresh, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup)
-	if err != nil {
-		return pvcWorkerAuthorization{}, blockedAuthorizationError(o.backupFailure(ctx, fresh, "", err, run.ProblemWorkerFailed))
-	}
-	o.logger.Info("backup run recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "forced", state.force)
-	spec, err := o.prepareBackupWorker(ctx, accepted, id, init, state)
-	if err != nil {
-		return pvcWorkerAuthorization{}, blockedAuthorizationError(err)
-	}
-	o.logger.Info("backup worker authorized", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", id, "job", spec.Name, "verification_due", state.verificationDue, "prune_due", state.pruneDue)
-	return pvcWorkerAuthorization{Worker: &spec, OnCreateFailure: func(cleanupCtx context.Context) error {
-		return o.cleanupBackupArtifacts(cleanupCtx, pvc.Namespace, spec.Identity)
-	}}, nil
-}
-
 // validateBackupBaseline distinguishes a genuinely absent repository from an
 // existing empty one.  It intentionally receives only validated inspection
 // facts, so the backup lifecycle cannot turn an inspection error into an
@@ -240,22 +148,6 @@ func validateBackupBaseline(result repository.InspectionResult, state backupStat
 	}
 }
 
-func (o *Orchestrator) createBackup(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) error {
-	spec, err := o.prepareBackupWorker(ctx, pvc, id, init, state)
-	if err != nil {
-		return err
-	}
-	if _, err := o.kube.CreateWorker(ctx, spec); err != nil {
-		reasons := []run.ProblemReason{run.ProblemWorkerFailed}
-		cleanupErr := o.cleanupBackupArtifacts(ctx, pvc.Namespace, spec.Identity)
-		if cleanupErr != nil {
-			reasons = append(reasons, run.ProblemCleanupFailed)
-		}
-		return o.backupFailure(ctx, pvc, id, errors.Join(err, cleanupErr), reasons...)
-	}
-	return nil
-}
-
 // prepareBackupWorker waits for the clone and any verification claim to bind
 // so the worker starts with a stable source and a known target capacity.
 func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, init bool, state backupState) (spec kube.WorkerSpec, returned error) {
@@ -265,7 +157,7 @@ func (o *Orchestrator) prepareBackupWorker(ctx context.Context, pvc *corev1.Pers
 		if returned != nil {
 			reasons := []run.ProblemReason{reason}
 			if cleanupErr := o.cleanupBackupArtifacts(ctx, pvc.Namespace, identity); cleanupErr != nil {
-				returned = blockedAuthorizationError(errors.Join(returned, cleanupErr))
+				returned = &backupEvidenceError{errors.Join(returned, cleanupErr)}
 				reasons = append(reasons, run.ProblemCleanupFailed)
 			}
 			returned = o.backupFailure(ctx, pvc, id, returned, reasons...)
@@ -319,13 +211,6 @@ func backupWorkerEnv(ref repository.RepositoryRef, id run.ID, init, verify bool,
 	return append(workerIdentityEnv(ref, id), corev1.EnvVar{Name: "RESTIC_WORKER_INITIALIZE", Value: fmt.Sprint(init)}, corev1.EnvVar{Name: "RESTIC_WORKER_VERIFY", Value: fmt.Sprint(verify)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_DAILY", Value: fmt.Sprint(p.KeepDaily)}, corev1.EnvVar{Name: "RESTIC_WORKER_KEEP_WEEKLY", Value: fmt.Sprint(p.KeepWeekly)}, corev1.EnvVar{Name: "RESTIC_WORKER_PRUNE", Value: fmt.Sprint(prune)})
 }
 
-func (o *Orchestrator) cleanupResolvedBackupRun(ctx context.Context, ns string, id kube.ManagedIdentity) error {
-	if err := o.kube.DeleteManagedWorker(ctx, ns, resourceName("backup", id.SourcePVC, id.RunID), id, o.pollInterval); err != nil {
-		return err
-	}
-	return o.cleanupBackupArtifacts(ctx, ns, id)
-}
-
 func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id kube.ManagedIdentity) error {
 	var all error
 	for _, n := range []string{resourceName("verify", id.SourcePVC, id.RunID), resourceName("clone", id.SourcePVC, id.RunID)} {
@@ -334,4 +219,340 @@ func (o *Orchestrator) cleanupBackupArtifacts(ctx context.Context, ns string, id
 		}
 	}
 	return errors.Join(all, o.kube.DeleteManagedVolumeSnapshot(ctx, ns, resourceName("snapshot", id.SourcePVC, id.RunID), id))
+}
+
+func (o *Orchestrator) backupIfDue(ctx context.Context, p pvcWork, previous *repositoryAnswer) error {
+	fresh, err := o.kube.RefreshPVC(ctx, p.pvc)
+	if err != nil {
+		p.slot.release()
+		return err
+	}
+	state, err := o.parseBackupState(fresh)
+	if err != nil {
+		p.slot.release()
+		return o.backupFailure(ctx, fresh, "", err, run.ProblemPVCValidationFailed)
+	}
+	if !sameAnnotations(p.pvc, fresh, run.AnnotationForceBackup) {
+		p.slot.release()
+		return fmt.Errorf("%w: force-backup changed since discovery", kube.ErrPVCAnnotationPrecondition)
+	}
+	if state.current == "" && !state.force && state.hasBackup && o.now().UTC().Before(state.backupAt.Add(o.config.BackupInterval)) {
+		p.slot.release()
+		return nil
+	}
+
+	// Only an inspected and cleaned incomplete run can be replaced. A
+	// completed run's inspection can still provide the repository baseline.
+	if state.current != "" && (previous == nil || previous.request.CurrentRunID != state.current) {
+		p.slot.preserve()
+		return fmt.Errorf("current backup changed before the due check")
+	}
+	if previous == nil || previous.request.Operation != run.OperationBackup {
+		previous, err = o.inspectRepository(ctx, p, nil, run.OperationBackup, state.current, "")
+		if err != nil {
+			return o.backupInspectionFailure(ctx, fresh, state.current, err)
+		}
+	}
+	if previous.result.Status == repository.InspectionRepositoryError {
+		p.slot.release()
+		return o.backupFailure(ctx, fresh, state.current, fmt.Errorf("repository inspection: %s", previous.result.Error), run.ProblemRepositoryInspectionFailed)
+	}
+	if err := p.slot.waitForSlot(ctx); err != nil {
+		return err
+	}
+	spec, err := o.prepareDueBackup(ctx, p, fresh, state, previous.result)
+	if err != nil {
+		var evidenceErr *backupEvidenceError
+		if errors.As(err, &evidenceErr) {
+			p.slot.preserve()
+		} else {
+			p.slot.release()
+		}
+		return err
+	}
+	worker, err := o.startWorker(ctx, spec)
+	if err != nil {
+		reasons := []run.ProblemReason{run.ProblemWorkerFailed}
+		if kube.IsCreateRefused(err) {
+			cleanupErr := o.cleanupBackupArtifacts(ctx, fresh.Namespace, spec.Identity)
+			if cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+				reasons = append(reasons, run.ProblemCleanupFailed)
+			} else {
+				p.slot.release()
+			}
+		}
+		return o.backupFailure(ctx, fresh, spec.Identity.RunID, err, reasons...)
+	}
+	completed, err := o.finishBackup(ctx, p, worker, nil)
+	return errors.Join(completed.failure, err)
+}
+
+func (o *Orchestrator) prepareDueBackup(ctx context.Context, p pvcWork, inspected *corev1.PersistentVolumeClaim, state backupState, result repository.InspectionResult) (kube.WorkerSpec, error) {
+	init, err := validateBackupBaseline(result, state, state.current != "")
+	if err != nil {
+		return kube.WorkerSpec{}, o.backupFailure(ctx, inspected, "", err, run.ProblemBaselineCheckFailed)
+	}
+	id, err := o.ids.New()
+	if err != nil {
+		return kube.WorkerSpec{}, o.backupFailure(ctx, inspected, "", err, run.ProblemWorkerFailed)
+	}
+	expected := backupPreconditions(inspected.Annotations)
+	expected[run.AnnotationForceBackup] = observed(p.pvc, run.AnnotationForceBackup)
+	for _, key := range []string{run.AnnotationVerificationRetry, run.AnnotationVerificationCleanup} {
+		expected[key] = nil
+	}
+	delete(expected, run.AnnotationBackupProblems)
+	for _, key := range []string{
+		run.AnnotationRestoreCapacity, run.AnnotationVerificationCapacityWarning, run.AnnotationSnapshotClass,
+		run.AnnotationRetentionKeepDaily, run.AnnotationRetentionKeepWeekly,
+		run.AnnotationLastVerificationCompletedAt, run.AnnotationLastPruneCompletedAt,
+		run.AnnotationLastRestoreSnapshot, run.AnnotationLastRestoreCompletedAt,
+	} {
+		expected[key] = observed(inspected, key)
+	}
+	accepted, err := o.kube.CompareAndPatchPVCAnnotations(ctx, inspected, expected, map[string]string{run.AnnotationCurrentRun: string(id)}, run.AnnotationForceBackup)
+	if err != nil {
+		err = o.backupFailure(ctx, inspected, "", err, run.ProblemWorkerFailed)
+		if !errors.Is(err, kube.ErrPVCAnnotationPrecondition) {
+			err = &backupEvidenceError{err}
+		}
+		return kube.WorkerSpec{}, err
+	}
+	o.logger.Info("backup run recorded", "cluster", o.config.ClusterName, "namespace", inspected.Namespace, "pvc", inspected.Name, "run_id", id, "forced", state.force)
+	return o.prepareBackupWorker(ctx, accepted, id, init, state)
+}
+
+type backupEvidenceError struct{ error }
+
+func (e *backupEvidenceError) Unwrap() error { return e.error }
+
+func (o *Orchestrator) resumeBackup(ctx context.Context, p pvcWork, fresh *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, inspection *kube.ManagedInspection) (previousWork, error) {
+	var prior previousWork
+	spec, err := o.reattachedWorkerSpec(p, worker)
+	if err != nil {
+		p.slot.preserve()
+		return prior, o.backupFailure(ctx, fresh, worker.Identity.RunID, err, run.ProblemWorkerFailed)
+	}
+	spec.ClonePVCName = resourceName("clone", fresh.Name, worker.Identity.RunID)
+	spec.VerificationPVCName = resourceName("verify", fresh.Name, worker.Identity.RunID)
+	spec.VerificationPVCOptional = true
+	exact, _, err := o.kube.WaitForReattachedManagedWorker(ctx, spec, o.pollInterval)
+	if err != nil {
+		p.slot.preserve()
+		return prior, o.backupFailure(ctx, fresh, worker.Identity.RunID, err, run.ProblemWorkerFailed)
+	}
+	completed, err := o.finishBackup(ctx, p, exact, inspection)
+	prior.backupErr = completed.failure
+	if err != nil && !completed.unreadable {
+		return prior, err
+	}
+	if completed.unreadable {
+		if o.config.Mode != config.ModeNormal || fresh.Annotations[run.AnnotationCurrentRun] != string(exact.Identity.RunID) {
+			return prior, err
+		}
+		prior.backupErr = err
+	}
+	var answer *repositoryAnswer
+	if inspection != nil && !completed.drainedHelper {
+		answer, err = o.resumeInspection(ctx, p, *inspection)
+		if err != nil {
+			return prior, err
+		}
+	}
+	if o.config.Mode != config.ModeNormal {
+		p.slot.release()
+		return prior, nil
+	}
+	fresh, err = o.kube.RefreshPVC(ctx, p.pvc)
+	if err != nil {
+		return prior, err
+	}
+	if completed.unreadable {
+		prior.inspection, err = o.recoverCurrentBackup(ctx, p, fresh, answer, &exact)
+	} else {
+		// A worker result may have changed repository state since the inspection.
+		prior.inspection, err = o.recoverCurrentBackup(ctx, p, fresh, nil, nil)
+	}
+	return prior, err
+}
+
+func (o *Orchestrator) recoverCurrentBackup(ctx context.Context, p pvcWork, fresh *corev1.PersistentVolumeClaim, previous *repositoryAnswer, worker *kube.ManagedWorker) (*repositoryAnswer, error) {
+	state, err := o.parseBackupState(fresh)
+	if err != nil {
+		if worker != nil || observed(fresh, run.AnnotationCurrentRun) != nil {
+			p.slot.preserve()
+		} else {
+			p.slot.release()
+		}
+		return nil, o.backupFailure(ctx, fresh, "", err, run.ProblemPVCValidationFailed)
+	}
+	if worker != nil && state.current != worker.Identity.RunID {
+		return nil, fmt.Errorf("backup current run changed before repository recovery")
+	}
+	if state.current == "" {
+		// An inspection of a no-longer-current run is obsolete.
+		if previous != nil && previous.request.CurrentRunID != "" {
+			return nil, nil
+		}
+		return previous, nil
+	}
+	answer, err := o.inspectRepository(ctx, p, previous, run.OperationBackup, state.current, "")
+	if err != nil {
+		p.slot.preserve()
+		return nil, o.backupInspectionFailure(ctx, fresh, state.current, err)
+	}
+	if answer.result.Status == repository.InspectionRepositoryError {
+		p.slot.preserve()
+		return nil, o.backupFailure(ctx, fresh, state.current, fmt.Errorf("repository inspection: %s", answer.result.Error), run.ProblemRepositoryInspectionFailed)
+	}
+	identity := kube.ManagedIdentity{Instance: o.config.ClusterName, RunID: state.current, SourcePVC: fresh.Name, Operation: run.OperationBackup}
+	if worker == nil {
+		name := resourceName("backup", fresh.Name, state.current)
+		if err := o.kube.AssertWorkerAbsent(ctx, fresh.Namespace, name, identity); err != nil {
+			p.slot.preserve()
+			return nil, o.backupFailure(ctx, fresh, state.current, err, run.ProblemWorkerFailed)
+		}
+	}
+	lookup := answer.result.CurrentRun
+	complete := lookup != nil && lookup.Found && lookup.Snapshot.BackupComplete
+	if complete {
+		if err := o.recordBackupMilestones(ctx, fresh, state.current, lookup.Snapshot.Time, nil); err != nil {
+			p.slot.preserve()
+			return nil, err
+		}
+		o.logger.Info("backup PVC milestone recovered", "cluster", o.config.ClusterName, "namespace", fresh.Namespace, "pvc", fresh.Name, "run_id", state.current, "snapshot_id", lookup.Snapshot.ID, "completed_at", lookup.Snapshot.Time)
+	}
+	check, err := o.kube.RefreshPVC(ctx, fresh)
+	if err != nil {
+		p.slot.preserve()
+		return nil, err
+	}
+	if observed(check, run.AnnotationVerificationRetry) != nil || observed(check, run.AnnotationVerificationCleanup) != nil ||
+		(!complete && check.Annotations[run.AnnotationCurrentRun] != string(state.current)) ||
+		(complete && (observed(check, run.AnnotationCurrentRun) != nil || check.Annotations[run.AnnotationLastBackupRun] != string(state.current) ||
+			check.Annotations[run.AnnotationLastBackupCompletedAt] != lookup.Snapshot.Time)) {
+		p.slot.preserve()
+		return nil, fmt.Errorf("backup changed during inspection, preserving resources")
+	}
+	if worker != nil {
+		var result run.Result
+		if complete {
+			result.BackupCompletedAt = lookup.Snapshot.Time
+		}
+		err = o.cleanupTerminalWorker(ctx, check, *worker, result)
+	} else {
+		err = o.cleanupBackupArtifacts(ctx, fresh.Namespace, identity)
+	}
+	if err != nil {
+		p.slot.preserve()
+		return nil, o.backupFailure(ctx, fresh, state.current, err, run.ProblemCleanupFailed)
+	}
+	return answer, p.slot.refresh(ctx)
+}
+
+type backupFinish struct {
+	failure       error
+	unreadable    bool
+	drainedHelper bool
+}
+
+func (o *Orchestrator) finishBackup(ctx context.Context, p pvcWork, worker kube.ManagedWorker, inspection *kube.ManagedInspection) (completed backupFinish, returned error) {
+	defer func() {
+		if returned != nil {
+			p.slot.preserve()
+		}
+	}()
+	fresh, err := o.kube.RefreshPVC(ctx, p.pvc)
+	if err != nil {
+		return completed, err
+	}
+	evidence, err := o.kube.WorkerResult(ctx, worker)
+	if err != nil {
+		reasons := []run.ProblemReason{run.ProblemWorkerResultFailed}
+		if _, stateErr := o.parseBackupState(fresh); stateErr != nil {
+			reasons = append(reasons, run.ProblemPVCValidationFailed)
+		}
+		writeErr := o.recordProblems(ctx, fresh, worker.Identity.RunID, reasons...)
+		completed.unreadable = writeErr == nil && errors.Is(err, kube.ErrUnreadableWorkerResult)
+		return completed, errors.Join(fmt.Errorf("read terminal backup worker %s: %w", worker.Job.Name, err), writeErr)
+	}
+	result := evidence.Result
+	if result.ErrorCode != "" {
+		if evidence.ContradictoryStatus || worker.Succeeded {
+			err := fmt.Errorf("contradictory worker status for %s", result.ErrorCode)
+			return completed, o.backupFailure(ctx, fresh, result.RunID, err, run.ProblemWorkerResultFailed)
+		}
+		o.logTargetExhaustion(fresh, result)
+		if inspection != nil {
+			if _, err := o.resumeInspection(ctx, p, *inspection); err != nil {
+				return completed, err
+			}
+			completed.drainedHelper = true
+		}
+		if err := o.beginVerificationRetry(ctx, fresh, worker, result); err != nil {
+			return completed, err
+		}
+		fresh, err = o.kube.RefreshPVC(ctx, p.pvc)
+		if err != nil {
+			return completed, err
+		}
+		completed.failure, err = o.resumeVerification(ctx, p, fresh, worker, fresh.Annotations[run.AnnotationVerificationRetry])
+		return completed, err
+	}
+
+	problems := backupWorkerProblems(worker, result)
+	if evidence.ContradictoryStatus && !slices.Contains(problems, run.ProblemWorkerResultFailed) {
+		problems = append(problems, run.ProblemWorkerResultFailed)
+	}
+	completed.failure = o.logWorkerResult(fresh, worker, result, problems)
+	if err := o.projectBackupMilestones(ctx, fresh, result, problems...); err != nil {
+		return completed, fmt.Errorf("record terminal backup worker %s: %w", worker.Job.Name, err)
+	}
+	if err := o.cleanupTerminalWorker(ctx, fresh, worker, result); err != nil {
+		return completed, o.backupFailure(ctx, fresh, result.RunID, err, run.ProblemCleanupFailed)
+	}
+	o.logWorkerCleanup(fresh, worker)
+	if len(problems) == 0 {
+		err = errors.Join(o.clearCapacityWarning(ctx, fresh, worker, result), o.clearProblems(ctx, fresh, result))
+		if err != nil {
+			return completed, fmt.Errorf("clear resolved backup problems: %w", err)
+		}
+	}
+	err = p.slot.refresh(ctx)
+	if err == nil && inspection == nil {
+		p.slot.release()
+	}
+	return completed, err
+}
+
+func (o *Orchestrator) projectBackupMilestones(ctx context.Context, pvc *corev1.PersistentVolumeClaim, result run.Result, problems ...run.ProblemReason) error {
+	if !result.Backup.Succeeded {
+		return o.recordProblems(ctx, pvc, result.RunID, problems...)
+	}
+	components := map[string]string{}
+	if result.Verification.Succeeded {
+		components[run.AnnotationLastVerificationCompletedAt] = result.VerificationCompletedAt
+	}
+	if result.Prune.Succeeded {
+		components[run.AnnotationLastPruneCompletedAt] = result.PruneCompletedAt
+	}
+	if err := o.recordBackupMilestones(ctx, pvc, result.RunID, result.BackupCompletedAt, components, problems...); err != nil {
+		return err
+	}
+	o.logger.Info("backup PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "snapshot_id", result.BackupSnapshotID, "completed_at", result.BackupCompletedAt)
+	if result.Verification.Succeeded {
+		o.logger.Info("verification PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "snapshot_id", result.BackupSnapshotID, "completed_at", result.VerificationCompletedAt)
+	}
+	if result.Prune.Succeeded {
+		o.logger.Info("prune PVC milestone recorded", "cluster", o.config.ClusterName, "namespace", pvc.Namespace, "pvc", pvc.Name, "run_id", result.RunID, "completed_at", result.PruneCompletedAt)
+	}
+	return nil
+}
+
+func (o *Orchestrator) backupInspectionFailure(ctx context.Context, pvc *corev1.PersistentVolumeClaim, id run.ID, err error) error {
+	if ctx.Err() != nil || errors.Is(err, errNoWorkerSlot) {
+		return err
+	}
+	return o.backupFailure(ctx, pvc, id, err, run.ProblemRepositoryInspectionFailed)
 }

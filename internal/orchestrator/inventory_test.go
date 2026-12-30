@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -57,7 +58,11 @@ func TestRunWorkSetBlocksPVCAcrossActiveWorkerAndInspection(t *testing.T) {
 		t.Run(string(operation), func(t *testing.T) {
 			id := testRunID(t, "0123456789abcdef")
 			job, pod := workerFixture(t, resourceName(string(operation), "data", id), "data", operation, false, "")
-			client := fake.NewSimpleClientset(job, pod, enabledPVC("apps", "data"))
+			pvc := enabledPVC("apps", "data")
+			if operation == run.OperationRestore {
+				job.Spec.Template.Annotations = map[string]string{kube.RestoreTargetUIDAnnotation: string(pvc.UID)}
+			}
+			client := fake.NewSimpleClientset(job, pod, pvc)
 			o := testOrchestrator(client)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 			defer cancel()

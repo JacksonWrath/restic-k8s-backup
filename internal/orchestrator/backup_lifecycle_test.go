@@ -246,7 +246,11 @@ func TestBackupAuthorizationPreservesRequestsThatArriveAfterInspection(t *testin
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			absent := inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil)
-			_, err := o.authorizeBackupWorker(ctx, pvc, absent, true)
+			state, err := o.parseBackupState(pvc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = o.prepareDueBackup(ctx, pvcWork{pvc: pvc}, pvc, state, absent)
 			got := pvcForTest(t, client).Annotations
 			if !errors.Is(err, kube.ErrPVCAnnotationPrecondition) || len(got) != 1 || got[tc.key] != tc.value || len(dynamic.Actions()) != 0 {
 				t.Fatalf("stale authorization: annotations=%v, snapshot actions=%d, err=%v", got, len(dynamic.Actions()), err)
@@ -368,7 +372,8 @@ func TestTerminalBackupResultTransitions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
+			finished, err := o.finishBackup(context.Background(), pvcWork{pvc: pvc}, managed.Workers[0], nil)
+			err = errors.Join(err, finished.failure)
 			if (err != nil) != tc.wantInvocationFailure {
 				t.Fatalf("err=%v", err)
 			}
@@ -546,9 +551,9 @@ func TestTerminalBackupDeletionFailurePreservesTemporaryArtifacts(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciliation, err := o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
-	if err == nil || !reconciliation.blocked {
-		t.Fatalf("reconciliation=%#v err=%v", reconciliation, err)
+	finished, err := o.finishBackup(context.Background(), pvcWork{pvc: pvc}, managed.Workers[0], nil)
+	if err == nil || finished.unreadable {
+		t.Fatalf("reconciliation=%#v err=%v", finished, err)
 	}
 	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err != nil {
 		t.Fatalf("worker deletion failure did not preserve Job: %v", err)
@@ -586,9 +591,9 @@ func TestTerminalBackupArtifactCleanupFailureIsReported(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciliation, err := o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
-	if !errors.Is(err, cleanupFailure) || !reconciliation.blocked {
-		t.Fatalf("reconciliation=%#v err=%v", reconciliation, err)
+	finished, err := o.finishBackup(context.Background(), pvcWork{pvc: pvc}, managed.Workers[0], nil)
+	if !errors.Is(err, cleanupFailure) || finished.unreadable {
+		t.Fatalf("reconciliation=%#v err=%v", finished, err)
 	}
 	if _, err := client.BatchV1().Jobs("apps").Get(context.Background(), worker.Name, metav1.GetOptions{}); err == nil {
 		t.Fatal("consumed worker Job survived artifact cleanup failure")
@@ -704,7 +709,18 @@ func TestTerminalBackupWorkerIsDeletedAfterProjection(t *testing.T) {
 			client := fake.NewSimpleClientset(objects...)
 			if tc.withResult {
 				newRun := fullRunID(t, "20260804t140000.000000000z-1111111111111111")
-				installTerminalWorkerCreate(t, client, backupWorkerResult(newRun, true, run.ComponentResult{}, run.ComponentResult{Attempted: true, Succeeded: true}), true)
+				installControlledWorkSetJobs(t, client, func(job *batchv1.Job) (bool, bool, string, error) {
+					if job.Spec.Template.Spec.Containers[0].Args[0] == restic.InspectionCommand {
+						lookup := repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(current, true, tc.completed)}
+						result := inspectionResult(repository.InspectionRepositoryReadable, lookup, nil)
+						result.RunID = run.ID(job.Labels[run.LabelRunID])
+						message, err := repository.EncodeInspectionResult(result)
+						return true, true, string(message), err
+					}
+					result := backupWorkerResult(newRun, true, run.ComponentResult{}, run.ComponentResult{Attempted: true, Succeeded: true})
+					message, err := run.Encode(result)
+					return true, true, string(message), err
+				})
 			}
 			dynamic := newDynamicClient()
 			if tc.withResult {
@@ -971,5 +987,106 @@ func TestReplacementCanResolveEarlierFailureInSameInvocation(t *testing.T) {
 	}
 	if !observed {
 		t.Fatal("did not first record the failed backup")
+	}
+}
+
+func TestBackupReconcilesLostWorkerCreateResponse(t *testing.T) {
+	for _, created := range []bool{true, false} {
+		t.Run(fmt.Sprintf("Job exists=%t", created), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			pvc := enabledPVC("apps", "data")
+			client := fake.NewSimpleClientset(pvc)
+			dynamic := newDynamicClient()
+			markSnapshotsReady(dynamic)
+			markPVCsBound(client)
+			o := testOrchestratorWithDynamic(client, dynamic)
+			o.ids = fixedIDs()
+			lost := errors.New("worker create response lost")
+			installControlledWorkSetJobs(t, client, func(job *batchv1.Job) (bool, bool, string, error) {
+				return true, true, absentInspectionMessage(job), nil
+			})
+			attempts := 0
+			client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job).DeepCopy()
+				if job.Spec.Template.Spec.Containers[0].Args[0] != "backup" {
+					return false, nil, nil
+				}
+				attempts++
+				if created {
+					job.UID = "accepted-backup"
+					job.Status.Succeeded = 1
+					pod := workerPod(job, true, backupMessage(job, true))
+					pod.UID, pod.Status.Phase = "accepted-backup-pod", corev1.PodSucceeded
+					if err := client.Tracker().Create(batchv1.SchemeGroupVersion.WithResource("jobs"), job, job.Namespace); err != nil {
+						return true, nil, err
+					}
+					if err := client.Tracker().Create(corev1.SchemeGroupVersion.WithResource("pods"), pod, job.Namespace); err != nil {
+						return true, nil, err
+					}
+				}
+				return true, nil, lost
+			})
+			err := runCapturedWorkSet(ctx, o, pvc.Namespace)
+			id, idErr := o.ids.New()
+			if idErr != nil {
+				t.Fatal(idErr)
+			}
+			a := pvcForTest(t, client).Annotations
+			if attempts != 1 || jobCount(t, client, pvc.Namespace) != 0 {
+				t.Fatalf("expected one create and no remaining Jobs, got %d creates: %v", attempts, err)
+			}
+			if created {
+				if err != nil || a[run.AnnotationLastBackupRun] != string(id) {
+					t.Fatalf("accepted Job was not recovered: %v, %v", err, a)
+				}
+				assertBackupArtifactsGone(t, client, dynamic, id)
+				return
+			}
+			if !errors.Is(err, lost) || a[run.AnnotationCurrentRun] != string(id) || a[run.AnnotationLastBackupRun] != "" {
+				t.Fatalf("unknown create outcome was not preserved: %v, %v", err, a)
+			}
+			clone := resourceName("clone", pvc.Name, id)
+			if _, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, clone, metav1.GetOptions{}); err != nil {
+				t.Fatalf("unknown create outcome discarded the clone: %v", err)
+			}
+		})
+	}
+}
+
+func TestCurrentRunRecoveryPreservesWorkerAppearingAfterInventory(t *testing.T) {
+	id := testRunID(t, "0123456789abcdef")
+	pvc := enabledPVC("apps", "data")
+	pvc.Annotations = map[string]string{run.AnnotationCurrentRun: string(id)}
+	lookup := repository.InspectionLookup{Found: true, Snapshot: inspectionSnapshot(id, true, backupCompletion)}
+	inspection, inspectionPod := terminalInspection(t, "inspect-history", pvc.Name, id, inspectionResult(repository.InspectionRepositoryReadable, lookup, &lookup))
+	client := fake.NewSimpleClientset(pvc, inspection, inspectionPod)
+	dynamic := newDynamicClient()
+	seedBackupArtifacts(t, client, dynamic, pvc, id, false)
+	job, pod := workerFixture(t, resourceName("backup", pvc.Name, id), pvc.Name, run.OperationBackup, true, "result still needs to be read")
+	appeared := false
+	client.PrependReactor("get", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if appeared || action.(k8stesting.GetAction).GetName() != job.Name {
+			return false, nil, nil
+		}
+		appeared = true
+		if err := client.Tracker().Create(batchv1.SchemeGroupVersion.WithResource("jobs"), job, pvc.Namespace); err != nil {
+			return true, nil, err
+		}
+		if err := client.Tracker().Create(corev1.SchemeGroupVersion.WithResource("pods"), pod, pvc.Namespace); err != nil {
+			return true, nil, err
+		}
+		return false, nil, nil
+	})
+	o := testOrchestratorWithDynamic(client, dynamic)
+	if err := runCapturedWorkSet(t.Context(), o, pvc.Namespace); err == nil || !strings.Contains(err.Error(), "appeared during recovery") {
+		t.Fatalf("late evidence was not reported: %v", err)
+	}
+	a := pvcForTest(t, client).Annotations
+	if a[run.AnnotationCurrentRun] != string(id) || a[run.AnnotationLastBackupRun] != "" || jobCount(t, client, pvc.Namespace) != 1 {
+		t.Fatalf("late worker result was bypassed: %v", a)
+	}
+	if _, err := client.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(t.Context(), resourceName("clone", pvc.Name, id), metav1.GetOptions{}); err != nil {
+		t.Fatalf("late worker lost its clone: %v", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/daleajackson/restic-k8s-backup/internal/config"
 	"github.com/daleajackson/restic-k8s-backup/internal/kube"
 	"github.com/daleajackson/restic-k8s-backup/internal/restic"
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
@@ -242,7 +243,7 @@ func (o *Orchestrator) saveRetry(ctx context.Context, p *corev1.PersistentVolume
 	return updated, nil
 }
 
-func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.PersistentVolumeClaim, r verificationRetry) error {
+func (o *Orchestrator) continueVerification(ctx context.Context, slot *workerSlot, p *corev1.PersistentVolumeClaim, r verificationRetry) error {
 	id := r.identity(p, o.config.ClusterName)
 	snapshot, clone, first, err := r.Inputs.specs(p, id)
 	if err != nil {
@@ -274,6 +275,9 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 		return errors.Join(cause, o.finishVerification(ctx, updated, r))
 	}
 	if r.Target.Bytes == 0 {
+		if err := slot.waitForSlot(ctx); err != nil {
+			return err
+		}
 		remaining := r.PrepareUntil.Sub(o.now())
 		prep, cancel := context.WithTimeout(ctx, remaining)
 		defer cancel()
@@ -359,6 +363,9 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 			return o.backupFailure(ctx, p, r.RunID, err, run.ProblemWorkerFailed)
 		}
 		if r.Job == "" {
+			if err := slot.waitForSlot(ctx); err != nil {
+				return err
+			}
 			if !o.now().Before(r.PrepareUntil) {
 				return stopRetry(context.DeadlineExceeded, run.ProblemVerificationVolumeFailed)
 			}
@@ -369,9 +376,14 @@ func (o *Orchestrator) continueVerification(ctx context.Context, p *corev1.Persi
 				if kube.IsCreateRefused(err) {
 					return stopRetry(err, run.ProblemWorkerFailed)
 				}
-				return o.backupFailure(ctx, p, r.RunID, err, run.ProblemWorkerFailed)
+				uid, lookupErr := o.kube.LookupWorker(ctx, spec)
+				if lookupErr != nil || uid == "" {
+					return o.backupFailure(ctx, p, r.RunID, errors.Join(err, lookupErr), run.ProblemWorkerFailed)
+				}
+				r.Job = uid
+			} else {
+				r.Job = job.UID
 			}
-			r.Job = job.UID
 			if r.Job == "" {
 				return fmt.Errorf("retry Job has no UID")
 			}
@@ -522,4 +534,30 @@ func (o *Orchestrator) cleanupRetry(ctx context.Context, p *corev1.PersistentVol
 	}
 	_, err = o.kube.CompareAndPatchPVCAnnotations(ctx, p, retryPreconditions(p), nil, run.AnnotationVerificationRetry)
 	return err
+}
+
+// A retired retry reports the initial shortfall even if the larger attempt
+// succeeded. A saved retry that may still dispatch needs a current slot.
+func (o *Orchestrator) resumeVerification(ctx context.Context, p pvcWork, fresh *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, raw string) (failure, returned error) {
+	if o.config.Mode != config.ModeNormal {
+		p.slot.preserve()
+		return nil, fmt.Errorf("pending verification retry requires normal backup recovery")
+	}
+	retry, err := o.readVerificationRetry(fresh, raw, worker)
+	if err != nil {
+		p.slot.preserve()
+		return nil, err
+	}
+	err = o.continueVerification(ctx, p.slot, fresh, retry)
+	var retired *retiredVerification
+	if !errors.As(err, &retired) {
+		p.slot.preserve()
+		return nil, err
+	}
+	if refreshErr := p.slot.refresh(ctx); refreshErr != nil {
+		p.slot.preserve()
+		return err, refreshErr
+	}
+	p.slot.release()
+	return err, nil
 }

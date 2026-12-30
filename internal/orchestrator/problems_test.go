@@ -199,7 +199,11 @@ func TestProblemsBeforeWorker(t *testing.T) {
 	c := fake.NewSimpleClientset(pvc)
 	o := testOrchestrator(c)
 	o.config.RecordBackupProblems = true
-	if _, err := o.authorizeBackupWorker(ctx, pvc, inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil), true); err == nil {
+	state, err := o.parseBackupState(pvc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.prepareDueBackup(ctx, pvcWork{pvc: pvc}, pvc, state, inspectionResult(repository.InspectionRepositoryAbsent, repository.InspectionLookup{}, nil)); err == nil {
 		t.Fatal("accepted missing repository")
 	}
 	assertProblems(t, pvcForTest(t, c), id, run.ProblemBaselineCheckFailed)
@@ -297,7 +301,7 @@ func TestReplayAndRestoreCannotClearProblems(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.config.Mode = config.ModeRestoreOnly
-	if err := o.projectWorkerMilestones(ctx, fresh, restoreResult(id, true)); err != nil {
+	if _, err := o.recordRestore(ctx, fresh, fresh, restoreResult(id, true), true); err != nil {
 		t.Fatal(err)
 	}
 	assertProblems(t, pvcForTest(t, c), id, run.ProblemCleanupFailed)

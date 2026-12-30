@@ -750,6 +750,16 @@ For every enabled PVC in scope, restore-only mode:
 9. Deletes the safely resolved terminal Restore Job and Pod before considering
    the PVC complete for the invocation.
 
+When resuming a prior Job, validate its target UID and the exact authorized
+snapshot. A recovered backup leaves the restore request pending and requires
+fresh restore inspection. A recovered restore can satisfy the original
+request for its exact ID if the request is unchanged and there is no pending
+consent. For an implicit newest selection, compare against a fresh read-only
+inspection while retaining the Restore Job as evidence. Neither a mismatch
+nor interruption of that comparison can authorize a second application
+restore. A retained Restore Job whose target cannot be confirmed blocks
+recovery for that claim.
+
 A successful restore milestone is a valid local baseline for later normal
 backups. It does not claim that restore created a backup or that the restored
 snapshot was verified.
@@ -833,9 +843,9 @@ policy so deleting the PV/PVC cannot erase the backup repository.
   initial enabled-PVC discovery. New PVCs and requests that appear afterward
   must wait for the next invocation.
 
-  The implementation fixes PVC membership but refreshes annotations before
-  dispatch. This leaves a gap in request handling. A new request on a queued
-  PVC can take effect in the same invocation.
+  Each PVC keeps its original force request, restore selection and consent
+  through recovery. Before dispatch, recheck those inputs against the live
+  PVC and preserve requests that changed since discovery.
 - The orchestrator has a configurable maximum number of active PVC workers and
   read-only inspection Jobs, defaulting to one.
 - Before dispatch and after every terminal transition, it inventories active

@@ -36,14 +36,15 @@ func TestTerminalReconciliationReturnsKnownFailureSeparately(t *testing.T) {
 		t.Fatal(err)
 	}
 	job, pod := workerFixture(t, "restore-old", "data", run.OperationRestore, true, string(encoded))
-	client := fake.NewSimpleClientset(job, pod)
+	pvc := enabledPVC("apps", "data")
+	client := fake.NewSimpleClientset(job, pod, pvc)
 	o := testOrchestrator(client)
 	managed, err := o.kube.ListManagedWork(context.Background(), "apps", kube.WorkerSelector{Instance: "home"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := o.reconcileTerminalWorkers(context.Background(), enabledPVC("apps", "data"), managed.Workers)
-	if result.evidence != terminalEvidenceKnown || err == nil {
+	result, err := o.finishRestore(context.Background(), pvcWork{pvc: pvc}, managed.Workers[0], false, true)
+	if err == nil || jobCount(t, client, "apps") != 0 {
 		t.Fatalf("result=%v err=%v", result, err)
 	}
 }
@@ -63,8 +64,8 @@ func TestWorkerObservationFailureBlocksRepositoryFallback(t *testing.T) {
 	client.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, failure
 	})
-	outcome, err := o.finishPVCLifecycleWorker(context.Background(), pvc, managed.Workers[0])
-	if !errors.Is(err, failure) || outcome.State != pvcLifecycleBlocked {
+	outcome, err := o.finishBackup(context.Background(), pvcWork{pvc: pvc}, managed.Workers[0], nil)
+	if !errors.Is(err, failure) || outcome.unreadable {
 		t.Fatalf("unexpected outcome=%v err=%v", outcome, err)
 	}
 }
@@ -177,12 +178,12 @@ func TestTerminalBackupProjectionRaces(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reconciled, err := o.reconcileTerminalWorkers(context.Background(), pvc, managed.Workers)
+			reconciled, err := o.finishBackup(context.Background(), pvcWork{pvc: pvc}, managed.Workers[0], nil)
 			if (err != nil) != tc.wantErr || patches != tc.wantPatches {
 				t.Fatalf("patches=%d, reconciliation=%#v, err=%v", patches, reconciled, err)
 			}
 			if tc.wantErr {
-				if reconciled.evidence != terminalEvidenceKnown || !reconciled.blocked {
+				if reconciled.unreadable {
 					t.Fatalf("unsafe projection was accepted: %#v", reconciled)
 				}
 				for _, action := range client.Actions() {
@@ -199,12 +200,12 @@ func TestTerminalBackupProjectionRaces(t *testing.T) {
 					}
 				}
 			} else {
-				if reconciled.evidence != terminalEvidenceKnown || jobCount(t, client, "apps") != 0 {
+				if reconciled.unreadable || jobCount(t, client, "apps") != 0 {
 					t.Fatalf("safe projection was not cleaned: %#v", reconciled)
 				}
 				assertBackupArtifactsGone(t, client, dynamic, id)
 				// A repeated consumer must not need a second write.
-				if err := o.projectWorkerMilestones(context.Background(), pvc, result); err != nil || patches != tc.wantPatches {
+				if err := o.projectBackupMilestones(context.Background(), pvc, result); err != nil || patches != tc.wantPatches {
 					t.Fatalf("identical projection was not idempotent: patches=%d, err=%v", patches, err)
 				}
 			}
@@ -239,7 +240,7 @@ func TestProblemConflictUnionsReasonsWithMilestones(t *testing.T) {
 	})
 	result := backupWorkerResult(id, true, run.ComponentResult{Attempted: true}, run.ComponentResult{})
 	for range 2 {
-		if err := o.projectWorkerMilestones(ctx, pvc, result, run.ProblemVerificationFailed); err != nil {
+		if err := o.projectBackupMilestones(ctx, pvc, result, run.ProblemVerificationFailed); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -288,8 +289,11 @@ func TestIncompleteProofPreservesMarkerAndBackupMilestone(t *testing.T) {
 				})
 			}
 			worker := kube.ManagedWorker{Job: job, Terminal: true, Succeeded: true, Identity: kube.ManagedIdentity{Instance: "home", RunID: id, SourcePVC: pvc.Name, Operation: run.OperationBackup}}
-			outcome, err := o.finishPVCLifecycleWorker(ctx, pvc, worker)
-			if err == nil || (tc.interrupt && (!errors.Is(err, context.Canceled) || outcome.State != pvcLifecycleBlocked)) {
+			outcome, err := o.finishBackup(ctx, pvcWork{pvc: pvc}, worker, nil)
+			if !tc.interrupt {
+				err = errors.Join(err, outcome.failure)
+			}
+			if err == nil || (tc.interrupt && (!errors.Is(err, context.Canceled) || outcome.unreadable)) {
 				t.Fatalf("outcome=%v err=%v", outcome, err)
 			}
 			fresh := pvcForTest(t, client)

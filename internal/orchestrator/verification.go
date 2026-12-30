@@ -144,7 +144,7 @@ func (o *Orchestrator) validateFirstVerificationInputs(ctx context.Context, sour
 func (o *Orchestrator) cleanupTerminalWorker(ctx context.Context, p *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, result run.Result) error {
 	id := worker.Identity
 	if _, frozen := worker.Job.Spec.Template.Annotations[kube.VerificationContextAnnotation]; !frozen {
-		err := o.kube.DeleteManagedWorker(ctx, p.Namespace, worker.Job.Name, id, o.pollInterval)
+		err := o.kube.DeleteObservedWorker(ctx, worker, o.pollInterval)
 		if err == nil && id.Operation == run.OperationBackup {
 			err = o.cleanupBackupArtifacts(ctx, p.Namespace, id)
 		}

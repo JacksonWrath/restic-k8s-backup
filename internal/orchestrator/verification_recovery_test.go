@@ -180,7 +180,7 @@ func TestRestoreIdentityGuards(t *testing.T) {
 	for _, change := range []string{"target", "snapshot", "unchanged"} {
 		t.Run(change, func(t *testing.T) {
 			pvc := enabledPVC("apps", "data")
-			pvc.Annotations = map[string]string{run.AnnotationRestoreCapacityProblem: run.RestoreTargetENOSPC}
+			pvc.Annotations = map[string]string{run.AnnotationRestoreCapacityProblem: run.RestoreTargetENOSPC, run.AnnotationRestoreSnapshot: restoreSnapshotNewest}
 			id := testRunID(t, "0123456789abcdef")
 			result := restoreResult(id, true)
 			if change == "snapshot" {
@@ -232,8 +232,8 @@ func TestRestoreRefusesLateMountWithoutRefundingConsent(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth, err := o.authorizeRestoreWorker(context.Background(), p, ref, "", inspection)
-	if err == nil || auth.Worker != nil || pvcForTest(t, c).Annotations[run.AnnotationRestoreAllowNonEmpty] != "" {
-		t.Fatalf("authorization after late mount: %v, %v", auth.Worker, err)
+	if err == nil || auth.Name != "" || pvcForTest(t, c).Annotations[run.AnnotationRestoreAllowNonEmpty] != "" {
+		t.Fatalf("authorization after late mount: %v, %v", auth, err)
 	}
 }
 

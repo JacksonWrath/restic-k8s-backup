@@ -94,3 +94,21 @@ func (o *Orchestrator) finishFirstVerificationCleanup(ctx context.Context, p *co
 	_, err = o.kube.CompareAndPatchPVCAnnotations(ctx, p, expected, nil, run.AnnotationVerificationCleanup)
 	return err
 }
+
+func (o *Orchestrator) resumeVerificationCleanup(ctx context.Context, p pvcWork, fresh *corev1.PersistentVolumeClaim, worker kube.ManagedWorker, raw string) error {
+	pins, err := o.readVerificationCleanup(fresh, raw, worker)
+	if err == nil {
+		err = o.finishFirstVerificationCleanup(ctx, fresh, pins)
+	}
+	if err != nil {
+		p.slot.preserve()
+		return o.backupFailure(ctx, fresh, pins.RunID, err, run.ProblemCleanupFailed)
+	}
+	err = p.slot.refresh(ctx)
+	if err != nil {
+		p.slot.preserve()
+		return err
+	}
+	p.slot.release()
+	return nil
+}

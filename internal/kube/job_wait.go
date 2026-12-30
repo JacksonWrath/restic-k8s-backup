@@ -156,6 +156,9 @@ func (c *Client) observeInspectionForWait(ctx context.Context, spec InspectionJo
 	if err != nil {
 		return ManagedInspection{}, nil, time.Time{}, fmt.Errorf("get inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
+	if spec.JobUID != "" && job.UID != spec.JobUID {
+		return ManagedInspection{}, nil, time.Time{}, fmt.Errorf("inspection Job %s/%s was replaced", spec.Namespace, spec.Name)
+	}
 	if err := validateManagedObject(job, spec.Identity.Instance, &spec.Identity); err != nil {
 		return ManagedInspection{}, nil, time.Time{}, fmt.Errorf("validate inspection Job %s/%s: %w", spec.Namespace, spec.Name, err)
 	}
