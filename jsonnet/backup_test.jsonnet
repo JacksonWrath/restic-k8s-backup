@@ -195,7 +195,7 @@ assert has(restore, '--nfs-server=nfs.example.test');
 assert lacks(restore, '--default-snapshot-class=csi-snapshots');
 assert args(cleanup) == ['--cluster-name=home', '--namespace=apps', '--cleanup-managed-resources'];
 assert rule(['persistentvolumeclaims']).verbs == ['get', 'list', 'create', 'patch', 'delete'];
-assert rule(['persistentvolumes']).verbs == ['get', 'list', 'create', 'delete'];
+assert rule(['persistentvolumes']).verbs == ['get', 'list', 'create', 'patch', 'delete'];
 assert rule(['namespaces']).verbs == ['list'];
 assert rule(['pods']).verbs == ['get', 'list', 'delete'];
 assert std.length(std.filter(function(item) item.resources == ['pods/log'], normal.clusterRole.rules)) == 0;

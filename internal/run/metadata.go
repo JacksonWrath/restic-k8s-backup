@@ -6,6 +6,7 @@ const (
 	LabelEnabled   = "backup.restic.io/enabled"
 	LabelManagedBy = "backup.restic.io/managed-by"
 	LabelInstance  = "backup.restic.io/instance"
+	LabelNamespace = "backup.restic.io/namespace"
 	LabelRunID     = "backup.restic.io/run-id"
 	LabelSourcePVC = "backup.restic.io/source-pvc"
 	LabelOperation = "backup.restic.io/operation"

@@ -35,6 +35,7 @@ EXPORTER = "backup-metrics-exporter"
 MANAGED_BY = "backup.restic.io/managed-by"
 MANAGED_BY_VALUE = "restic-k8s-backup"
 INSTANCE = "backup.restic.io/instance"
+PV_NAMESPACE = "backup.restic.io/namespace"
 RUN_ID = "backup.restic.io/run-id"
 SOURCE_PVC = "backup.restic.io/source-pvc"
 OPERATION = "backup.restic.io/operation"
@@ -252,6 +253,8 @@ def stable_nfs_pair(pv: dict[str, Any], pvc: dict[str, Any], identity: ScenarioI
         if resource_labels.get(MANAGED_BY) != MANAGED_BY_VALUE or resource_labels.get(INSTANCE) != CLUSTER_NAME:
             raise HarnessError(f"{description} did not have both stable installation labels")
     pv_name = metadata_value(pv, "name", "managed NFS PersistentVolume")
+    if labels(pv).get(PV_NAMESPACE) != identity.namespace:
+        raise HarnessError("managed NFS PersistentVolume has a missing or incorrect namespace label")
     if pv_name != identity.nfs_pv_name:
         raise HarnessError("managed NFS PersistentVolume did not have the scenario's configured identity")
     pvc_name = metadata_value(pvc, "name", "managed NFS PersistentVolumeClaim")
@@ -1240,6 +1243,17 @@ class CleanupIsolationScenario(BackupScenario):
         pvc = self.reads.get("pvc", NFS_CLAIM, self.identity.namespace)
         return stable_nfs_pair(pv, pvc, self.identity)
 
+    def remove_pv_namespace_label(self, pair: StableNFSPair) -> None:
+        path = "/metadata/labels/" + PV_NAMESPACE.replace("/", "~1")
+        patch = [
+            {"op": "test", "path": "/metadata/uid", "value": pair.pv.uid},
+            {"op": "test", "path": path, "value": self.identity.namespace},
+            {"op": "remove", "path": path},
+        ]
+        self.tools.kubectl("patch", "pv", pair.pv.name, "--type=json", "-p", json.dumps(patch))
+        if PV_NAMESPACE in labels(self.reads.get("pv", pair.pv.name)):
+            raise HarnessError("could not simulate an installation without PV namespace labels")
+
     def disable_invalid_pvc(self) -> None:
         self.tools.kubectl(
             "label",
@@ -1589,17 +1603,19 @@ def cleanup_isolation(config: HarnessConfig, infrastructure: InfrastructureSmoke
         if not isinstance(snapshot_id, str) or not _SNAPSHOT_ID.fullmatch(snapshot_id):
             raise HarnessError("valid PVC backup did not produce a full completed snapshot ID")
 
-        # Removing the invalid PVC from discovery is a supported operator
-        # correction.  The next ordinary successful poll must validate and
-        # retain the same durable NFS binding, not replace it.
+        # Simulate upgrading an existing pair. The next poll must restore
+        # the label while retaining both original UIDs.
         scenario.remove_normal_inspector()
         scenario.disable_invalid_pvc()
+        scenario.remove_pv_namespace_label(observed_pair)
         scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         assert_reused_stable_nfs_pair(observed_pair, scenario.observed_stable_nfs_pair())
 
         sentinel = scenario.create_unmatched_sentinel()
         scenario.assert_no_active_mount_of_managed_nfs()
         scenario.deploy_cleanup_mode()
+        # Cleanup can also be the first invocation after an upgrade.
+        scenario.remove_pv_namespace_label(observed_pair)
         scenario.poller.run(CONTROLLER_NAMESPACE, CRONJOB_NAME)
         scenario.assert_explicit_cleanup(observed_pair, sentinel)
         # The reader uses an independent static fixture PV/PVC after the

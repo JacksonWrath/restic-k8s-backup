@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/daleajackson/restic-k8s-backup/internal/run"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -221,4 +223,79 @@ func runtimeOrchestrator(client *fake.Clientset, mode config.Mode, namespace str
 	o.config.NFSCSIDriver = "nfs.csi.k8s.io"
 	o.ids = fixedIDs()
 	return o
+}
+
+func TestRunCleanupMigratesOnlyLocalLegacyPVs(t *testing.T) {
+	const instance = "test"
+	legacy := func(ns string) *corev1.PersistentVolume {
+		pv, _, err := kube.BuildManagedNFSInfrastructure(kube.ManagedNFSInfrastructureSpec{
+			Namespace: ns, Instance: instance, Server: "nfs.example.test", Share: "/export", CSIDriver: "nfs.csi.k8s.io",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(pv.Labels, run.LabelNamespace)
+		pv.UID = "pv-uid"
+		return pv
+	}
+	local, other, ambiguous := legacy("apps"), legacy("other"), legacy("unknown")
+	local.Name = "previous-name"
+	ambiguous.Spec.ClaimRef = nil
+	conflict := legacy("conflict")
+	conflict.Spec.ClaimRef.Namespace = "apps"
+	conflict.Labels[run.LabelNamespace] = "other"
+	client := fake.NewSimpleClientset(local, other, ambiguous, conflict)
+	o := New(kube.NewClient(client, newDynamicClient()), config.Config{Mode: config.ModeCleanup, ClusterName: instance, Namespace: "apps"}, nil)
+	if err := o.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var patched, deleted, scoped bool
+	for _, a := range client.Actions() {
+		switch {
+		case a.Matches("patch", "persistentvolumes"):
+			if a.(k8stesting.PatchAction).GetName() != local.Name {
+				t.Fatal("patched foreign or ambiguous PV")
+			}
+			patched = true
+		case a.Matches("list", "persistentvolumes"):
+			sel := a.(k8stesting.ListAction).GetListRestrictions().Labels
+			if ns, ok := sel.RequiresExactMatch(run.LabelNamespace); ok && ns == "apps" {
+				scoped = true
+			}
+		case a.Matches("delete", "persistentvolumes"):
+			if a.(k8stesting.DeleteAction).GetName() != local.Name || !patched || !scoped {
+				t.Fatal("deleted outside the scoped, labeled candidates")
+			}
+			deleted = true
+		}
+	}
+	if !deleted {
+		t.Fatal("legacy prebinding without a PVC survived explicit cleanup")
+	}
+}
+
+func TestRunCleanupStopsBeforeDeletingClaimsIfPVLabelPatchFails(t *testing.T) {
+	cfg := config.Config{Mode: config.ModeCleanup, ClusterName: "test", Namespace: "apps"}
+	pv, pvc, err := kube.BuildManagedNFSInfrastructure(kube.ManagedNFSInfrastructureSpec{
+		Namespace: cfg.Namespace, Instance: cfg.ClusterName, Server: "nfs.example.test", Share: "/export", CSIDriver: "nfs.csi.k8s.io",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pv.UID = "pv-uid"
+	delete(pv.Labels, run.LabelNamespace)
+	client := fake.NewSimpleClientset(pv, pvc)
+	denied := errors.New("PV patch denied")
+	client.PrependReactor("patch", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, denied
+	})
+	o := New(kube.NewClient(client, newDynamicClient()), cfg, nil)
+	if err := o.Run(context.Background()); !errors.Is(err, denied) {
+		t.Fatalf("cleanup error = %v, want patch failure", err)
+	}
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "delete" {
+			t.Fatalf("unexpected %s deletion after failed backfill", action.GetResource().Resource)
+		}
+	}
 }

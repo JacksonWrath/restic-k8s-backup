@@ -31,8 +31,10 @@ capacity determine temporary PVC size.
 
 Cleanup tests inspect PV deletion requests for an empty namespace, the
 claim's namespace and an all-namespace invocation. They cover mounted and
-unmounted claims, prebound PVs without a PVC, and changes to ownership or
-`spec.claimRef` between the list and the final read.
+unmounted claims, prebound PVs without a PVC, and changes to ownership,
+the namespace label or `spec.claimRef` between the list and the final read.
+Check that a missing PV namespace label is added once, that conflicting
+labels survive untouched and that a changed binding blocks the patch.
 
 The comparison tests bind a Unix socket and retain its inode after close.
 They reject missing regular files and FIFOs, socket substitutions, changed
@@ -301,6 +303,11 @@ reattaches and finishes that work without a duplicate. Cleanup isolation must
 prove that its one expected-failing invocation still drains the independent
 valid PVC; repeated successful progression polls are not acceptance evidence
 for either workflow.
+
+Cleanup isolation also removes the PV namespace label to simulate an upgrade.
+The next normal poll must restore the label and preserve both PV and PVC UIDs.
+Remove the label again before explicit cleanup and verify the pair is removed
+and the repository remains readable.
 
 Run the final clean-suite gate once only after focused verification is complete:
 

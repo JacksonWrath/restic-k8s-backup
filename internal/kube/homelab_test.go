@@ -359,6 +359,12 @@ func TestManagedNFSOnlyCreatesBothOrReusesExactPair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if pv.Labels[run.LabelNamespace] != pvc.Namespace {
+		t.Fatal("new PV does not identify the claim namespace")
+	}
+	if _, found := pvc.Labels[run.LabelNamespace]; found {
+		t.Fatal("PV namespace label leaked onto the namespaced claim")
+	}
 	client := fake.NewSimpleClientset()
 	kubeClient := NewClient(client, nil)
 	if err := kubeClient.EnsureManagedNFSInfrastructure(context.Background(), pv, pvc, testInstance); err != nil {
@@ -495,6 +501,8 @@ func TestCleanupManagedInstallationRechecksPVBeforeDeletion(t *testing.T) {
 		{name: "prebound without PVC", wantDelete: true},
 		{name: "missing reference", change: func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef = nil }},
 		{name: "foreign namespace", change: func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef.Namespace = "other" }},
+		{name: "lost namespace label", change: func(pv *corev1.PersistentVolume) { delete(pv.Labels, run.LabelNamespace) }},
+		{name: "changed namespace label", change: func(pv *corev1.PersistentVolume) { pv.Labels[run.LabelNamespace] = "other" }},
 		{name: "lost management label", change: func(pv *corev1.PersistentVolume) { delete(pv.Labels, run.LabelManagedBy) }, wantError: true},
 		{name: "changed instance", change: func(pv *corev1.PersistentVolume) { pv.Labels[run.LabelInstance] = "other" }, wantError: true},
 	} {

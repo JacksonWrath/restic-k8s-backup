@@ -41,6 +41,9 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		return err
 	}
 	if o.config.Mode == config.ModeCleanup {
+		if err := o.kube.BackfillManagedPVNamespaces(ctx, namespaces, o.config.ClusterName); err != nil {
+			return err
+		}
 		var all error
 		for _, ns := range namespaces {
 			if err := o.kube.CleanupManagedInstallation(ctx, ns, o.config.ClusterName); err != nil {

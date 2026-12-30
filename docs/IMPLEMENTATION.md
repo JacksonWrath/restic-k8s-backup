@@ -124,6 +124,20 @@ backup.restic.io/instance=<cluster-name>
 Ephemeral work also carries a run ID, source PVC, and `backup` or `restore`
 operation label. Names alone never establish ownership.
 
+### Upgrading existing NFS volumes
+
+Managed NFS PVs carry `backup.restic.io/namespace` with the namespace of
+their claim. Deploy the updated Jsonnet ClusterRole with the image so the
+orchestrator can `patch` persistent volumes. The next backup or restore
+invocation that prepares an existing namespace validates the managed pair
+and adds the missing label in place. This works even when no backup is due.
+It leaves the binding, other labels and repository data intact.
+
+An existing label with a different or empty value blocks reuse. Inspect the
+PV's management labels, `spec.claimRef` and the PVC's `spec.volumeName`
+before correcting a discrepancy. The orchestrator never overwrites a
+conflicting namespace label.
+
 ## Normal backup workflow
 
 The Cron schedule determines when the orchestrator checks for work. Each
@@ -444,11 +458,15 @@ temporary PVCs, VolumeSnapshots, namespace credentials, and managed NFS
 PVCs/PVs in dependency order. It preserves an NFS PVC mounted by an active Pod
 and the PV backing that claim.
 
+Cleanup can be the first invocation after an upgrade. Before deleting
+anything, it lists managed PVs missing the namespace label once and labels
+those with a valid `spec.claimRef` in scope. This includes a prebound PV
+whose PVC creation failed. A patch failure stops cleanup before deletion.
+
 Even with `--namespace` omitted, cleanup processes one namespace at a time.
-It rechecks the PV's `spec.claimRef` before deletion and skips references to
-other namespaces. A valid local reference allows cleanup of a prebound PV
-even if creating the PVC failed. Cleanup warns and leaves a PV with a missing
-or malformed reference for investigation.
+Each pass selects PVs by both management labels and the namespace label.
+It rechecks all three labels and the claim reference before deletion. A
+missing, malformed or contradictory claim reference leaves the PV in place.
 
 Cleanup never deletes repository directories or other NFS data, never forces
 finalizers, and never acts on same-named unmanaged resources. The managed NFS

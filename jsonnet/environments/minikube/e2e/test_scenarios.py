@@ -157,6 +157,7 @@ class ScenarioFactsTests(unittest.TestCase):
                 "labels": {
                     "backup.restic.io/managed-by": "restic-k8s-backup",
                     "backup.restic.io/instance": "minikube",
+                    "backup.restic.io/namespace": self.identity.namespace,
                 },
             },
             "spec": {"claimRef": {"namespace": self.identity.namespace, "name": "backup-nfs-pvc"}},
@@ -180,6 +181,10 @@ class ScenarioFactsTests(unittest.TestCase):
                 observed,
                 StableNFSPair(ResourceReference(self.identity.nfs_pv_name, "new-pv"), observed.pvc),
             )
+        del pv["metadata"]["labels"]["backup.restic.io/namespace"]
+        with self.assertRaisesRegex(HarnessError, "namespace label"):
+            stable_nfs_pair(pv, pvc, self.identity)
+        pv["metadata"]["labels"]["backup.restic.io/namespace"] = self.identity.namespace
         pvc["spec"]["volumeName"] = "other"
         with self.assertRaisesRegex(HarnessError, "did not bind"):
             stable_nfs_pair(pv, pvc, self.identity)

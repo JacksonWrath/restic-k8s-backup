@@ -1084,12 +1084,13 @@ func BuildManagedNFSInfrastructure(spec ManagedNFSInfrastructureSpec) (*corev1.P
 	mode := corev1.PersistentVolumeFilesystem
 	storageClass := "manual"
 	pv := &corev1.PersistentVolume{ObjectMeta: metadata.objectMeta(pvName, ""), Spec: corev1.PersistentVolumeSpec{Capacity: corev1.ResourceList{corev1.ResourceStorage: apiresource.MustParse(managedNFSCapacity)}, AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain, StorageClassName: storageClass, VolumeMode: &mode, ClaimRef: &corev1.ObjectReference{Namespace: spec.Namespace, Name: ManagedNFSClaimName}, PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: spec.CSIDriver, VolumeHandle: pvName, VolumeAttributes: map[string]string{"server": spec.Server, "share": spec.Share}}}}}
+	pv.Labels[run.LabelNamespace] = spec.Namespace
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metadata.objectMeta(ManagedNFSClaimName, spec.Namespace), Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: apiresource.MustParse(managedNFSCapacity)}}, StorageClassName: &storageClass, VolumeName: pvName, VolumeMode: &mode}}
 	return pv, pvc, nil
 }
 
-// EnsureManagedNFSInfrastructure implements exactly create, validate-and-use,
-// and fail. It never repairs a partial pair, a binding, or claim UID.
+// EnsureManagedNFSInfrastructure only adds a missing namespace label after
+// validating the existing pair. It never repairs a binding or a partial pair.
 func (c *Client) EnsureManagedNFSInfrastructure(ctx context.Context, expectedPV *corev1.PersistentVolume, expectedPVC *corev1.PersistentVolumeClaim, instance string) error {
 	if expectedPV == nil || expectedPVC == nil {
 		return fmt.Errorf("managed NFS PV and PVC are required")
@@ -1120,7 +1121,7 @@ func (c *Client) EnsureManagedNFSInfrastructure(ctx context.Context, expectedPV 
 		if err := validateManagedNFSExisting(pv, pvc, expectedPV, expectedPVC, instance); err != nil {
 			return err
 		}
-		return nil
+		return c.ensurePVNamespaceLabel(ctx, pv, expectedPVC.Namespace)
 	}
 	if _, err := volumes.Create(ctx, expectedPV, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -1141,7 +1142,7 @@ func validateManagedNFSExpected(pv *corev1.PersistentVolume, pvc *corev1.Persist
 	if err := validateManagedObject(pvc, instance, nil); err != nil {
 		return err
 	}
-	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.Namespace != pvc.Namespace || pv.Spec.ClaimRef.Name != pvc.Name || pvc.Spec.VolumeName != pv.Name {
+	if !validPVClaimRef(pv.Spec.ClaimRef) || pv.Spec.ClaimRef.Namespace != pvc.Namespace || pv.Spec.ClaimRef.Name != pvc.Name || pvc.Spec.VolumeName != pv.Name {
 		return fmt.Errorf("managed NFS PV/PVC pair relationship is invalid")
 	}
 	return nil
@@ -1272,7 +1273,8 @@ func (c *Client) CleanupManagedInstallation(ctx context.Context, namespace, inst
 			}
 		}
 	}
-	pvs, err := c.typed.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: selector})
+	pvSelector := selector + "," + run.LabelNamespace + "=" + namespace
+	pvs, err := c.typed.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: pvSelector})
 	if err != nil {
 		return fmt.Errorf("list managed PVs for cleanup: %w", err)
 	}
@@ -1408,15 +1410,11 @@ func (c *Client) deleteStableLabeledSecret(ctx context.Context, namespace, name,
 // PVs are cluster-scoped, but mount protection is local to this namespace.
 // A prebound PV can outlive a failed PVC creation, so no claim UID is required.
 func (c *Client) pvInCleanupScope(pv *corev1.PersistentVolume, namespace string) bool {
-	ref := pv.Spec.ClaimRef
-	if ref == nil || len(validation.IsDNS1123Label(ref.Namespace)) != 0 ||
-		len(validation.IsDNS1123Subdomain(ref.Name)) != 0 || ref.FieldPath != "" ||
-		(ref.Kind != "" && ref.Kind != "PersistentVolumeClaim") ||
-		(ref.APIVersion != "" && ref.APIVersion != "v1") {
-		c.logger.Warn("preserving managed PV with missing or invalid claimRef", "pv", pv.Name)
+	if pv.Labels[run.LabelNamespace] != namespace || !validPVClaimRef(pv.Spec.ClaimRef) || pv.Spec.ClaimRef.Namespace != namespace {
+		c.logger.Warn("preserving managed PV with missing or inconsistent namespace label or claimRef", "pv", pv.Name)
 		return false
 	}
-	return ref.Namespace == namespace
+	return true
 }
 
 func (c *Client) deleteStableLabeledPV(ctx context.Context, namespace, name, instance string) error {

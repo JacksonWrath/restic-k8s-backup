@@ -48,8 +48,9 @@ discover new PVCs or new requests while it is running.
 - Multiple live clusters writing to the same repository scope.
 - Automatic restoration during a normal backup run.
 - Adopting an existing PVC or repository into a new local baseline.
-- Backwards compatibility or migration from earlier repository layouts,
-  metadata formats, resource labels, or pipeline state.
+- General migration from earlier repository layouts, metadata formats,
+  resource labels, or pipeline state. The only label migration is adding
+  the namespace to existing managed NFS PVs as described in sections 12 and 13.
 - A repository transaction layer alongside Restic, including custom HEAD
   files, commit records, hashes, maintenance ledgers, or writer locks.
 - Repairing malformed Kubernetes resources, stale bindings, or partially
@@ -163,6 +164,9 @@ Every Kubernetes resource created by the application has these stable labels:
 backup.restic.io/managed-by=restic-k8s-backup
 backup.restic.io/instance=<cluster-name>
 ```
+
+Managed NFS PVs also carry `backup.restic.io/namespace=<claim-namespace>`
+so a namespace cleanup can select cluster-scoped volumes directly.
 
 Ephemeral pipeline resources also have:
 
@@ -784,10 +788,14 @@ NFS infrastructure follows this state table:
 | Observed state | Behavior |
 | --- | --- |
 | Neither PV nor PVC exists | Create both with stable management labels |
-| Both exist and have matching management labels | Validate the configured export and pair relationship, then use them |
+| Both exist and have matching management labels | Validate the configured export and pair relationship, add the PV namespace label if missing, then use the pair |
 | Either same-named object lacks matching management labels | Fail without touching either object |
 | Only one half exists | Fail and instruct the operator to run explicit cleanup |
 | The managed pair conflicts with configuration | Fail and instruct the operator to clean up and recreate it |
+
+An existing namespace label must match the claim namespace. A conflict
+prevents reuse and leaves the label untouched. When adding the label, require
+the observed PV UID, labels and claim reference to remain unchanged.
 
 The orchestrator does not repair claim UIDs, mutate bindings, adopt resources,
 or migrate NFS configuration. Stable infrastructure is not deleted by normal
@@ -803,9 +811,13 @@ The namespace credential Secret follows these rules:
 ## 13. Explicit managed-resource cleanup
 
 Explicit cleanup is an intentionally destructive Kubernetes maintenance mode.
-It selects resources using both stable management labels. Their presence is
-sufficient cleanup authorization; the command does not reconstruct pipeline
-graphs or validate historical immutable specifications.
+Both stable management labels establish ownership. Cleanup does not reconstruct
+pipeline graphs or validate historical immutable specifications.
+
+Before any deletions, list this installation's PVs missing the namespace
+label once. Add it only where a valid claim reference identifies a namespace
+in scope. This covers prebound volumes even if creating the PVC failed.
+Stop before deletion if a required label patch fails.
 
 Cleanup proceeds in dependency order:
 
@@ -817,10 +829,11 @@ Cleanup proceeds in dependency order:
 
 Before deletion, each object is read again and must still have both stable
 management labels. Each namespace pass preserves an NFS PVC and its PV when
-an active Pod mounts the claim. A cluster-scoped PV belongs to that pass only
-if its freshly read `spec.claimRef` identifies a PVC in that namespace. The
-reference can precede PVC creation. Cleanup does not force finalizers, delete
-unrelated Pods, or touch same-named unmanaged resources.
+an active Pod mounts the claim. Select PVs by both stable labels and the
+namespace label. Require the freshly read namespace label and `spec.claimRef`
+to agree with the current namespace. Preserve ambiguous PVs. Cleanup does
+not force finalizers, delete unrelated Pods, or touch same-named unmanaged
+resources.
 
 The exporter Deployment, its Pods and supporting resources are outside worker
 inventory and explicit cleanup. Its Pods carry stable installation and distinct
